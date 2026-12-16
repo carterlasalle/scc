@@ -634,6 +634,9 @@ struct Scope {
     lexical: String,
 }
 
+type PreStoreBindings =
+    BTreeMap<(String, String), Vec<(u32, Option<crate::model::StoreBinding>)>>;
+
 #[derive(Default)]
 // trace:exempt reason=internal-detail
 struct Ctx {
@@ -681,7 +684,7 @@ struct Ctx {
     callable_aliases: BTreeMap<(String, String), String>,
     /// Prepass assignment history for forward module/scope bindings:
     /// `(lexical scope, name)` → source-ordered `(line, binding)` entries.
-    pre_store_bindings: BTreeMap<(String, String), Vec<(u32, Option<crate::model::StoreBinding>)>>,
+    pre_store_bindings: PreStoreBindings,
     /// Repo-relative source path, for scope-qualified store keys.
     path: String,
     /// Module-symbol name (file stem) owning module-level STATE facts.
@@ -1798,9 +1801,7 @@ impl PythonExtractor {
     ) -> Option<StoreBinding> {
         let mut node = expr;
         while node.kind() == "parenthesized_expression" {
-            let Some(inner) = node.named_child(0) else {
-                return None;
-            };
+            let inner = node.named_child(0)?;
             node = inner;
         }
         if let Some(env) = self.python_env_ref(node, ctx, src) {
@@ -3179,10 +3180,7 @@ fn python_binding_props(resolved: &str) -> (Option<String>, bool) {
 }
 
 fn python_technology_for_resolved(lower: &str) -> Option<String> {
-    let root = lower
-        .split(|c| c == '.' || c == ':')
-        .next()
-        .unwrap_or(lower);
+    let root = lower.split(['.', ':']).next().unwrap_or(lower);
     match root {
         "sqlite3" | "sqlalchemy" | "sqlmodel" | "peewee" | "databases" | "aiosqlite"
         | "psycopg" | "psycopg2" | "asyncpg" | "pymysql" | "mysqldb" | "mysql" => {
@@ -3202,20 +3200,14 @@ fn python_technology_for_resolved(lower: &str) -> Option<String> {
 }
 
 fn python_is_store_like_resolved(lower: &str) -> bool {
-    let root = lower
-        .split(|c| c == '.' || c == ':')
-        .next()
-        .unwrap_or(lower);
+    let root = lower.split(['.', ':']).next().unwrap_or(lower);
     if matches!(
         root,
         "httpx" | "requests" | "aiohttp" | "urllib3" | "http" | "grpc" | "paramiko" | "docker"
     ) {
         return true;
     }
-    let last = lower
-        .split(|c| c == '.' || c == ':')
-        .last()
-        .unwrap_or(lower);
+    let last = lower.rsplit(['.', ':']).next().unwrap_or(lower);
     last.ends_with("client")
         || last.ends_with("connection")
         || last.ends_with("session")

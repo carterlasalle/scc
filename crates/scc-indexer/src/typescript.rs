@@ -69,8 +69,10 @@ impl LanguageExtractor for TypeScriptExtractor {
         // (caller symbol, enclosing class, describe stack) inherited by its
         // subtree. Children are pushed in reverse so pops happen in document
         // order; state is never mutated across sibling subtrees.
-        let mut root_ctx = Ctx::default();
-        root_ctx.path = file.path.clone();
+        let root_ctx = Ctx {
+            path: file.path.clone(),
+            ..Default::default()
+        };
         let mut frames: Vec<(Node, Ctx)> = vec![(root, root_ctx)];
         // Per-caller call-site counter (source order) — CFG lexical
         // evidence; frames are processed in document order, so the counter
