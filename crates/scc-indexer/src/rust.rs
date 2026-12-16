@@ -97,14 +97,24 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        if i > 0 && ident(h[i - 1]) {
+            continue;
+        }
+        let end = i + n.len();
+        if end < h.len() && ident(h[end]) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -721,8 +731,9 @@ impl RustExtractor {
                 "line_comment" | "block_comment" => {
                     match strip_doc_marker(node_text(Some(*c), src)) {
                         Some(s) => doc_lines.push(s),
-                        // a plain comment breaks the doc run
-                        None => break,
+                        // plain comments (e.g. trace markers) do not break
+                        // the attribute/doc run
+                        None => continue,
                     }
                 }
                 "attribute_item" => attrs.push(*c),
@@ -1138,11 +1149,13 @@ impl RustExtractor {
             }
             "use_wildcard" => {
                 let t = clean(node_text(Some(node), src)); // `a::b::*` or `*`
-                let module = t.strip_suffix("::*").unwrap_or(&t).to_string();
-                let module = if prefix.is_empty() {
-                    module
+                let path = t.strip_suffix("::*").unwrap_or(&t);
+                let module = if path.is_empty() || path == "*" {
+                    prefix.to_string()
+                } else if prefix.is_empty() {
+                    path.to_string()
                 } else {
-                    join(prefix, &module)
+                    join(prefix, path)
                 };
                 if !module.is_empty() {
                     ctx.imports.push(Import {
@@ -3492,5 +3505,66 @@ fn mixed(v: Order, w: Invoice) {
             .find(|(c, _)| c == "C")
             .unwrap_or_else(|| panic!("C bases: {:?}", ef.class_bases));
         assert_eq!(row.1, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn issue65_plain_comment_does_not_break_attributes() {
+        let ef = extract(
+            r#"#[test]
+// trace:v1 id=test.demo
+fn marked() {}
+
+#[derive(Debug)]
+// note between attribute and item
+struct Thing;
+"#,
+        );
+        assert_eq!(ef.tests.len(), 1, "tests: {:?}", ef.tests);
+        assert_eq!(ef.tests[0].name, "marked");
+        assert!(
+            ef.facts.iter().any(|f| matches!(
+                f,
+                SemanticFact::Annotation { name, target }
+                    if name == "Debug" && target == "Thing"
+            )),
+            "derive annotation missing after plain comment: {:?}",
+            ef.facts
+        );
+    }
+
+    #[test]
+    fn issue65_braced_wildcard_use_module() {
+        let ef = extract("use a::b::{*};\n");
+        assert_eq!(ef.imports.len(), 1, "imports: {:?}", ef.imports);
+        assert_eq!(ef.imports[0].module, "a::b");
+    }
+
+    #[test]
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            r#"fn q(conn: &str) {
+    conn.execute("SELECT from_date FROM users");
+    conn.execute("WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows");
+}
+"#,
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
+        );
     }
 }

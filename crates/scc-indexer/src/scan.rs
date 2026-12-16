@@ -209,6 +209,7 @@ fn is_test_path(path: &Path, language: Language) -> bool {
         Language::Python => {
             name.starts_with("test_")
                 || name.ends_with("_test.py")
+                || name.ends_with("_test.pyi")
                 || dirs.contains(&"tests")
                 || dirs.contains(&"test")
         }
@@ -217,8 +218,18 @@ fn is_test_path(path: &Path, language: Language) -> bool {
                 || name.ends_with(".spec.ts")
                 || name.ends_with(".test.tsx")
                 || name.ends_with(".spec.tsx")
+                || name.ends_with(".test.mts")
+                || name.ends_with(".spec.mts")
+                || name.ends_with(".test.cts")
+                || name.ends_with(".spec.cts")
                 || name.ends_with(".test.js")
                 || name.ends_with(".spec.js")
+                || name.ends_with(".test.jsx")
+                || name.ends_with(".spec.jsx")
+                || name.ends_with(".test.mjs")
+                || name.ends_with(".spec.mjs")
+                || name.ends_with(".test.cjs")
+                || name.ends_with(".spec.cjs")
                 || dirs.contains(&"__tests__")
         }
         Language::Java => {
@@ -1070,5 +1081,23 @@ mod tests {
         assert!(paths.contains(&"src/main.py"));
         assert!(!paths.contains(&"ignored.py"));
         assert!(!paths.iter().any(|p| p.contains("node_modules")));
+    }
+
+    #[test]
+    fn issue65_scan_classifies_new_test_extensions() {
+        for p in [
+            "src/app.test.mts",
+            "src/app.spec.cts",
+            "src/app.test.jsx",
+            "src/app.spec.mjs",
+            "src/app.test.cjs",
+            "src/test_service.pyi",
+        ] {
+            assert_eq!(
+                classify(Path::new(p)).unwrap().1,
+                FileKind::Test,
+                "{p} must classify as test"
+            );
+        }
     }
 }

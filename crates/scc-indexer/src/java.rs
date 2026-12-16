@@ -112,14 +112,24 @@ fn first_string_arg(call: Node, src: &[u8]) -> Option<String> {
     None
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        if i > 0 && ident(h[i - 1]) {
+            continue;
+        }
+        let end = i + n.len();
+        if end < h.len() && ident(h[end]) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -1654,7 +1664,7 @@ impl JavaExtractor {
         };
         let mut cursor = mods.walk();
         for child in mods.named_children(&mut cursor) {
-            if child.kind() != "annotation" {
+            if !matches!(child.kind(), "annotation" | "marker_annotation") {
                 continue;
             }
             let aname = child
@@ -1707,8 +1717,15 @@ impl JavaExtractor {
     fn header_start(&self, node: Node) -> usize {
         if let Some(mods) = find_named_child(node, "modifiers") {
             let mut cursor = mods.walk();
-            for c in mods.named_children(&mut cursor) {
-                if matches!(c.kind(), "annotation" | "comment") {
+            for c in mods.children(&mut cursor) {
+                if matches!(
+                    c.kind(),
+                    "annotation"
+                        | "marker_annotation"
+                        | "comment"
+                        | "line_comment"
+                        | "block_comment"
+                ) {
                     continue;
                 }
                 return c.start_byte();
@@ -1767,7 +1784,14 @@ impl JavaExtractor {
         if let Some(mods) = find_named_child(node, "modifiers") {
             let mut cursor = mods.walk();
             for child in mods.children(&mut cursor) {
-                if child.kind() == "annotation" || child.kind() == "comment" {
+                if matches!(
+                    child.kind(),
+                    "annotation"
+                        | "marker_annotation"
+                        | "comment"
+                        | "line_comment"
+                        | "block_comment"
+                ) {
                     continue;
                 }
                 let t = clean(node_text(Some(child), src));
@@ -3082,6 +3106,56 @@ class Svc {
             }),
             "IERS_B heritage missing: {:?}",
             ef.class_bases
+        );
+    }
+
+    #[test]
+    fn issue65_marker_annotations_for_retry_and_headers() {
+        let ef = extract(
+            r#"
+public class Job {
+    @Retryable
+    @Override
+    public void run() {}
+}
+"#,
+        );
+        assert_eq!(ef.retries.len(), 1, "bare @Retryable marker: {:?}", ef.retries);
+        assert_eq!(ef.retries[0].symbol, "Job.run");
+        let run = find_symbol(&ef, "Job.run");
+        assert_eq!(run.signature.as_deref(), Some("public void run()"));
+        assert_eq!(run.decl_header.as_deref(), Some("public void run()"));
+    }
+
+    #[test]
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            r#"
+public class Service {
+    public void run() throws Exception {
+        conn.prepareStatement("SELECT from_date FROM users");
+        conn.prepareStatement("WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows");
+    }
+}
+"#,
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
         );
     }
 }

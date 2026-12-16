@@ -92,7 +92,12 @@ fn strip_quotes(raw: &str) -> Option<String> {
     let s = raw.trim();
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && matches!(bytes[i], b'r' | b'f' | b'b' | b'u') {
+    while i < bytes.len()
+        && matches!(
+            bytes[i].to_ascii_lowercase(),
+            b'r' | b'f' | b'b' | b'u'
+        )
+    {
         i += 1;
     }
     if i >= bytes.len() {
@@ -160,14 +165,24 @@ fn string_args(call: Node, src: &[u8]) -> Vec<String> {
     out
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        if i > 0 && ident(h[i - 1]) {
+            continue;
+        }
+        let end = i + n.len();
+        if end < h.len() && ident(h[end]) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -1400,12 +1415,18 @@ impl PythonExtractor {
                 return;
             }
         }
-        if !ctx.has_framework("fastapi") && !ctx.has_framework("flask") {
-            return;
-        }
         let Some(path) = first_string_arg(expr, src) else {
             return;
         };
+        // Direct framework imports gate routes, except when the file only
+        // mounts a router/blueprint imported from a submodule: a route
+        // decorator with an absolute path on a receiver is still a route.
+        if !ctx.has_framework("fastapi")
+            && !ctx.has_framework("flask")
+            && !path.starts_with('/')
+        {
+            return;
+        }
         let methods: Vec<String> = if verb == "route" {
             let mut m = methods_kwarg(expr, src);
             if m.is_empty() {
@@ -1654,7 +1675,7 @@ impl PythonExtractor {
                 }
                 if l.kind() == "identifier" && node_text(Some(l), src) == "__all__" {
                     if let Some(r) = right {
-                        if r.kind() == "list" {
+                        if matches!(r.kind(), "list" | "tuple") {
                             let mut cursor = r.walk();
                             for s in r.named_children(&mut cursor) {
                                 if let Some(v) = string_literal_value(s, src) {
@@ -3994,6 +4015,77 @@ class QueryBuilder:
             !ef.class_bases.iter().any(|(c, _)| c == "IERS"),
             "class with no bases must be omitted: {:?}",
             ef.class_bases
+        );
+    }
+
+    #[test]
+    fn issue65_python_prefixes_tuple_all_and_submodule_routes() {
+        let ef = extract(
+            "from fastapi import FastAPI\napp = FastAPI()\n__all__ = (\"ping\", R\"pong\")\n\n@app.get(R\"/ping\")\ndef ping():\n    pass\n",
+        );
+        assert_eq!(
+            ef.routes.len(),
+            1,
+            "raw-prefixed route path must be extracted: {:?}",
+            ef.routes
+        );
+        assert_eq!(ef.routes[0].path, "/ping");
+        assert!(
+            ef.facts.iter().any(|f| matches!(
+                f,
+                SemanticFact::PublicExport { symbol, kind }
+                    if symbol == "pong" && kind == "module"
+            )),
+            "tuple __all__ entries must export: {:?}",
+            ef.facts
+        );
+
+        let sub = extract(
+            "from .app import app\n\n@app.get(\"/sub\")\ndef sub():\n    pass\n",
+        );
+        assert_eq!(
+            sub.routes.len(),
+            1,
+            "submodule route without direct framework import must be extracted: {:?}",
+            sub.routes
+        );
+        assert_eq!(sub.routes[0].path, "/sub");
+        assert_eq!(
+            sub.routes[0].handler.as_deref(),
+            Some("sub"),
+        );
+    }
+
+    #[test]
+    fn issue65_python_uppercase_string_prefixes() {
+        assert_eq!(strip_quotes("R'raw'").as_deref(), Some("raw"));
+        assert_eq!(strip_quotes("F\"fmt\"").as_deref(), Some("fmt"));
+        assert_eq!(strip_quotes("B'bytes'").as_deref(), Some("bytes"));
+        assert_eq!(strip_quotes("U'uni'").as_deref(), Some("uni"));
+    }
+
+    #[test]
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            "def run(db):\n    db.execute(\"SELECT from_date FROM users\")\n    db.execute(\"WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows\")\n",
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
         );
     }
 }

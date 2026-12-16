@@ -151,14 +151,24 @@ fn args_string_literals(args: Node, src: &[u8]) -> Vec<String> {
     out
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        if i > 0 && ident(h[i - 1]) {
+            continue;
+        }
+        let end = i + n.len();
+        if end < h.len() && ident(h[end]) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -3449,6 +3459,31 @@ func indexed(fs []func(int), i int) {
                 .any(|b| b.scope == "indexed" && b.name == "w"),
             "index-then-call must not mint a type bind: {:?}",
             ef.type_binds
+        );
+    }
+
+    #[test]
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            "package app\n\nfunc run(db *sql.DB) {\n    db.Query(\"SELECT from_date FROM users\")\n    db.Exec(\"WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows\")\n}\n",
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
         );
     }
 }

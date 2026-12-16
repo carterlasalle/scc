@@ -95,9 +95,18 @@ pub fn resolve_repository(
     }
 
     let is_ts = |f: &str| {
-        f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx")
+        f.ends_with(".ts")
+            || f.ends_with(".tsx")
+            || f.ends_with(".mts")
+            || f.ends_with(".cts")
+            || f.ends_with(".js")
+            || f.ends_with(".jsx")
     };
-    let py_files: Vec<&str> = files.iter().filter(|(f, _)| f.ends_with(".py")).map(|(f, _)| f.as_str()).collect();
+    let py_files: Vec<&str> = files
+        .iter()
+        .filter(|(f, _)| f.ends_with(".py") || f.ends_with(".pyi"))
+        .map(|(f, _)| f.as_str())
+        .collect();
     let ts_files: Vec<&str> = files.iter().filter(|(f, _)| is_ts(f)).map(|(f, _)| f.as_str()).collect();
 
     let mut run_backend = |backend: &str, file_list: &[&str]| -> Result<(), String> {
@@ -382,7 +391,7 @@ impl SemanticResolver for PluginResolver {
 /// this blanket impl avoids changing those public types.
 impl SemanticResolver for crate::lsp::LspResolver {
     fn supports(&self, file: &str) -> bool {
-        file.ends_with(".py")
+        file.ends_with(".py") || file.ends_with(".pyi")
     }
 
     fn resolve(&mut self, store: &Store, file: &str) -> Result<LspResult, String> {
@@ -394,6 +403,8 @@ impl SemanticResolver for crate::lsp_ts::TsLspResolver {
     fn supports(&self, file: &str) -> bool {
         file.ends_with(".ts")
             || file.ends_with(".tsx")
+            || file.ends_with(".mts")
+            || file.ends_with(".cts")
             || file.ends_with(".js")
             || file.ends_with(".jsx")
     }
@@ -434,6 +445,11 @@ mod tests {
     }
 
     fn is_ts_helper(f: &str) -> bool {
-        f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx")
+        f.ends_with(".ts")
+            || f.ends_with(".tsx")
+            || f.ends_with(".mts")
+            || f.ends_with(".cts")
+            || f.ends_with(".js")
+            || f.ends_with(".jsx")
     }
 }
