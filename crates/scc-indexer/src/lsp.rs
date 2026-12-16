@@ -115,6 +115,7 @@ pub fn encode_frame(msg: &Value) -> Vec<u8> {
 /// Headers are ASCII lines terminated by `\r\n`; the frame body is exactly
 /// `Content-Length` bytes. Unknown headers are skipped. Returns `Err` on EOF
 /// or a missing/invalid Content-Length (the caller decides whether to abort).
+// trace:exempt reason=internal-detail
 pub fn read_frame_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut content_length: Option<usize> = None;
     loop {
@@ -677,6 +678,7 @@ struct Target {
 
 /// Find the smallest symbol in `file` whose [start_line, end_line] contains
 /// `line` (LSP 0-based → store 1-based).
+// trace:exempt reason=internal-detail
 fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String> {
     let want = line.saturating_add(1);
     let syms = store.symbols_in_file(file).ok()?;
@@ -737,6 +739,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn frame_rejects_oversized_content_length_before_allocating() {
         let huge = MAX_FRAME_BYTES + 1;
         let frame = format!("Content-Length: {huge}\r\n\r\n");
@@ -746,6 +749,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn find_containing_symbol_handles_max_line() {
         let dir = tempfile::tempdir().unwrap();
         let store = seed_store(dir.path());

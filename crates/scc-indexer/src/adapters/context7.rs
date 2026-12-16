@@ -21,6 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 ///   this is what the actual Context7 server emits.
 /// - Content-Length framing: header lines then a fixed-size body; this is
 ///   what LSP-style servers and SCC's fake test server emit.
+// trace:exempt reason=internal-detail
 fn read_message<R: BufRead>(reader: &mut R) -> Result<serde_json::Value, String> {
     let mut first = String::new();
     if reader.read_line(&mut first).map_err(|e| format!("read: {e}"))? == 0 {
@@ -409,6 +410,7 @@ for line in sys.stdin:
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn read_message_rejects_oversized_content_length_before_allocating() {
         let huge = MAX_FRAME_BYTES + 1;
         let frame = format!("Content-Length: {huge}\r\n\r\n");

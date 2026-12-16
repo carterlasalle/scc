@@ -815,6 +815,7 @@ mod tests {
     use super::*;
 
     #[test]
+    // trace:exempt reason=unit-test
     fn oversized_file_is_skipped_from_metadata() {
         let tmp = tempfile::TempDir::new().unwrap();
         let big = tmp.path().join("big.py");

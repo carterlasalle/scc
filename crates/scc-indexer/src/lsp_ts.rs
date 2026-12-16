@@ -847,6 +847,7 @@ struct Target {
 
 /// Find the smallest symbol in `file` whose [start_line, end_line] contains
 /// `line` (LSP 0-based → store 1-based).
+// trace:exempt reason=internal-detail
 fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String> {
     let want = line.saturating_add(1);
     let syms = store.symbols_in_file(file).ok()?;
@@ -909,6 +910,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn find_containing_symbol_handles_max_line() {
         let dir = tempfile::tempdir().unwrap();
         let store = seed_store(dir.path());

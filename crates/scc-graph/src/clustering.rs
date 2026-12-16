@@ -128,6 +128,7 @@ pub struct ClusterComponent {
 
 /// The structural output of the clusterer: what `compile_components` turns
 /// into component entities. All maps are name/order aligned and sorted.
+// trace:exempt reason=internal-detail
 pub struct ClusteringResult {
     /// Clusters sorted by name (the order component entities are built in).
     pub clusters: Vec<ClusterComponent>,
@@ -169,6 +170,7 @@ enum WeightStorage {
     Dense(Vec<i32>),
 }
 
+// trace:exempt reason=internal-detail
 impl SymmetricWeights {
     // trace:exempt reason=internal-detail
     pub fn new(n: usize) -> Self {
@@ -303,6 +305,7 @@ pub struct CrossUnits {
     units: Vec<Vec<usize>>,
 }
 
+// trace:exempt reason=internal-detail
 impl CrossUnits {
     // trace:exempt reason=internal-detail
     fn new(units: Vec<Vec<usize>>) -> Self {
@@ -1324,6 +1327,7 @@ fn cluster_name(regions: &[ComponentCandidate], members: &[usize]) -> String {
 }
 
 /// Add `weight` to every pair inside `set` (deterministic: sorted names).
+// trace:exempt reason=internal-detail
 fn add_pair_weight(w: &mut SymmetricWeights, idx: &HashMap<&str, usize>, set: &BTreeSet<String>, weight: i32) {
     let cs: Vec<&String> = set.iter().collect();
     let pairs = cs.len().saturating_mul(cs.len().saturating_sub(1)) / 2;
@@ -1446,14 +1450,17 @@ trait WeightView {
 
 // trace:exempt reason=internal-detail
 impl WeightView for SymmetricWeights {
+    // trace:exempt reason=internal-detail
     fn get(&self, i: usize, j: usize) -> i32 {
         SymmetricWeights::get(self, i, j)
     }
 
+    // trace:exempt reason=internal-detail
     fn max_edge_weight(&self) -> i32 {
         self.max_weight()
     }
 
+    // trace:exempt reason=internal-detail
     fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
         self.for_each_nonzero(f);
     }
@@ -1469,6 +1476,7 @@ struct MaskedWeights<'a> {
 
 // trace:exempt reason=internal-detail
 impl WeightView for MaskedWeights<'_> {
+    // trace:exempt reason=internal-detail
     fn get(&self, i: usize, j: usize) -> i32 {
         if self.is_prod.get(i) != self.is_prod.get(j) {
             0
@@ -1477,10 +1485,12 @@ impl WeightView for MaskedWeights<'_> {
         }
     }
 
+    // trace:exempt reason=internal-detail
     fn max_edge_weight(&self) -> i32 {
         self.inner.max_weight()
     }
 
+    // trace:exempt reason=internal-detail
     fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
         self.inner.for_each_nonzero(&mut |i, j, weight| {
             if self.is_prod.get(i) == self.is_prod.get(j) {
@@ -1500,6 +1510,7 @@ struct DenseMatrixView<'a> {
 #[cfg(test)]
 // trace:exempt reason=internal-detail
 impl WeightView for DenseMatrixView<'_> {
+    // trace:exempt reason=internal-detail
     fn get(&self, i: usize, j: usize) -> i32 {
         self.w
             .get(i)
@@ -1508,6 +1519,7 @@ impl WeightView for DenseMatrixView<'_> {
             .unwrap_or(0)
     }
 
+    // trace:exempt reason=internal-detail
     fn max_edge_weight(&self) -> i32 {
         let mut max = 0;
         for i in 0..self.w.len() {
@@ -1518,6 +1530,7 @@ impl WeightView for DenseMatrixView<'_> {
         max
     }
 
+    // trace:exempt reason=internal-detail
     fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
         for i in 0..self.w.len() {
             for j in (i + 1)..self.w.len() {
@@ -1568,6 +1581,7 @@ fn cluster_cell_sum(
 /// its clusters are still roots and its stored key still equals the current
 /// aggregate. Merge monotonicity (a pair's max/sum never shrink) guarantees
 /// the highest live key is the true best candidate.
+// trace:exempt reason=internal-detail
 fn agglomerate<W: WeightView, C: Fn(usize, usize) -> bool>(
     dsu: &mut Dsu,
     weights: &W,
@@ -1758,6 +1772,7 @@ fn agglomerate<W: WeightView, C: Fn(usize, usize) -> bool>(
 /// absolute-strong (>= [`SERVICE_THRESHOLD`]). Deterministic: on weight ties
 /// the smallest canonical region pair wins.
 #[cfg(test)]
+// trace:exempt reason=unit-test
 fn greedy_merge(dsu: &mut Dsu, w: &[Vec<i32>], n: usize, threshold: i32, cross_unit: &[Vec<bool>]) {
     let view = DenseMatrixView { w };
     agglomerate(dsu, &view, n, threshold, |i, j| {
@@ -1775,6 +1790,7 @@ fn greedy_merge(dsu: &mut Dsu, w: &[Vec<i32>], n: usize, threshold: i32, cross_u
 /// of 3 each) — the "merged again at >= 12" step. The cross-unit constraint
 /// still applies per region pair.
 #[cfg(test)]
+// trace:exempt reason=unit-test
 fn greedy_merge_sum(
     dsu: &mut Dsu,
     w: &[Vec<i32>],
@@ -2147,6 +2163,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn symmetric_weights_dense_fallback_matches_sparse() {
         let n = 80usize;
         let mut sw = SymmetricWeights::new(n);
@@ -2169,6 +2186,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn single_file_component_paths_do_not_panic() {
         let (store, _t) = store_for();
         let _ = insert_file_with_symbols(&store, "src/main.rs", &["main"]);

@@ -409,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn parse_kv_pairs_keeps_multibyte_chars_after_escape() {
         let pairs = parse_kv_pairs("title=\"caf\\é\" other=\"a\\\"b\"");
         assert_eq!(

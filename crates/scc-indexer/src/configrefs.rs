@@ -302,6 +302,7 @@ fn boundary_name(line: &str, language: &str) -> Option<String> {
 
 /// Name of the nearest function/class declared on a line strictly above
 /// 1-based `line` in `content`, if any.
+// trace:exempt reason=internal-detail
 fn enclosing_symbol(content: &str, language: &str, line: u32) -> Option<String> {
     if line < 2 {
         return None;
@@ -392,6 +393,7 @@ def main():
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn enclosing_symbol_clamps_line_beyond_content() {
         let content = "def main():\n    pass\n";
         assert_eq!(
