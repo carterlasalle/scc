@@ -72,8 +72,10 @@ pub struct Context7Client {
 /// Spawn the Context7 MCP server. `command` is split into argv without a
 /// shell (operators/expansions never execute); `cwd` is the repository root
 /// the server runs in. The child runs under the sandboxed environment
-/// (SCC-225): only PATH/HOME/TMPDIR/LANG/LC_ALL and non-secret SCC_* are
-/// inherited — never arbitrary parent env (no API keys).
+/// (SCC-225): only PATH/HOME/TMPDIR/LANG/LC_ALL and explicitly approved
+/// non-secret SCC_* variables (currently none) are inherited — never
+/// arbitrary parent env (no API keys or unrecognized credentials).
+// trace:v1 id=impl.scc.context7.start work=WORK-SCC-001 satisfies=REQ-SCC-API
 pub fn start(command: &str, cwd: &Path) -> Result<Context7Client, String> {
     let mut cmd = super::sandboxed_command(command, cwd);
     // stderr stays /dev/null on purpose: the MCP protocol is stdout-only and
@@ -270,6 +272,10 @@ impl Drop for Context7Client {
 mod tests {
     use super::*;
 
+    fn quote_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
     // Fake server speaking the REAL Context7 v4 protocol (JSONL transport,
     // resolve-library-id + query-docs tools) so the unit test pins the same
     // contract the live suite (tests/context7_live.rs) verifies.
@@ -303,10 +309,11 @@ for line in sys.stdin:
 
     #[test]
     fn client_handles_fake_mcp_server() {
+        let _env = crate::test_support::env_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let fake_path = dir.path().join("fake_c7.py");
         std::fs::write(&fake_path, FAKE_SERVER).unwrap();
-        let cmd = format!("python3 {}", fake_path.display());
+        let cmd = format!("python3 {}", quote_path(&fake_path));
         let mut client = start(&cmd, dir.path()).unwrap();
         let out = client.docs_for("fastapi/fastapi").unwrap();
         assert!(out.contains("CONTEXT7 EXTERNAL DOCUMENTATION"), "{out}");
@@ -316,12 +323,13 @@ for line in sys.stdin:
 
     #[test]
     fn client_speaks_jsonl_transport() {
+        let _env = crate::test_support::env_lock();
         // the real Context7 server emits JSONL (no Content-Length headers);
         // the client must tolerate both transports
         let dir = tempfile::TempDir::new().unwrap();
         let fake_path = dir.path().join("fake_c7_jsonl.py");
         std::fs::write(&fake_path, FAKE_SERVER).unwrap();
-        let cmd = format!("python3 {}", fake_path.display());
+        let cmd = format!("python3 {}", quote_path(&fake_path));
         let mut client = start(&cmd, dir.path()).unwrap();
         let out = client.docs_for("fastapi/fastapi").unwrap();
         assert!(out.contains("FastAPI route docs"), "{out}");
@@ -329,17 +337,18 @@ for line in sys.stdin:
 
     #[test]
     fn missing_server_errors() {
+        let _env = crate::test_support::env_lock();
         let dir = tempfile::TempDir::new().unwrap();
         assert!(start("python3 /nonexistent.py", dir.path()).is_err());
     }
 
     // SCC-225 sandbox enforcement: the child subprocess must inherit ONLY
-    // the allowlisted variables (PATH/HOME/TMPDIR/LANG/LC_ALL/SCC_*) — a
-    // secret in the parent environment must never reach it.
+    // the allowlisted variables (PATH/HOME/TMPDIR/LANG/LC_ALL) — a secret
+    // or unrecognized credential in the parent must never reach it.
     #[test]
     fn sandboxed_command_strips_inherited_secrets() {
-        // A secret sitting in the parent environment...
-        std::env::set_var("SECRET_TOKEN", "scc-test-hunter2");
+        let _env = crate::test_support::env_lock();
+        let _secret = crate::test_support::EnvVarGuard::set("SECRET_TOKEN", "scc-test-hunter2");
         let dir = tempfile::TempDir::new().unwrap();
         let fake = dir.path().join("dump_env.py");
         std::fs::write(
@@ -347,7 +356,7 @@ for line in sys.stdin:
             "import json, os, sys\nsys.stdout.write(json.dumps(sorted(os.environ.keys())) + \"\\n\")\n",
         )
         .unwrap();
-        let cmd = format!("python3 {}", fake.display());
+        let cmd = format!("python3 {}", quote_path(&fake));
         let output = super::super::sandboxed_command(&cmd, dir.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -373,14 +382,11 @@ for line in sys.stdin:
             "HOME must be preserved for the npx cache: {keys:?}"
         );
         // allowlist only — nothing else from the parent may leak through.
-        // The shell itself injects PWD/SHLVL/_ (and __CF_USER_TEXT_ENCODING
-        // on macOS) after exec; those are not parent inheritance.
         let shell_init = ["PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"];
         let leaked: Vec<&String> = keys
             .iter()
             .filter(|k| {
                 !matches!(k.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG" | "LC_ALL")
-                    && !k.starts_with("SCC_")
                     && !shell_init.contains(&k.as_str())
             })
             .collect();
@@ -391,9 +397,14 @@ for line in sys.stdin:
     }
 
     #[test]
+    // trace:v1 id=test.scc.context7.security-scc-env-allowlist work=WORK-SCC-001 verifies=REQ-SCC-API exercises=impl.scc.context7
     fn security_sandboxed_command_filters_scc_secrets() {
-        std::env::set_var("SCC_TEST_API_KEY", "sk-scc-test-secret");
-        std::env::set_var("SCC_CONTEXT7_TEST_KNOB", "safe");
+        let _env = crate::test_support::env_lock();
+        let _api_key = crate::test_support::EnvVarGuard::set("SCC_TEST_API_KEY", "sk-scc-test-secret");
+        let _knob = crate::test_support::EnvVarGuard::set("SCC_CONTEXT7_TEST_KNOB", "safe");
+        let _creds = crate::test_support::EnvVarGuard::set("SCC_CREDENTIALS", "plain-credential");
+        let _pat = crate::test_support::EnvVarGuard::set("SCC_GITHUB_PAT", "plain-pat");
+        let _key = crate::test_support::EnvVarGuard::set("SCC_CONTEXT7_KEY", "plain-key");
         let dir = tempfile::TempDir::new().unwrap();
         let fake = dir.path().join("dump_env.py");
         std::fs::write(
@@ -401,14 +412,12 @@ for line in sys.stdin:
             "import json, os, sys\nsys.stdout.write(json.dumps(sorted(os.environ.keys())) + \"\\n\")\n",
         )
         .unwrap();
-        let cmd = format!("python3 {}", fake.display());
+        let cmd = format!("python3 {}", quote_path(&fake));
         let output = super::super::sandboxed_command(&cmd, dir.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
             .unwrap();
-        std::env::remove_var("SCC_TEST_API_KEY");
-        std::env::remove_var("SCC_CONTEXT7_TEST_KNOB");
         assert!(
             output.status.success(),
             "fake env dump failed: {}",
@@ -417,25 +426,27 @@ for line in sys.stdin:
         let keys: Vec<String> =
             serde_json::from_str(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
         assert!(
-            !keys.iter().any(|k| k == "SCC_TEST_API_KEY"),
-            "SCC secret leaked into the child environment: {keys:?}"
+            !keys.iter().any(|k| k.starts_with("SCC_")),
+            "SCC_* variable leaked into the child environment: {keys:?}"
         );
         assert!(
-            keys.iter().any(|k| k == "SCC_CONTEXT7_TEST_KNOB"),
-            "non-secret SCC_* knob must be preserved: {keys:?}"
+            keys.iter().any(|k| k == "PATH"),
+            "PATH must still reach the child: {keys:?}"
         );
     }
 
     #[test]
+    // trace:v1 id=test.scc.context7.security-no-shell-operators work=WORK-SCC-001 verifies=REQ-SCC-API exercises=impl.scc.context7
     fn security_sandboxed_command_never_runs_shell_operators() {
+        let _env = crate::test_support::env_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let script = dir.path().join("ok.py");
         std::fs::write(&script, "print('ok')\n").unwrap();
         let marker = dir.path().join("pwned");
         let cmd = format!(
             "python3 {} ; touch {}",
-            script.display(),
-            marker.display()
+            quote_path(&script),
+            quote_path(&marker)
         );
         let output = super::super::sandboxed_command(&cmd, dir.path())
             .stdout(Stdio::piped())
@@ -447,7 +458,33 @@ for line in sys.stdin:
             "command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim(), "ok", "script must actually run: {stdout:?}");
         assert!(!marker.exists(), "shell operator executed");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context7.security-paths-with-spaces work=WORK-SCC-001 verifies=REQ-SCC-API exercises=impl.scc.context7
+    fn security_sandboxed_command_handles_paths_with_spaces() {
+        let _env = crate::test_support::env_lock();
+        let dir = tempfile::Builder::new()
+            .prefix("scc tmp ")
+            .tempdir()
+            .unwrap();
+        let script = dir.path().join("ok space.py");
+        std::fs::write(&script, "print('ok')\n").unwrap();
+        let cmd = format!("python3 {}", quote_path(&script));
+        let output = super::super::sandboxed_command(&cmd, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "quoted path failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 
     #[test]

@@ -49,7 +49,7 @@ def try_typecheck(ext_dir: Path) -> None:
             "strict": True,
             "skipLibCheck": True,
             "noEmit": True,
-            "types": [],
+            "types": ["node"],
         },
         "include": ["index.ts"],
     }
@@ -65,6 +65,7 @@ def try_typecheck(ext_dir: Path) -> None:
             "--ignore-scripts",
             "typescript",
             "@oh-my-pi/pi-coding-agent",
+            "@types/node@22",
         ],
         capture_output=True,
         text=True,

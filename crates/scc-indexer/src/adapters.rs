@@ -357,14 +357,19 @@ pub fn sandbox_violations(m: &AdapterManifest) -> Vec<String> {
     out
 }
 
+/// SCC-prefixed variables explicitly approved for adapter subprocesses.
+/// Everything else `SCC_*` is withheld, even names/values a secret heuristic
+/// would not recognize (`SCC_CREDENTIALS`, `SCC_GITHUB_PAT`, `SCC_CONTEXT7_KEY`).
+const SANDBOX_APPROVED_SCC_ENV: &[&str] = &[];
+
 /// Sandboxed subprocess spawn (SCC-225 enforcement): split `command` into
 /// argv without a shell and start it with a minimal environment — the
-/// parent's PATH, HOME, TMPDIR, LANG, LC_ALL, and non-secret `SCC_*`
-/// variables only, in deterministic order. Shell operators (`;`, `|`, `$()`,
-/// backticks, redirection) stay literal argv text, never interpreted.
-/// Nothing else is inherited: API keys and other secrets sitting in the
-/// parent environment never reach the child. `cwd` (the repo root) becomes
-/// the child's working directory.
+/// parent's PATH, HOME, TMPDIR, LANG, LC_ALL, and only explicitly approved
+/// non-secret `SCC_*` variables (currently none), in deterministic order.
+/// Shell operators (`;`, `|`, `$()`, backticks, redirection) stay literal
+/// argv text, never interpreted. Nothing else is inherited: API keys and
+/// unrecognized credentials sitting in the parent environment never reach
+/// the child. `cwd` (the repo root) becomes the child's working directory.
 ///
 /// HOME is kept because npx (the Context7 MCP launcher) caches packages
 /// under ~/.npm; without it every spawn would re-fetch from the network.
@@ -383,12 +388,10 @@ pub fn sandboxed_command(command: &str, cwd: &Path) -> std::process::Command {
             cmd.env(key, v);
         }
     }
-    // SCC_*: scc-controlled knobs (SCC_CONTEXT7_*, SCC_STATE_DIR, ...) are
-    // safe to propagate unless the name or value looks like a secret
-    // (SCC_API_KEY, SCC_TOKEN, …). Sorted so the child environment is
-    // deterministic.
+    // SCC_*: allowlist only; heuristic secret classification is not a
+    // boundary (unknown credential names must still be withheld).
     let mut scc_vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, v)| k.starts_with("SCC_") && !crate::redact::classify_secret(k, v))
+        .filter(|(k, _)| SANDBOX_APPROVED_SCC_ENV.contains(&k.as_str()))
         .collect();
     scc_vars.sort_by(|a, b| a.0.cmp(&b.0));
     for (key, value) in scc_vars {
@@ -398,8 +401,9 @@ pub fn sandboxed_command(command: &str, cwd: &Path) -> std::process::Command {
 }
 
 /// Split a configured command line into argv without shell expansion.
-/// Supports single/double quotes and backslash escapes; operators and
-/// expansions stay literal argv tokens.
+/// Supports single/double quotes; backslashes escape only whitespace/quotes
+/// outside quotes or `"` inside double quotes, preserving Windows path
+/// separators. Operators and expansions stay literal argv tokens.
 fn split_command(command: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
@@ -427,8 +431,14 @@ fn split_command(command: &str) -> Vec<String> {
                 let mut escaped = false;
                 for ch in chars.by_ref() {
                     if escaped {
-                        cur.push(ch);
                         escaped = false;
+                        if ch == '"' {
+                            cur.push('"');
+                        } else {
+                            // Preserve Windows separators: only \" is an escape.
+                            cur.push('\\');
+                            cur.push(ch);
+                        }
                     } else if ch == '\\' {
                         escaped = true;
                     } else if ch == '"' {
@@ -444,7 +454,11 @@ fn split_command(command: &str) -> Vec<String> {
             '\\' => {
                 in_progress = true;
                 match chars.next() {
-                    Some(ch) => cur.push(ch),
+                    Some(ch) if ch.is_whitespace() || ch == '\'' || ch == '"' => cur.push(ch),
+                    Some(ch) => {
+                        cur.push('\\');
+                        cur.push(ch);
+                    }
                     None => cur.push('\\'),
                 }
             }
@@ -1541,5 +1555,31 @@ mod tests {
         assert_eq!(rep.symbols, 2);
         // "d" unresolved -> external_api call edge
         assert_eq!(rep.calls, 1);
+    }
+
+    #[test]
+    fn split_command_preserves_windows_paths_and_quotes() {
+        assert_eq!(
+            super::split_command(
+                r#""C:\Program Files\node.exe" --config C:\Users\me\config.json"#
+            ),
+            vec![
+                r"C:\Program Files\node.exe".to_string(),
+                "--config".to_string(),
+                r"C:\Users\me\config.json".to_string()
+            ]
+        );
+        assert_eq!(
+            super::split_command(r#"python3 foo\ bar.py"#),
+            vec!["python3".to_string(), "foo bar.py".to_string()]
+        );
+        assert_eq!(
+            super::split_command(r#"\\server\share\tool.exe"#),
+            vec![r#"\\server\share\tool.exe"#.to_string()]
+        );
+        assert_eq!(
+            super::split_command("python3 \"a b\\c\""),
+            vec!["python3".to_string(), "a b\\c".to_string()]
+        );
     }
 }

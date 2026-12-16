@@ -744,6 +744,11 @@ impl Store {
             batch_depth: std::sync::atomic::AtomicUsize::new(0),
         };
         store.ensure_repository()?;
+        if id_source != "explicit" {
+            if let Some(remote) = store.meta_get("remote_url")?.filter(|s| !s.is_empty()) {
+                store.migrate_legacy_repo_id(None, Some(remote.as_str()))?;
+            }
+        }
         if id_source == "persistent" {
             store.refresh_repository_root()?;
         }
@@ -842,6 +847,103 @@ impl Store {
         self.repo_id = id;
         self.ensure_repository()?;
         self.meta_set("repo_id_source", "remote")?;
+        Ok(true)
+    }
+
+    /// Rewrite a persisted repository id produced by the pre-fix
+    /// credential-leaking remote sanitizer, across every stored URI column.
+    /// Returns true when a migration ran.
+// trace:v1 id=impl.scc.store.migrate-legacy-repo-id work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+    pub fn migrate_legacy_repo_id(
+        &mut self,
+        explicit: Option<&str>,
+        remote_url: Option<&str>,
+    ) -> Result<bool> {
+        if self.meta_get("repo_id_source")?.as_deref() == Some("explicit") {
+            return Ok(false);
+        }
+        let basename = self.repo_name.clone();
+        let Some(new_id) = scc_core::identity::legacy_repo_id_correction(
+            &self.repo_id,
+            explicit,
+            remote_url,
+            &basename,
+        ) else {
+            return Ok(false);
+        };
+        let old_id = self.repo_id.clone();
+        let old_prefix = format!("repo://{old_id}");
+        let new_prefix = format!("repo://{new_id}");
+        let _sp = self.nest()?;
+        let tables: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table'
+                   AND name NOT LIKE 'sqlite_%'
+                   AND name NOT LIKE 'entities_fts%'
+                   AND name NOT LIKE 'symbols_fts%'
+                   AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'
+                 ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for table in tables {
+            let qtable = sqlite_quote_ident(&table);
+            let cols: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({qtable})"))?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            for (col, ty) in cols {
+                let up = ty.to_ascii_uppercase();
+                if !(up.is_empty()
+                    || up.contains("TEXT")
+                    || up.contains("CHAR")
+                    || up.contains("CLOB"))
+                {
+                    continue;
+                }
+                let qcol = sqlite_quote_ident(&col);
+                let sql = format!(
+                    "UPDATE {qtable} SET {qcol} = replace({qcol}, ?1, ?2) WHERE instr({qcol}, ?1) > 0"
+                );
+                self.conn
+                    .execute(&sql, params![&old_prefix, &new_prefix])?;
+            }
+        }
+        self.conn.execute(
+            "UPDATE repositories SET id = ?1 WHERE id = ?2",
+            params![&new_id, &old_id],
+        )?;
+        self.conn.execute("DELETE FROM entities_fts", [])?;
+        self.conn.execute(
+            "INSERT INTO entities_fts (id, kind, name, attributes)
+             SELECT id, kind, name, attributes FROM entities",
+            [],
+        )?;
+        if let Some(url) = remote_url {
+            self.meta_set(
+                "remote_url",
+                &scc_core::identity::strip_remote_credentials(url),
+            )?;
+        }
+        self.meta_set("repo_id_source", "remote")?;
+        _sp.commit()?;
+        self.repo_id = new_id;
         Ok(true)
     }
 
@@ -1163,7 +1265,7 @@ impl Store {
     /// occurrences is deleted entirely (with its edges) — so purging one
     /// file never deletes a schema another file still uses, and the
     /// derived occurrence count naturally reflects the survivors.
-// trace:exempt reason=internal-detail
+// trace:v1 id=impl.scc.store.purge-path work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn purge_path(&self, path: &str) -> Result<()> {
         let _sp = self.nest()?;
         // concepts this path's occurrences attach to — captured before any
@@ -1225,6 +1327,29 @@ impl Store {
             }
             v
         };
+        // Entity ids removed below; their entities_fts rows must go too
+        // (FTS rows are not FK-cascaded and otherwise stay searchable).
+        let purged_entity_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM entities
+                 WHERE id LIKE ?1
+                    OR (sources LIKE ?2 AND kind NOT IN (?3, ?4))",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    format!("%/symbol/{path}/%"),
+                    format!("%\"{path}\"%"),
+                    scc_core::kinds::SCHEMA,
+                    scc_core::kinds::REACTIVE
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
         self.conn.execute("DELETE FROM symbols WHERE file = ?1", params![path])?;
         self.conn.execute("DELETE FROM imports WHERE file = ?1", params![path])?;
         self.conn.execute("DELETE FROM evidence WHERE path = ?1", params![path])?;
@@ -1272,6 +1397,12 @@ impl Store {
                 scc_core::kinds::REACTIVE
             ],
         )?;
+        for eid in &purged_entity_ids {
+            self.conn.execute(
+                "DELETE FROM entities_fts WHERE id = ?1",
+                params![eid],
+            )?;
+        }
         self.conn.execute(
             "DELETE FROM relationships WHERE source_path = ?1",
             params![path],
@@ -1342,6 +1473,17 @@ impl Store {
             }
         }
         _sp.commit()?;
+        Ok(())
+    }
+
+    /// Delete entity FTS rows whose entity row is gone. Older indexers left
+    /// these behind when purging paths, leaving remote values searchable.
+// trace:v1 id=impl.scc.store.purge-orphan-entity-fts work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+    pub fn purge_orphan_entity_fts(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM entities_fts WHERE id NOT IN (SELECT id FROM entities)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -2896,6 +3038,11 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
 }
 
 // trace:exempt reason=internal-detail
+fn sqlite_quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+// trace:exempt reason=internal-detail
 pub fn parse_provenance(s: &str) -> Provenance {
     match s {
         "EXTRACTED" => Provenance::Extracted,
@@ -3082,6 +3229,98 @@ mod tests {
         t.insert_entity(&Entity::new("x", "symbol", "f"), &["a.py".into()]).unwrap();
         assert!(!t.adopt_stable_identity(Some("other"), None).unwrap());
         assert_eq!(t.repo_id, "github.com/acme/billing");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.store.migrate-legacy-repo-id work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.store.migrate-legacy-repo-id
+    fn security_migrate_legacy_repo_id_rewrites_store() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = dir.path().join("scc.db");
+        let old = "ss-github.com/org/repo";
+        let url = "https://u:p@ss@github.com/org/repo.git";
+        {
+            let s = Store::open(&db, &root).unwrap();
+            s.conn
+                .execute(
+                    "UPDATE repositories SET id = ?1 WHERE id = ?2",
+                    rusqlite::params![old, s.repo_id],
+                )
+                .unwrap();
+            s.meta_set("remote_url", url).unwrap();
+            let old_file = format!("repo://{old}/file/app.py");
+            let mut e = Entity::new(
+                old_file.clone(),
+                scc_core::kinds::FILE,
+                "app.py",
+            );
+            e.attr("link", format!("repo://{old}/symbol/app.py/f"));
+            s.insert_entity(&e, &["app.py".into()]).unwrap();
+            s.insert_relationship(
+                &Relationship::new(
+                    "rel:legacy",
+                    old_file,
+                    scc_core::predicates::CONTAINS,
+                    format!("repo://{old}/symbol/app.py/f"),
+                    Provenance::Extracted,
+                ),
+                "app.py",
+            )
+            .unwrap();
+            s.meta_set(
+                "workspace:app",
+                &format!("{{\"member\":\"repo://{old}/package/app\"}}"),
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db, &root).unwrap();
+        let new = "github.com/org/repo";
+        assert_eq!(s.repo_id, new);
+        let new_file = format!("repo://{new}/file/app.py");
+        assert!(s.get_entity(&new_file).unwrap().is_some());
+        assert!(s.get_entity(&format!("repo://{old}/file/app.py")).unwrap().is_none());
+        let (subj, obj): (String, String) = s
+            .conn
+            .query_row(
+                "SELECT subject, object FROM relationships WHERE id = 'rel:legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(subj, new_file);
+        assert_eq!(obj, format!("repo://{new}/symbol/app.py/f"));
+        let workspace = s.meta_get("workspace:app").unwrap().unwrap();
+        assert!(workspace.contains(&format!("repo://{new}/package/app")));
+        assert!(!workspace.contains(old));
+        let remote = s.meta_get("remote_url").unwrap().unwrap();
+        assert_eq!(remote, "https://github.com/org/repo.git");
+        assert!(!remote.contains("p@ss"));
+        assert!(s
+            .search_entities("app", 10)
+            .unwrap()
+            .iter()
+            .any(|e| e.id == new_file));
+        let repo_row: String = s
+            .conn
+            .query_row("SELECT id FROM repositories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(repo_row, new);
+        let old_rows: i64 = s
+            .conn
+            .query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM entities
+                    WHERE id LIKE ?1 OR attributes LIKE ?1 OR sources LIKE ?1)
+                 + (SELECT COUNT(*) FROM relationships
+                    WHERE subject LIKE ?1 OR object LIKE ?1)
+                 + (SELECT COUNT(*) FROM repositories WHERE id LIKE ?1)
+                 + (SELECT COUNT(*) FROM meta WHERE value LIKE ?1)",
+                rusqlite::params![format!("%{old}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_rows, 0, "legacy repo id remains in store");
     }
 
 
@@ -3451,6 +3690,37 @@ mod tests {
         assert_eq!(s.symbols_in_file("a.py").unwrap().len(), 0);
         assert_eq!(s.all_relationships().unwrap().len(), 0);
         assert!(s.get_evidence("evidence:1").unwrap().is_none());
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.store.security-purge-path-removes-entities-fts work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.store.purge-path
+    fn security_purge_path_removes_entities_fts() {
+        let (s, _d) = tmp_store();
+        let repo = s.repo_id.clone();
+        let file = scc_core::entity_id(&repo, scc_core::kinds::FILE, "a.py");
+        let cfg = scc_core::entity_id(&repo, scc_core::kinds::CONFIGURATION, "configurable");
+        s.insert_entity(
+            &Entity::new(file.clone(), scc_core::kinds::FILE, "a.py"),
+            &["a.py".into()],
+        )
+        .unwrap();
+        s.insert_entity(
+            &Entity::new(cfg.clone(), scc_core::kinds::CONFIGURATION, "configurable"),
+            &["a.py".into()],
+        )
+        .unwrap();
+        assert_eq!(s.search_entities("configurable", 10).unwrap().len(), 1);
+        s.purge_path("a.py").unwrap();
+        assert_eq!(s.search_entities("configurable", 10).unwrap().len(), 0);
+        let remaining: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entities_fts WHERE id IN (?1, ?2)",
+                rusqlite::params![file, cfg],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "purge_path must delete entities_fts rows");
     }
 
     #[test]

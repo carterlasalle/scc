@@ -5,6 +5,7 @@
 //! ensures only references (variable names) are stored, never values.
 
 /// Heuristic secret-value classifiers. `None` = not secret.
+// trace:v1 id=impl.scc.index.redact.classify-secret work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn classify_secret(key: &str, value: &str) -> bool {
     let k = key.to_ascii_lowercase();
     let key_hint = ["password", "passwd", "secret", "token", "api_key", "apikey", "access_key", "private_key", "client_secret", "auth"]
@@ -43,6 +44,7 @@ pub fn redact_value(value: &str) -> String {
 /// inside quotes, unquoted values drop inline ` #` comments, and a trailing
 /// comment after a closing quote is ignored. Unclosed quotes keep the content
 /// after the quote so secret classification can still see the value.
+// trace:v1 id=impl.scc.index.redact.parse-env-value work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn parse_env_value(raw: &str) -> String {
     let v = raw.trim();
     if v.is_empty() {
@@ -84,6 +86,7 @@ fn parse_env_value(raw: &str) -> String {
 /// prefixes, comments, quotes (including `#` inside quotes), and inline
 /// comments. Values are returned raw (not redacted) for classification;
 /// callers persist only keys.
+// trace:v1 id=impl.scc.index.redact.parse-env-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn parse_env_file(content: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in content.lines() {
@@ -138,6 +141,7 @@ EMPTY=
     }
 
     #[test]
+    // trace:v1 id=test.scc.index.redact.security-parse-env-quotes-and-export work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.index.redact.parse-env-file
     fn security_parse_env_quotes_and_export() {
         let content = r#"
 export EXPORTED=from-export

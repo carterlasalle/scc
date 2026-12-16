@@ -1056,6 +1056,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.scan.security-option-like-paths work=WORK-SI-MMMJA4G6 verifies=REQ-SI-NX53P4B7 exercises=impl.crates-scc-indexer-src-scan.explain-scan
     fn security_explain_scan_handles_option_like_paths() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();

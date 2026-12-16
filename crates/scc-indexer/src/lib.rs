@@ -48,6 +48,42 @@ use scc_store::Store;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialize tests that mutate process-global environment variables.
+    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set an env var for one test and restore it on drop.
+    pub(crate) struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
     #[error("store: {0}")]
@@ -231,6 +267,10 @@ impl Indexer {
         // Stable identity (§XIV): explicit config id or git remote wins on
         // fresh databases; loaded databases keep their persistent id.
         let remote = git::resolve_git(&store.root).remote_url;
+        let _ = store.migrate_legacy_repo_id(
+            config.repository.id.as_deref(),
+            remote.as_deref(),
+        );
         let _ = store.adopt_stable_identity(
             config.repository.id.as_deref(),
             remote.as_deref(),
@@ -339,13 +379,24 @@ impl Indexer {
             .into_iter()
             .map(|(p, h, _l, _k, _s)| (p, h))
             .collect();
+        // Scanner semantics changed: reprocess every file once so stale
+        // configuration-reference entities and FTS rows (including values
+        // leaked by older scanners) are purged even when hashes match.
+        let configrefs_stale = self
+            .store
+            .meta_get("configrefs_version")?
+            .as_deref()
+            != Some(configrefs::SCANNER_VERSION);
+        if configrefs_stale {
+            self.store.purge_orphan_entity_fts()?;
+        }
 
         let mut changed: Vec<ScannedFile> = Vec::new();
         let mut added: Vec<ScannedFile> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
         for f in &scanned {
             match existing.get(&f.path) {
-                Some(h) if *h == f.hash => {}
+                Some(h) if *h == f.hash && !configrefs_stale => {}
                 Some(_) => changed.push(f.clone()),
                 None => added.push(f.clone()),
             }
@@ -368,8 +419,12 @@ impl Indexer {
         };
 
         let git_info = git::resolve_git(&self.store.root);
-        self.store
-            .meta_set("remote_url", git_info.remote_url.as_deref().unwrap_or(""))?;
+        let remote_public = git_info
+            .remote_url
+            .as_deref()
+            .map(scc_core::identity::strip_remote_credentials)
+            .unwrap_or_default();
+        self.store.meta_set("remote_url", &remote_public)?;
         self.store.meta_set("revision", &git_info.revision)?;
 
         if existing.is_empty() && removed.is_empty() && changed.is_empty() && added.is_empty() {
@@ -663,6 +718,10 @@ impl Indexer {
             bridges::link_rpc_bridges(&self.store)?;
         }
 
+        if configrefs_stale {
+            self.store
+                .meta_set("configrefs_version", configrefs::SCANNER_VERSION)?;
+        }
         self.store.finish_snapshot(snapshot_id, report.indexed)?;
         self.store.cache_clear()?;
         // Revision recording happens in the caller AFTER recompile: the
@@ -773,6 +832,11 @@ impl Indexer {
     /// Refresh specific paths (watch events / post-edit). Unknown paths are
     /// ignored. Returns the number of files re-indexed.
     pub fn refresh_paths(&self, paths: &[String]) -> Result<IndexReport, IndexError> {
+        if self.store.meta_get("configrefs_version")?.as_deref()
+            != Some(configrefs::SCANNER_VERSION)
+        {
+            return self.index();
+        }
         let (scanned_vec, scan_stats) =
             scan::scan_repo_with_stats(&self.store.root, &self.config.index)?;
         self.store.meta_set(
@@ -4020,6 +4084,67 @@ class Svc {
         assert!(
             !calls.iter().any(|r| r.object == helper),
             "angle include must not pin in-repo stdio.h: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn security_configrefs_upgrade_purges_stale_entities_and_fts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("app.py"),
+            "import os\n\nx = os.getenv(\"REAL_KEY\")\n",
+        )
+        .unwrap();
+        let (idx, _t) = indexer_for(root);
+        idx.index().unwrap();
+        let repo = idx.store.repo_id.clone();
+        let leaked = scc_core::Entity::new(
+            scc_core::entity_id(&repo, scc_core::kinds::CONFIGURATION, "sk-live-secret"),
+            scc_core::kinds::CONFIGURATION,
+            "sk-live-secret",
+        );
+        idx.store.insert_entity(&leaked, &["app.py".into()]).unwrap();
+        let orphan = scc_core::Entity::new(
+            "repo://gone/configuration/sk-orphan-secret~000000",
+            scc_core::kinds::CONFIGURATION,
+            "sk-orphan-secret",
+        );
+        idx.store.insert_entity(&orphan, &["app.py".into()]).unwrap();
+        idx.store
+            .conn
+            .execute(
+                "DELETE FROM entities WHERE id = ?1",
+                scc_store::rusqlite::params![&orphan.id],
+            )
+            .unwrap();
+        idx.store.meta_set("configrefs_version", "1").unwrap();
+
+        idx.index().unwrap();
+
+        assert!(idx.store.get_entity(&leaked.id).unwrap().is_none());
+        for (label, id) in [("leaked", &leaked.id), ("orphan", &orphan.id)] {
+            let fts: i64 = idx
+                .store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM entities_fts WHERE id = ?1",
+                    scc_store::rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fts, 0, "stale {label} FTS row survived upgrade");
+        }
+        let real = scc_core::entity_id(&repo, scc_core::kinds::CONFIGURATION, "REAL_KEY");
+        assert!(idx.store.get_entity(&real).unwrap().is_some());
+        assert!(idx
+            .store
+            .search_entities("sk-live-secret", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            idx.store.meta_get("configrefs_version").unwrap().as_deref(),
+            Some(configrefs::SCANNER_VERSION)
         );
     }
 

@@ -45,11 +45,13 @@ enum Col {
 }
 
 /// Quote one SQLite identifier (doubling embedded double quotes).
+// trace:v1 id=impl.scc.indexer.adapters.cbm.quote-ident work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 /// Open the untrusted CBM snapshot read-only: import must never mutate it.
+// trace:v1 id=impl.scc.indexer.adapters.cbm.open-read-only work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn open_cbm_db(path: &Path) -> Result<scc_store::rusqlite::Connection, String> {
     scc_store::rusqlite::Connection::open_with_flags(
         path,
@@ -58,6 +60,7 @@ fn open_cbm_db(path: &Path) -> Result<scc_store::rusqlite::Connection, String> {
     .map_err(|e| format!("cbm sqlite: {e}"))
 }
 
+// trace:v1 id=impl.scc.indexer.adapters.cbm.table-columns work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn table_columns(conn: &scc_store::rusqlite::Connection, table: &str) -> Result<Vec<String>, String> {
     let mut s = conn
         .prepare(&format!("PRAGMA table_info({})", quote_ident(table)))
@@ -90,6 +93,7 @@ fn classify_column(name: &str) -> Col {
 }
 
 /// Import a CBM graph snapshot (plain SQLite or `.zst`).
+// trace:v1 id=impl.scc.indexer.adapters.cbm.import-cbm work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_cbm(store: &Store, path: &Path) -> Result<CbmReport, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cbm: {e}"))?;
     let sqlite_bytes = if raw.len() >= 4 && &raw[..4] == b"(\xb5/\xfd" {
@@ -345,6 +349,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.indexer.adapters.cbm.security-quotes-identifiers work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.indexer.adapters.cbm.quote-ident
     fn security_quotes_cbm_identifiers() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("graph.db");
@@ -366,6 +371,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.indexer.adapters.cbm.security-open-read-only work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.indexer.adapters.cbm.open-read-only
     fn security_open_cbm_db_is_read_only() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("graph.db");
