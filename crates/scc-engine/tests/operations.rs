@@ -5,6 +5,27 @@
 
 use serde_json::json;
 
+// trace:exempt reason=test-helper
+fn enable_plugins(root: &std::path::Path, ids: &[&str]) {
+    use serde_yaml::Value;
+    let dir = root.join(".scc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    let mut doc: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_yaml::from_str(&t).ok())
+        .unwrap_or_else(|| Value::Mapping(Default::default()));
+    let map = doc.as_mapping_mut().expect("config mapping");
+    if !map.contains_key(Value::String("plugins".into())) {
+        map.insert(Value::String("plugins".into()), Value::Mapping(Default::default()));
+    }
+    if let Some(Value::Mapping(pmap)) = map.get_mut(Value::String("plugins".into())) {
+        let enabled: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        pmap.insert(Value::String("enabled".into()), serde_yaml::to_value(enabled).unwrap());
+    }
+    std::fs::write(&path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+}
+
 // trace:v1 id=test.scc-engine-operations.fixture work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-exports.model-get
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -192,6 +213,7 @@ fn selection_required_unions_engine_and_plugin() {
     ).unwrap();
     std::fs::write(plugdir.join("plugin.py"),
         "import json, sys\nprint(json.dumps({\"output\": {\"required\": [\"entry:acme\"]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.cov"]);
     let out = scc_engine::invoke(&root, "selection.required",
         serde_json::json!({"goal": "hello"})).unwrap();
     assert!(out["required"].as_array().unwrap().iter().any(|x| x == "entry:acme"), "{out}");
@@ -512,7 +534,15 @@ fn extensions_section_preserves_plugin_facts() {
         "relationships": [],
         "evidence": [{"id": "plugin:acme.demo/ev1", "type": "test", "path": "main.py"}],
     });
-    // Validation requires evidence ids present; commit via the op.
+    // Validation requires evidence ids present; commit via an active,
+    // graph.contribute-granted plugin.
+    let plugdir = root.join(".scc").join("plugins").join("acme.demo");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[permissions]\ngraph_contribute = true\n",
+    ).unwrap();
+    enable_plugins(&root, &["acme.demo"]);
     let v = scc_engine::invoke(&root, "plugins.contribute",
         serde_json::json!({"plugin": "acme.demo", "batch": batch})).unwrap();
     assert!(v.get("entities").is_some(), "{v}");
