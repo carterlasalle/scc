@@ -3513,16 +3513,13 @@ fn mixed(v: Order, w: Invoice) {
     #[test]
     // trace:v1 id=test.scc.extract.rust.issue65-comment-attrs verifies=REQ-SCC-IR exercises=impl.scc.extract.rust
     fn issue65_plain_comment_does_not_break_attributes() {
-        let ef = extract(
-            r#"#[test]
-// trace:v1 id=test.demo
-fn marked() {}
-
-#[derive(Debug)]
-// note between attribute and item
-struct Thing;
-"#,
+        // Build the trace-like comment at runtime so TraceLayer's line scanner
+        // does not index the fixture text as a real marker.
+        let fixture = format!(
+            "#[test]\n// {} id=test.demo\nfn marked() {{}}\n\n#[derive(Debug)]\n// note between attribute and item\nstruct Thing;\n",
+            "trace:v1"
         );
+        let ef = extract(&fixture);
         assert_eq!(ef.tests.len(), 1, "tests: {:?}", ef.tests);
         assert_eq!(ef.tests[0].name, "marked");
         assert!(
