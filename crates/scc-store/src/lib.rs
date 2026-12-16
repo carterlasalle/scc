@@ -1425,6 +1425,39 @@ impl Store {
         exported: bool,
         docstring: Option<&str>,
     ) -> Result<i64> {
+        // Idempotent per declaration: adapter re-imports (start_line=0) must
+        // replace the existing row instead of appending duplicate `symbols`
+        // rows. Native files purge before writing, so no unrelated rows are
+        // matched.
+        let old: Vec<(i64, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, signature FROM symbols
+                 WHERE file = ?1 AND name = ?2 AND start_line = ?3 AND end_line = ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![file, name, start_line as i64, end_line as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )?;
+            let mut out: Vec<(i64, Option<String>)> = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, old_sig) in old {
+            self.conn
+                .execute("DELETE FROM symbols WHERE id = ?1", params![id])?;
+            if let Ok(rowid) = self.conn.query_row(
+                "SELECT rowid FROM symbols_fts
+                 WHERE file = ?1 AND name = ?2 AND signature = ?3 LIMIT 1",
+                params![file, name, old_sig.as_deref().unwrap_or("")],
+                |r| r.get::<_, i64>(0),
+            ) {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM symbols_fts WHERE rowid = ?1", params![rowid]);
+            }
+        }
         self.conn.execute(
             "INSERT INTO symbols (file, name, symbol_kind, signature, start_line, end_line, exported, docstring)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

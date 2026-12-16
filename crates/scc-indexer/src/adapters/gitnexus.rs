@@ -299,6 +299,11 @@ pub fn import_gitnexus(store: &Store, path: &Path) -> Result<GitnexusReport, Str
         )?;
     }
 
+    if report.symbols > 0 || report.edges > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("gitnexus: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
 }
 

@@ -87,33 +87,27 @@ fn parse_records(text: &str) -> Vec<BeadIssue> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    // JSONL: multiple lines each parseable as an object
-    if trimmed.contains('\n') {
-        let lines: Vec<BeadIssue> = trimmed
-            .lines()
-            .filter_map(|l| serde_json::from_str::<BeadIssue>(l.trim()).ok())
-            .collect();
-        if !lines.is_empty() {
-            return lines;
-        }
+    // Try a whole JSON document first: pretty-printed arrays/envelopes
+    // contain newlines but are not JSONL. Otherwise fall back to JSONL.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let data = v.get("data").unwrap_or(&v);
+        return match data {
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| serde_json::from_value::<BeadIssue>(x.clone()).ok())
+                .collect(),
+            serde_json::Value::Object(_) => serde_json::from_value::<BeadIssue>(data.clone())
+                .ok()
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
     }
-    // single object / array / envelope
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    let data = v
-        .get("data")
-        .unwrap_or(&v);
-    match data {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|x| serde_json::from_value::<BeadIssue>(x.clone()).ok())
-            .collect(),
-        serde_json::Value::Object(_) => {
-            serde_json::from_value::<BeadIssue>(data.clone()).ok().into_iter().collect()
-        }
-        _ => Vec::new(),
-    }
+    // JSONL: one record per line
+    trimmed
+        .lines()
+        .filter_map(|l| serde_json::from_str::<BeadIssue>(l.trim()).ok())
+        .collect()
 }
 
 /// Import beads records from a file (`.beads/issues.jsonl` or a `bd --json`
@@ -169,6 +163,11 @@ pub fn import_beads(store: &Store, path: &std::path::Path) -> Result<BeadsReport
                 .map_err(|e| e.to_string())?;
             report.dependencies += 1;
         }
+    }
+    if report.tasks > 0 || report.dependencies > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("beads: bump evidence epoch: {e}"))?;
     }
     Ok(report)
 }

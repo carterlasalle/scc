@@ -339,7 +339,11 @@ fn extract_package_json(path: &str, content: &str, repo_id: &str, out: &mut Conf
         e.attr("path", serde_json::json!(m));
         out.entities.push(e);
         let rel = Relationship::new(
-            scc_core::relationship_id(0), // id patched by writer
+            crate::write::rel_id(&[
+                &format!("repo://{repo_id}"),
+                scc_core::predicates::CONTAINS,
+                &id,
+            ]),
             format!("repo://{repo_id}"),
             scc_core::predicates::CONTAINS,
             id,
@@ -421,7 +425,11 @@ fn extract_compose(path: &str, content: &str, repo_id: &str, out: &mut ConfigExt
             for d in dep_names {
                 let dep_id = scc_core::entity_id(repo_id, kinds::DEPLOYMENT_UNIT, &d);
                 let rel = Relationship::new(
-                    scc_core::relationship_id(0),
+                    crate::write::rel_id(&[
+                        &id,
+                        scc_core::predicates::DEPENDS_ON,
+                        &dep_id,
+                    ]),
                     id.clone(),
                     scc_core::predicates::DEPENDS_ON,
                     dep_id,

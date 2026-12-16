@@ -86,7 +86,6 @@ pub fn import_evidence(root: &Path, format: &str, file: &str) -> crate::Result<s
         }
     }
     .map_err(crate::EngineError::Other)?;
-    store.bump_epoch(scc_store::ModelEpochKind::Evidence)?;
     crate::index::recompile(&store)?;
     Ok(report)
 }

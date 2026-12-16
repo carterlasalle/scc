@@ -346,6 +346,17 @@ pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport,
         }
     }
 
+    if report.requirements > 0
+        || report.decisions > 0
+        || report.implementations > 0
+        || report.tests > 0
+        || report.work_items > 0
+        || report.relationships > 0
+    {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("tracelayer: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
 }
 

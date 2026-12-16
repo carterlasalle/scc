@@ -876,6 +876,11 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
         }
     }
 
+    if report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("scip: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
 }
 
@@ -1047,6 +1052,11 @@ pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
         }
     }
 
+    if report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("ccg: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
 }
 

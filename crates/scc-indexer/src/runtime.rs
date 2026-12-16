@@ -245,6 +245,7 @@ pub fn ingest_otlp_json(store: &Store, body: &str) -> Result<TraceStats, String>
 
     // Flatten spans, attaching each span's service name from its resource.
     let mut spans: Vec<SpanInfo> = Vec::new();
+    let mut missing_span_seq = 0usize;
     for rs in payload.resource_spans {
         let resource_attrs: &[Attr] = rs
             .resource
@@ -269,9 +270,18 @@ pub fn ingest_otlp_json(store: &Store, body: &str) -> Result<TraceStats, String>
                     .and_then(json_u64)
                     .map(|code| code == 2)
                     .unwrap_or(false);
+                let raw_span_id = sp.span_id.unwrap_or_default();
+                let span_id = if raw_span_id.is_empty() {
+                    // Missing span ids must not collide in the per-trace map
+                    // (one empty key would overwrite every earlier span).
+                    missing_span_seq += 1;
+                    format!("__scc_missing_span_{missing_span_seq}")
+                } else {
+                    raw_span_id
+                };
                 spans.push(SpanInfo {
                     trace_id: sp.trace_id.unwrap_or_default(),
-                    span_id: sp.span_id.unwrap_or_default(),
+                    span_id,
                     parent_span_id: sp.parent_span_id.filter(|p| !p.is_empty()),
                     service: service.clone(),
                     latency_ms,

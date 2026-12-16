@@ -243,12 +243,13 @@ pub fn affected_closure(graph: &RealityGraph, changed_files: &[String]) -> Affec
         }
     }
     for f in changed_files {
+        let fid = scc_core::entity_id(&graph.repo_id, scc_core::kinds::FILE, f);
         let mut found = false;
         for c in &graph.components {
             for r in graph.out_pred(&c.id, scc_core::predicates::CONTAINS) {
-                // Component CONTAINS file-entity ids; file ids end with
-                // the path (`repo:{id}/file/{path}`) or equal it.
-                if r.object == *f || r.object.ends_with(&format!("/{f}")) {
+                // Component CONTAINS the injective file entity id (or legacy
+                // raw path in hand-built graphs).
+                if r.object == *f || r.object == fid {
                     components.insert(c.id.clone());
                     found = true;
                     break;
@@ -259,11 +260,19 @@ pub fn affected_closure(graph: &RealityGraph, changed_files: &[String]) -> Affec
             }
         }
         if !found {
-            // Purge-safe fallback: any symbol still owned whose id embeds
-            // the file path (`.../symbol/{path}/{name}`) proves the file's
-            // previous owner. New files with no symbols stay unbounded.
+            // Purge-safe fallback: any symbol still owned whose file attr
+            // (or id) proves the file's previous owner. New files with no
+            // symbols stay unbounded.
             for (sym, owner) in &sym_owner {
-                if sym.contains(&format!("/symbol/{f}/")) || sym.ends_with(&format!("/symbol/{f}")) {
+                let sym_file = graph
+                    .entities
+                    .get(sym)
+                    .and_then(|e| e.attributes.get("file"))
+                    .and_then(|v| v.as_str());
+                if sym_file == Some(f.as_str())
+                    || sym.contains(&format!("/symbol/{f}/"))
+                    || sym.ends_with(&format!("/symbol/{f}"))
+                {
                     components.insert(owner.clone());
                     found = true;
                     break;
