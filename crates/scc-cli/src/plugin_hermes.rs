@@ -28,6 +28,7 @@ pub fn hermes_home() -> std::path::PathBuf {
 
 /// `scc setup hermes` — install and enable the Hermes plugin.
 // trace:exempt reason=internal-detail  # installer glue; behavior traced at impl.scc.hermes
+#[allow(clippy::map_entry)]
 pub fn cmd_setup_hermes(root: &Path) -> crate::Result<()> {
     let home = hermes_home();
     let plugin_dir = home.join("plugins/scc");
@@ -43,24 +44,71 @@ pub fn cmd_setup_hermes(root: &Path) -> crate::Result<()> {
     }
     println!("installed Hermes plugin -> {}", plugin_dir.display());
 
-    // enable in config.yaml: plugins.enabled must contain "scc"
+    // Enable in config.yaml: merge into plugins.enabled with a YAML parser
+    // (a blind EOF append corrupts any trailing section).
     let config_path = home.join("config.yaml");
-    let mut config = if config_path.exists() {
-        std::fs::read_to_string(&config_path).unwrap_or_default()
+    let config_text = if config_path.exists() {
+        std::fs::read_to_string(&config_path)?
     } else {
         String::new()
     };
-    let mut changed = false;
-    if !config.contains("plugins:") {
-        config.push_str("\nplugins:\n  enabled:\n    - scc\n");
-        changed = true;
-    } else if !config.contains("- scc") && !config.contains("scc") {
-        // append scc to the enabled list (best-effort line append)
-        config.push_str("    - scc\n");
-        changed = true;
+    let mut root_val: serde_yaml::Value = if config_text.trim().is_empty() {
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+    } else {
+        serde_yaml::from_str(&config_text).map_err(|e| {
+            crate::CliError::Other(format!("cannot parse {}: {e}", config_path.display()))
+        })?
+    };
+    let Some(config_map) = root_val.as_mapping_mut() else {
+        return Err(crate::CliError::Other(format!(
+            "{} must contain a YAML mapping",
+            config_path.display()
+        )));
+    };
+    let plugins_key = serde_yaml::Value::String("plugins".to_string());
+    if config_map.get(&plugins_key).is_none() {
+        config_map.insert(
+            plugins_key.clone(),
+            serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+        );
     }
+    let changed = {
+        let plugins = config_map.get_mut(&plugins_key).unwrap();
+        if plugins.is_null() {
+            *plugins = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        }
+        let Some(plugins_map) = plugins.as_mapping_mut() else {
+            return Err(crate::CliError::Other(format!(
+                "{}: plugins must be a mapping",
+                config_path.display()
+            )));
+        };
+        let enabled_key = serde_yaml::Value::String("enabled".to_string());
+        if plugins_map.get(&enabled_key).is_none() {
+            plugins_map.insert(enabled_key.clone(), serde_yaml::Value::Sequence(Vec::new()));
+        }
+        let enabled = plugins_map.get_mut(&enabled_key).unwrap();
+        if enabled.is_null() {
+            *enabled = serde_yaml::Value::Sequence(Vec::new());
+        }
+        let Some(list) = enabled.as_sequence_mut() else {
+            return Err(crate::CliError::Other(format!(
+                "{}: plugins.enabled must be a sequence",
+                config_path.display()
+            )));
+        };
+        if list.iter().any(|v| v.as_str() == Some("scc")) {
+            false
+        } else {
+            list.push(serde_yaml::Value::String("scc".to_string()));
+            true
+        }
+    };
     if changed {
-        std::fs::write(&config_path, config)?;
+        let out = serde_yaml::to_string(&root_val).map_err(|e| {
+            crate::CliError::Other(format!("cannot serialize {}: {e}", config_path.display()))
+        })?;
+        std::fs::write(&config_path, out)?;
     }
     println!("enabled 'scc' in {}", config_path.display());
 
@@ -93,6 +141,11 @@ mod tests {
     fn install_writes_plugin_and_enables() {
         let dir = tempfile::TempDir::new().unwrap();
         std::env::set_var("HERMES_HOME", dir.path());
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "plugins:\n  enabled:\n    - other\nlogging:\n  level: info\n",
+        )
+        .unwrap();
         let root = tempfile::TempDir::new().unwrap();
         cmd_setup_hermes(root.path()).unwrap();
         let plugin = dir.path().join("plugins/scc");
@@ -102,8 +155,31 @@ mod tests {
         assert!(plugin.join("tools.py").exists());
         assert!(plugin.join("skills/scc-system-context/SKILL.md").exists());
         let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
-        assert!(config.contains("enabled"), "{config}");
-        assert!(config.contains("scc"), "{config}");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&config).unwrap();
+        let enabled: Vec<&str> = parsed
+            .get("plugins")
+            .and_then(|p| p.get("enabled"))
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(enabled.contains(&"other"), "existing plugins survive: {config}");
+        assert!(enabled.contains(&"scc"), "scc enabled: {config}");
+        let logging_level = parsed
+            .get("logging")
+            .and_then(|l| l.get("level"))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            logging_level,
+            Some("info"),
+            "trailing section must not be corrupted: {config}"
+        );
+        // Re-running does not duplicate scc.
+        cmd_setup_hermes(root.path()).unwrap();
+        let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        assert_eq!(config.matches("- scc").count(), 1, "single scc entry: {config}");
         // installed artifacts run outside this repo: no authoring markers survive
         for rel in ["plugin.yaml", "__init__.py", "tools.py", "skills/scc-system-context/SKILL.md"] {
             let text = std::fs::read_to_string(plugin.join(rel)).unwrap();

@@ -231,13 +231,16 @@ const editedPath = (input: Record<string, unknown>): string => {
 };
 
 // Does the RESUMED conversation already carry an SCC startup capsule?
-// Scans session entries for a prior scc-context custom message with
-// details.hasStartup. Persisted entries carry customType/details at the
-// TOP level (verified against 18.0.11 session files), not nested.
+// Scans the ACTIVE BRANCH entries (not the whole tree) for a prior
+// scc-context custom message with details.hasStartup. Persisted entries
+// carry customType/details at the TOP level (verified against 18.0.11
+// session files), not nested.
 // trace:exempt reason=internal-helper
 const sessionHasStartup = (ctx: ExtensionContext): boolean => {
   try {
-    const entries = ctx.sessionManager.getEntries();
+    const sm = ctx.sessionManager as unknown as { getBranch?: () => unknown };
+    const entries =
+      typeof sm.getBranch === "function" ? sm.getBranch() : ctx.sessionManager.getEntries();
     if (!Array.isArray(entries)) return false;
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i] as {
@@ -451,7 +454,7 @@ const loadStartupAndCheckpoint = async (
   const startup = await scc(pi, ["context", "startup"], cwd, CONTEXT_MS, signal);
   const startupOk = startup.code === 0 && Boolean(startup.out.trim());
   if (startupOk) lines.push(startup.out.trim());
-  const checkpoint = await scc(pi, ["checkpoint", "load", "--inject"], cwd, CONTEXT_MS);
+  const checkpoint = await scc(pi, ["checkpoint", "load", "--inject"], cwd, CONTEXT_MS, signal);
   if (checkpoint.code === 0 && checkpoint.out.trim()) lines.push(checkpoint.out.trim());
   return { lines, startupOk };
 };
@@ -521,7 +524,7 @@ export default function hook(pi: ExtensionAPI): void {
       // `--hook` prints nothing, the direct call prints the pack). This
       // extension IS the injection decision-maker; the 1500-token focus
       // budget matches hook mode's cap.
-      const task = await scc(pi, ["context", "task", prompt, "--budget", "1500"], ctx.cwd, CONTEXT_MS, dl.signal);
+      const task = await scc(pi, ["context", "task", "--budget", "1500", "--", prompt], ctx.cwd, CONTEXT_MS, dl.signal);
       if (task.code === 0 && task.out.trim()) {
         content += task.out.trim();
         taskTokens = Math.ceil(task.out.trim().length / 4);
@@ -573,7 +576,7 @@ export default function hook(pi: ExtensionAPI): void {
       if (path) paths.push(path);
     }
     let fullRefresh = false;
-    if (isOpaqueMutation(event.toolName) || isFileMutation(event.toolName)) {
+    if (isOpaqueMutation(event.toolName)) {
       const id = event.toolCallId;
       const before = id ? dirtySnapshots.get(id) : undefined;
       if (id) dirtySnapshots.delete(id);
@@ -597,7 +600,7 @@ export default function hook(pi: ExtensionAPI): void {
           }
           if (!paths.length) fullRefresh = true;
         }
-      } else if (isOpaqueMutation(event.toolName)) {
+      } else {
         paths.push(...after.files.keys());
       }
     }

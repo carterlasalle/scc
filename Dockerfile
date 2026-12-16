@@ -14,8 +14,13 @@ COPY plugins plugins
 RUN cargo build --release -p scc-cli
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /build/target/release/scc /usr/local/bin/scc
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin scc \
+    && mkdir -p /data /repo \
+    && chown scc:scc /data /repo
+COPY --from=builder --chown=scc:scc /build/target/release/scc /usr/local/bin/scc
 # OCI labels: org.opencontainers.image.source links the published package to this
 # repository on GHCR (and is what lets the registry inherit the README).
 LABEL org.opencontainers.image.source="https://github.com/carterlasalle/scc" \
@@ -27,6 +32,7 @@ LABEL org.opencontainers.image.source="https://github.com/carterlasalle/scc" \
 VOLUME ["/data"]
 ENV SCC_STATE_DIR=/data
 WORKDIR /repo
+USER scc
 EXPOSE 7777
 ENTRYPOINT ["scc"]
 # `serve` runs the loopback HTTP daemon; `mcp` runs the MCP server on stdio:

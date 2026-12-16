@@ -84,7 +84,15 @@ fn handle_request(
         body = String::from_utf8_lossy(&buf).to_string();
     }
 
-    let (status, ctype, payload) = route(&root, &method.to_string(), &url, &body, addr)?;
+    let (status, ctype, payload) = match route(&root, &method.to_string(), &url, &body, addr) {
+        Ok(resp) => resp,
+        Err(e) => (
+            500,
+            "application/json".to_string(),
+            serde_json::to_string(&serde_json::json!({"error": e.to_string()}))
+                .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string()),
+        ),
+    };
     let response = tiny_http::Response::from_string(payload)
         .with_status_code(status)
         .with_header(

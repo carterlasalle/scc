@@ -18,9 +18,15 @@ def _scc_bin():
 
 def _run(args):
     """Run scc with --json and return parsed output."""
+    argv = [*args]
+    if "--" in argv:
+        i = argv.index("--")
+        argv.insert(i, "--json")
+    else:
+        argv.append("--json")
     try:
         proc = subprocess.run(
-            [_scc_bin(), *args, "--json"],
+            [_scc_bin(), *argv],
             capture_output=True,
             text=True,
             timeout=120,
@@ -76,32 +82,36 @@ def system_atlas(args: dict, **kwargs) -> str:
 
 
 def task_context(args: dict, **kwargs) -> str:
-    cmd = ["context", "task", args.get("goal", "")]
-    if args.get("files"):
-        cmd += ["--files", " ".join(args["files"])]
-    if args.get("symbols"):
-        cmd += ["--symbols", " ".join(args["symbols"])]
+    cmd = ["context", "task"]
+    for f in args.get("files") or []:
+        cmd += ["--files", str(f)]
+    for s in args.get("symbols") or []:
+        cmd += ["--symbols", str(s)]
     if args.get("token_budget"):
         cmd += ["--budget", str(args["token_budget"])]
+    cmd += ["--", str(args.get("goal", ""))]
     return json.dumps(_run(cmd))
 
 
 def component_context(args: dict, **kwargs) -> str:
-    return json.dumps(_run(["context", "component", args.get("component", "")]))
+    return json.dumps(
+        _run(["context", "component", "--", str(args.get("component", ""))])
+    )
 
 
 def flow_context(args: dict, **kwargs) -> str:
-    return json.dumps(_run(["context", "flow", args.get("flow", "")]))
+    return json.dumps(_run(["context", "flow", "--", str(args.get("flow", ""))]))
 
 
 def impact_context(args: dict, **kwargs) -> str:
     cmd = ["impact"]
-    if args.get("files"):
-        cmd += list(args["files"])
-    if args.get("symbols"):
-        cmd += ["--symbols", " ".join(args["symbols"])]
+    for s in args.get("symbols") or []:
+        cmd += ["--symbols", str(s)]
     if args.get("diff"):
-        cmd += ["--diff", args["diff"]]
+        cmd += ["--diff", str(args["diff"])]
+    files = [str(f) for f in (args.get("files") or [])]
+    if files:
+        cmd += ["--", *files]
     return json.dumps(_run(cmd))
 
 
@@ -133,8 +143,8 @@ def surface_map(args: dict, **kwargs) -> str:
 def structural_source(args: dict, **kwargs) -> str:
     """Structural Source for explicit files or a goal-resolved file set."""
     cmd = ["context", "structural"]
-    if args.get("files"):
-        cmd += ["--files", " ".join(args["files"])]
+    for f in args.get("files") or []:
+        cmd += ["--files", str(f)]
     if args.get("goal"):
         cmd += ["--task", args["goal"]]
     if args.get("token_budget"):

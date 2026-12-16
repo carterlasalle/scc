@@ -77,7 +77,7 @@ enum Commands {
     /// Index the repository (cold on first run, incremental afterwards)
     Index {
         /// Only refresh these paths (watch/post-edit)
-        #[arg(long, num_args = 1.., value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         paths: Vec<String>,
         #[arg(long)]
         quiet: bool,
@@ -136,7 +136,6 @@ enum Commands {
         #[arg(long)]
         diff: Option<String>,
         /// Affected files
-        #[arg(value_delimiter = ' ')]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -714,7 +713,7 @@ enum ContextSub {
     /// the requested files, or of the files matched to a task goal
     Structural {
         /// Repository-relative file paths to render structurally
-        #[arg(long, value_delimiter = ' ', required_unless_present = "task")]
+        #[arg(long, num_args = 1.., required_unless_present = "task")]
         files: Vec<String>,
         /// Task goal: resolve to the matching files via the PPR->Surface
         /// pipeline (build_surface Task mode)
@@ -728,7 +727,7 @@ enum ContextSub {
     /// Task context pack for a goal
     Task {
         goal: String,
-        #[arg(long, value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -784,7 +783,7 @@ enum ContextSub {
     /// Subagent-scoped task pack (tight budget + scope boundaries)
     Subagent {
         goal: String,
-        #[arg(long, value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -877,8 +876,11 @@ enum SetupSub {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Default SIGPIPE behavior: dying silently on `scc ... | head` is the
     // standard Unix contract; ignoring it makes println! panic on EPIPE.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     let cli = Cli::parse();
     let root = match cli.root.clone() {

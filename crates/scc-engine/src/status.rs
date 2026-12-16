@@ -74,6 +74,7 @@ pub fn scan(
     config: &scc_indexer::Config,
     path: Option<&str>,
 ) -> crate::Result<serde_json::Value> {
+    let path = path.map(|p| p.trim_start_matches("./")).filter(|p| !p.is_empty());
     let exp = scc_indexer::scan::explain_scan(root, &config.index)
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
     let indexed: Vec<serde_json::Value> = exp

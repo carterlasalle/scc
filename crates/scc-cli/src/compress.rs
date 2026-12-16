@@ -305,13 +305,34 @@ pub fn cmd_setup_opencode(root: &Path) -> crate::Result<()> {
     let dir = root.join(".opencode");
     std::fs::create_dir_all(&dir)?;
     let config = dir.join("opencode.json");
-    let existing = std::fs::read_to_string(&config).unwrap_or_else(|_| "{}".to_string());
-    let mut v: serde_json::Value = serde_json::from_str(&existing).unwrap_or(serde_json::json!({}));
-    let mcp = v.get_mut("mcp").and_then(|m| m.as_object_mut()).cloned().unwrap_or_default();
-    let mut mcp = mcp;
+    let existing = if config.exists() {
+        let text = std::fs::read_to_string(&config)?;
+        crate::parse_jsonc(&text)
+            .map_err(|e| crate::CliError::Other(format!("cannot parse {}: {e}", config.display())))?
+    } else {
+        serde_json::json!({})
+    };
+    if !existing.is_object() {
+        return Err(crate::CliError::Other(format!(
+            "{} must contain a JSON object",
+            config.display()
+        )));
+    }
+    let mut v = existing;
+    let mut mcp: serde_json::Map<String, serde_json::Value> = match v.get("mcp") {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        Some(serde_json::Value::Null) | None => serde_json::Map::new(),
+        Some(_) => {
+            return Err(crate::CliError::Other(format!(
+                "{}: \"mcp\" must be an object",
+                config.display()
+            )))
+        }
+    };
+    let command = vec![crate::plugin_omp::scc_bin(), "mcp".to_string()];
     mcp.insert(
         "scc".to_string(),
-        serde_json::json!({"type": "stdio", "command": "scc", "args": ["mcp"]}),
+        serde_json::json!({"type": "local", "command": command}),
     );
     v["mcp"] = serde_json::Value::Object(mcp);
     std::fs::write(&config, serde_json::to_string_pretty(&v)?)?;
@@ -344,8 +365,23 @@ mod tests {
     fn opencode_setup_installs_update_plugin() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("repo");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::fs::write(
+            root.join(".opencode/opencode.json"),
+            "{\n  // keep my settings\n  \"theme\": \"dark\",\n  \"mcp\": {\"existing\": {\"type\": \"local\", \"command\": [\"foo\"]}},\n}\n",
+        )
+        .unwrap();
         cmd_setup_opencode(&root).unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".opencode/opencode.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["theme"], "dark", "JSONC settings must survive: {config}");
+        assert_eq!(config["mcp"]["existing"]["command"][0], "foo");
+        assert_eq!(config["mcp"]["scc"]["type"], "local");
+        let command = config["mcp"]["scc"]["command"].as_array().unwrap();
+        assert_eq!(command.last().and_then(|v| v.as_str()), Some("mcp"));
+        assert!(config["mcp"]["scc"].get("args").is_none(), "OpenCode uses array command, not args: {config}");
         let path = root.join(".opencode").join("plugins").join("scc-update.ts");
         assert!(path.exists(), "opencode update plugin installed");
         let body = std::fs::read_to_string(&path).unwrap();
@@ -353,6 +389,7 @@ mod tests {
         assert!(body.contains("showToast"), "plugin notifies via TUI toast");
         assert!(body.contains("start_new_session") || body.contains("refreshInBackground"),
             "plugin refreshes cache off the startup path");
+        assert!(body.contains("process.env.SCC_BIN"), "plugin honors SCC_BIN");
     }
 
     #[test]
