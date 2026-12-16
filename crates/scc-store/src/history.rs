@@ -227,16 +227,25 @@ impl Store {
         // hook path for seconds, so reclaim incrementally: when the
         // freelist exceeds 25% of pages, release up to 10k pages back to
         // the OS now; the rest follows on subsequent prunes. Best-effort:
-        // failures (read-only handle, old SQLite) never fail the index.
+        // failures (read-only handle, old SQLite) are logged and never fail
+        // the index.
         if self.batch_depth.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            let _ = self.reclaim_freelist();
+            if let Err(e) = self.reclaim_freelist() {
+                eprintln!("warning: scc store freelist reclaim failed: {e}");
+            }
         }
         Ok(r)
     }
 
-    /// Release freelist pages back to the OS when fragmentation is
-    /// materially large (C3). Bounded work per call (10k pages ≈ 40MB at
-    /// 4K pages); returns pages freed.
+    /// Release at most 10k freelist pages back to the OS when the freelist
+    /// is materially large (>=25% of pages). Bounded work per call
+    /// (10k pages ≈ 40MB at 4K pages); returns pages actually freed.
+    ///
+    /// Only databases created with `auto_vacuum = INCREMENTAL` can reclaim
+    /// incrementally. Legacy databases return 0 here instead of triggering
+    /// a blocking full rewrite on the pruning/indexing path; convert them
+    /// explicitly from maintenance tooling with
+    /// [`Store::convert_to_incremental_vacuum`].
     // trace:v1 id=impl.history-freelist-reclaim work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn reclaim_freelist(&self) -> Result<usize, StoreError> {
         let (pages, free): (i64, i64) = self
@@ -253,21 +262,34 @@ impl Store {
             .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap_or(0);
         if auto_vacuum != 2 {
-            // Legacy databases were created with auto_vacuum = NONE, where
-            // incremental_vacuum is a permanent no-op. The page header only
-            // adopts INCREMENTAL after a rebuild, so pay the one-time VACUUM
-            // here (only after the freelist is already materially large).
-            self.conn
-                .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM")?;
-        } else {
-            self.conn
-                .execute_batch("PRAGMA incremental_vacuum(10000)")?;
+            return Ok(0);
         }
+        self.conn
+            .execute_batch("PRAGMA incremental_vacuum(10000)")?;
         let remaining: i64 = self
             .conn
             .query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0))
             .unwrap_or(0);
         Ok(free.saturating_sub(remaining) as usize)
+    }
+
+    /// One-time maintenance conversion for legacy databases created before
+    /// incremental auto-vacuum was enabled: rewrite the file once via full
+    /// `VACUUM` so the header adopts `auto_vacuum = INCREMENTAL`. Blocking
+    /// and temporary-disk heavy — never call this from the indexing/pruning
+    /// path. Returns `true` when the database was converted.
+    // trace:exempt reason=internal-detail
+    pub fn convert_to_incremental_vacuum(&self) -> Result<bool, StoreError> {
+        let auto_vacuum: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum == 2 {
+            return Ok(false);
+        }
+        self.conn
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM")?;
+        Ok(true)
     }
 
     /// Member id sets at a revision: the representative historical view.

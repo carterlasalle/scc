@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 // trace:exempt reason=internal-detail
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 // trace:exempt reason=internal-detail
 pub const FTS_ESCAPE: &str = "\"";
 // trace:exempt reason=internal-detail
@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_8,
     MIGRATION_9,
     MIGRATION_10,
+    MIGRATION_11,
 ];
 
 /// v4: model epoch. `context_cache.revision` becomes `epoch` — the cache is
@@ -153,6 +154,19 @@ CREATE TABLE IF NOT EXISTS sidecar_facts (
   PRIMARY KEY (plugin_id, graph, key)
 );
 CREATE INDEX IF NOT EXISTS idx_sidecar_plugin_graph ON sidecar_facts(plugin_id, graph);
+"#;
+
+/// v11: rebuild both FTS indexes from their canonical rows. `entities_fts`
+/// has no unique key on `id`, so earlier `INSERT OR REPLACE` writes appended
+/// duplicate rows on every re-index; rebuilding also drops orphaned rows.
+// trace:exempt reason=internal-detail
+const MIGRATION_11: &str = r#"
+DELETE FROM entities_fts;
+INSERT INTO entities_fts (id, kind, name, attributes)
+SELECT id, kind, name, attributes FROM entities;
+DELETE FROM symbols_fts;
+INSERT INTO symbols_fts (name, signature, symbol_kind, file)
+SELECT name, COALESCE(signature, ''), symbol_kind, file FROM symbols;
 "#;
 
 /// v6: observed trace-path signatures (Wave 6) — canonical root-to-leaf
@@ -708,8 +722,8 @@ impl Store {
         }
         // A fresh database must opt into incremental auto-vacuum before the
         // first table exists; otherwise `reclaim_freelist`'s incremental
-        // vacuum is a permanent no-op. Existing databases are converted
-        // lazily by `reclaim_freelist` (which needs one VACUUM).
+        // vacuum is a permanent no-op. Legacy databases need a one-time
+        // `Store::convert_to_incremental_vacuum` from maintenance tooling.
         if !existed_nonempty {
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
@@ -1188,13 +1202,13 @@ impl Store {
             let mut stmt = self.conn.prepare(
                 "SELECT DISTINCT r.object FROM relationships r
                  JOIN entities e ON e.id = r.subject
-                 WHERE r.predicate = ?1 AND e.kind = ?2 AND e.sources LIKE ?3 ESCAPE '\\'",
+                 WHERE r.predicate = ?1 AND e.kind = ?2 AND instr(e.sources, ?3) > 0",
             )?;
             let rows = stmt.query_map(
                 params![
                     scc_core::predicates::OCCURS,
                     scc_core::kinds::OCCURRENCE,
-                    json_member_like(path)
+                    json_string_literal(path)
                 ],
                 |r| r.get::<_, String>(0),
             )?;
@@ -1209,10 +1223,10 @@ impl Store {
         // this path's occurrence entities (for edge + FTS cleanup)
         let occ_ids: Vec<String> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id FROM entities WHERE kind = ?1 AND sources LIKE ?2 ESCAPE '\\'",
+                "SELECT id FROM entities WHERE kind = ?1 AND instr(sources, ?2) > 0",
             )?;
             let rows = stmt.query_map(
-                params![scc_core::kinds::OCCURRENCE, json_member_like(path)],
+                params![scc_core::kinds::OCCURRENCE, json_string_literal(path)],
                 |r| r.get::<_, String>(0),
             )?;
             let mut v = Vec::new();
@@ -1273,16 +1287,13 @@ impl Store {
         // (component/flow edges may still reference it until then).
         let _ = orphaned_evidence;
         // symbol entities: repo://{repo}/symbol/{encoded-path}/{name}.
-        // Match the percent-encoded form and escape LIKE wildcards.
-        let symbol_pattern = format!(
-            "%/symbol/{}/%",
-            like_literal(&scc_core::encode_component(path))
-        );
+        // Match the exact percent-encoded prefix with case-sensitive instr.
+        let symbol_prefix = scc_core::symbol_id(&self.repo_id, path, "");
         let symbol_entity_ids: Vec<String> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id FROM entities WHERE id LIKE ?1 ESCAPE '\\'")?;
-            let rows = stmt.query_map(params![symbol_pattern], |r| r.get::<_, String>(0))?;
+                .prepare("SELECT id FROM entities WHERE instr(id, ?1) = 1")?;
+            let rows = stmt.query_map(params![symbol_prefix], |r| r.get::<_, String>(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
         for id in &symbol_entity_ids {
@@ -1294,33 +1305,54 @@ impl Store {
         // SCHEMA/REACTIVE concepts are keyed by (kind, name) across files and
         // handled below from their live occurrences; OCCURRENCE rows are
         // handled from `occ_ids`.
-        let source_members: Vec<(String, String)> = {
+        let removed_evidence: HashSet<&str> = ev_ids.iter().map(String::as_str).collect();
+        let source_members: Vec<(String, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, sources FROM entities
-                 WHERE sources LIKE ?1 ESCAPE '\\' AND kind NOT IN (?2, ?3, ?4)",
+                "SELECT id, sources, evidence FROM entities
+                 WHERE instr(sources, ?1) > 0 AND kind NOT IN (?2, ?3, ?4)",
             )?;
             let rows = stmt.query_map(
                 params![
-                    json_member_like(path),
+                    json_string_literal(path),
                     scc_core::kinds::SCHEMA,
                     scc_core::kinds::REACTIVE,
                     scc_core::kinds::OCCURRENCE
                 ],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
-        for (id, sources_json) in source_members {
+        for (id, sources_json, evidence_json) in source_members {
             let mut remaining: Vec<String> =
                 serde_json::from_str(&sources_json).unwrap_or_default();
             remaining.retain(|s| s != path);
             if remaining.is_empty() {
                 self.purge_entity_row(&id)?;
             } else {
-                self.conn.execute(
-                    "UPDATE entities SET sources = ?1 WHERE id = ?2",
-                    params![serde_json::to_string(&remaining)?, id],
-                )?;
+                match strip_evidence_ids(&evidence_json, &removed_evidence) {
+                    Some(evidence) => {
+                        self.conn.execute(
+                            "UPDATE entities SET sources = ?1, evidence = ?2 WHERE id = ?3",
+                            params![
+                                serde_json::to_string(&remaining)?,
+                                serde_json::to_string(&evidence)?,
+                                id
+                            ],
+                        )?;
+                    }
+                    None => {
+                        self.conn.execute(
+                            "UPDATE entities SET sources = ?1 WHERE id = ?2",
+                            params![serde_json::to_string(&remaining)?, id],
+                        )?;
+                    }
+                }
             }
         }
         self.conn.execute(
@@ -1328,29 +1360,21 @@ impl Store {
             params![path],
         )?;
         // relationships referencing removed evidence ids
-        for ev in ev_ids {
+        for ev in &ev_ids {
             self.conn.execute(
-                "DELETE FROM relationships WHERE evidence LIKE ?1 ESCAPE '\\'",
-                params![json_member_like(&ev)],
+                "DELETE FROM relationships WHERE instr(evidence, ?1) > 0",
+                params![json_string_literal(ev)],
             )?;
         }
         self.conn.execute(
             "DELETE FROM tests WHERE file = ?1",
             params![path],
         )?;
-        // occurrence entities: delete their edges + FTS rows, then the
-        // entities themselves
+        // occurrence entities: delete their edges, embeddings, FTS rows, and
+        // canonical rows
         for oid in &occ_ids {
-            self.conn.execute(
-                "DELETE FROM relationships WHERE subject = ?1 OR object = ?1",
-                params![oid],
-            )?;
-            self.conn.execute("DELETE FROM entities_fts WHERE id = ?1", params![oid])?;
+            self.purge_entity_row(oid)?;
         }
-        self.conn.execute(
-            "DELETE FROM entities WHERE kind = ?1 AND sources LIKE ?2 ESCAPE '\\'",
-            params![scc_core::kinds::OCCURRENCE, json_member_like(path)],
-        )?;
         // recompute concept provenance: a concept survives as long as any
         // occurrence remains — its sources become the surviving occurrence
         // paths (deduped, sorted). With zero occurrences the concept and
@@ -1379,17 +1403,37 @@ impl Store {
                 v
             };
             if remaining.is_empty() {
-                self.conn.execute(
-                    "DELETE FROM relationships WHERE subject = ?1 OR object = ?1",
-                    params![concept],
-                )?;
-                self.conn.execute("DELETE FROM entities_fts WHERE id = ?1", params![concept])?;
-                self.conn.execute("DELETE FROM entities WHERE id = ?1", params![concept])?;
+                self.purge_entity_row(concept)?;
             } else {
-                self.conn.execute(
-                    "UPDATE entities SET sources = ?1 WHERE id = ?2",
-                    params![serde_json::to_string(&remaining)?, concept],
-                )?;
+                let evidence_json: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT evidence FROM entities WHERE id = ?1",
+                        params![concept],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match evidence_json
+                    .as_deref()
+                    .and_then(|js| strip_evidence_ids(js, &removed_evidence))
+                {
+                    Some(evidence) => {
+                        self.conn.execute(
+                            "UPDATE entities SET sources = ?1, evidence = ?2 WHERE id = ?3",
+                            params![
+                                serde_json::to_string(&remaining)?,
+                                serde_json::to_string(&evidence)?,
+                                concept
+                            ],
+                        )?;
+                    }
+                    None => {
+                        self.conn.execute(
+                            "UPDATE entities SET sources = ?1 WHERE id = ?2",
+                            params![serde_json::to_string(&remaining)?, concept],
+                        )?;
+                    }
+                }
             }
         }
         _sp.commit()?;
@@ -1529,11 +1573,14 @@ impl Store {
         Ok(out)
     }
 
+    /// Symbol rows with this name. `signature` is nullable in SQLite and is
+    /// mapped to the empty string to keep the stable `(file, kind, signature)`
+    /// tuple contract.
     // trace:exempt reason=internal-detail
-    pub fn symbols_named(&self, name: &str) -> Result<Vec<(String, String, Option<String>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file, symbol_kind, signature FROM symbols WHERE name = ?1")?;
+    pub fn symbols_named(&self, name: &str) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file, symbol_kind, COALESCE(signature, '') FROM symbols WHERE name = ?1",
+        )?;
         let rows = stmt.query_map(params![name], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
@@ -1622,6 +1669,7 @@ impl Store {
 
     // trace:exempt reason=internal-detail
     pub fn insert_entity(&self, entity: &Entity, sources: &[String]) -> Result<()> {
+        let _sp = self.nest()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO entities (id, kind, name, attributes, evidence, sources)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1635,7 +1683,8 @@ impl Store {
             ],
         )?;
         // FTS5 has no unique constraint on `id`: INSERT OR REPLACE would
-        // append a duplicate row on every re-index. Replace explicitly.
+        // append a duplicate row on every re-index. Replace explicitly in
+        // the same savepoint as the canonical row.
         self.conn
             .execute("DELETE FROM entities_fts WHERE id = ?1", params![entity.id])?;
         self.conn.execute(
@@ -1647,6 +1696,7 @@ impl Store {
                 serde_json::to_string(&entity.attributes)?
             ],
         )?;
+        _sp.commit()?;
         Ok(())
     }
 
@@ -1802,11 +1852,13 @@ impl Store {
         self.conn.execute("DELETE FROM entities WHERE id = ?1", params![id])?;
         self.conn
             .execute("DELETE FROM entities_fts WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM embeddings WHERE entity_id = ?1", params![id])?;
         Ok(())
     }
 
-    /// Delete one entity together with its edges and FTS row. Used by
-    /// [`Store::purge_path`] for entities the purge fully removes.
+    /// Delete one entity together with its edges, FTS row, and embedding.
+    /// Used by [`Store::purge_path`] for entities the purge fully removes.
     // trace:exempt reason=internal-detail
     fn purge_entity_row(&self, id: &str) -> Result<()> {
         self.conn.execute(
@@ -1817,6 +1869,8 @@ impl Store {
             .execute("DELETE FROM entities WHERE id = ?1", params![id])?;
         self.conn
             .execute("DELETE FROM entities_fts WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM embeddings WHERE entity_id = ?1", params![id])?;
         Ok(())
     }
 
@@ -2109,6 +2163,8 @@ impl Store {
         for id in &stale {
             self.conn.execute("DELETE FROM entities WHERE id = ?1", params![id])?;
             self.conn.execute("DELETE FROM entities_fts WHERE id = ?1", params![id])?;
+            self.conn
+                .execute("DELETE FROM embeddings WHERE entity_id = ?1", params![id])?;
         }
         for c in components {
             self.conn.execute(
@@ -3081,25 +3137,26 @@ fn fts_query(text: &str) -> Option<String> {
     Some(tokens.join(" "))
 }
 
-/// Escape `%`, `_`, and `\` so a value matches literally inside a
-/// `LIKE ... ESCAPE '\'` pattern.
+/// JSON-encode a string exactly as it appears as an element of a
+/// `serde_json::to_string` array (quoted, with JSON escapes). Test membership
+/// with case-sensitive `instr()` so path case, `%`, `_`, quotes, and
+/// backslashes all match literally.
 // trace:exempt reason=internal-detail
-fn like_literal(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+fn json_string_literal(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
 }
 
-/// `LIKE` pattern matching one JSON-array string element literally:
-/// `%"value"%`.
+/// Drop removed evidence ids from a JSON array string; `None` when the
+/// stored value is not a JSON string array.
 // trace:exempt reason=internal-detail
-fn json_member_like(value: &str) -> String {
-    format!("%\"{}\"%", like_literal(value))
+fn strip_evidence_ids(evidence_json: &str, removed: &HashSet<&str>) -> Option<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(evidence_json)
+        .ok()
+        .map(|ids| {
+            ids.into_iter()
+                .filter(|id| !removed.contains(id.as_str()))
+                .collect()
+        })
 }
 
 #[cfg(test)]
@@ -3766,6 +3823,24 @@ mod tests {
                 s.get_entity(&ids[1]).unwrap().is_some(),
                 "{path:?} must not match sibling {sibling:?}"
             );
+            let purged_symbols: i64 = s
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM symbols WHERE file = ?1",
+                    params![path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(purged_symbols, 0, "purged file has no canonical symbol rows");
+            let sibling_symbols: i64 = s
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM symbols WHERE file = ?1",
+                    params![sibling],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sibling_symbols, 1, "sibling symbol row survives");
             let hits = s.search_symbols("foo", 10).unwrap();
             assert_eq!(hits.len(), 1, "only the sibling symbol stays searchable: {hits:?}");
             assert_eq!(hits[0].3, sibling);
@@ -3784,6 +3859,17 @@ mod tests {
         s.insert_entity(&re, &["app.py".into()]).unwrap();
         s.insert_symbol("app.py", "handler", "function", None, 1, 2, true, None).unwrap();
         s.purge_path("app.py").unwrap();
+        assert!(s.get_entity(&route).unwrap().is_none(), "route entity row removed");
+        let entity: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM entities WHERE id = ?1", params![route], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entity, 0, "deleted entity row removed");
+        let symbols: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM symbols WHERE file = 'app.py'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(symbols, 0, "deleted symbol rows removed");
         let entity_fts: i64 = s
             .conn
             .query_row("SELECT COUNT(*) FROM entities_fts WHERE id = ?1", params![route], |r| r.get(0))
@@ -3925,7 +4011,12 @@ mod tests {
              );",
         )
         .unwrap();
-        assert!(apply_migrations(&conn).is_err(), "migration 2 must fail");
+        let err = apply_migrations(&conn).expect_err("migration 2 must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate column name") && msg.contains("errors"),
+            "expected migration 2 duplicate-column failure, got: {msg}"
+        );
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, 0, "user_version only advances with committed DDL");
         let meta: i64 = conn
@@ -3959,11 +4050,15 @@ mod tests {
         }
         s.conn.execute("DELETE FROM entities", []).unwrap();
         s.conn.execute("DELETE FROM entities_fts", []).unwrap();
+        let mode: i64 = s.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, 2, "fresh stores enable incremental auto-vacuum");
         let pages: i64 = s.conn.query_row("SELECT page_count FROM pragma_page_count", [], |r| r.get(0)).unwrap();
         let free: i64 = s.conn.query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0)).unwrap();
         assert!(pages > 0 && free * 4 >= pages, "fixture must leave a large freelist: {free}/{pages}");
         let freed = s.reclaim_freelist().unwrap();
-        assert!(freed > 0, "freelist pages must be returned, freed={freed}");
+        let after: i64 = s.conn.query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0)).unwrap();
+        assert!(after < free, "freelist must shrink: {free} -> {after}");
+        assert_eq!(freed as i64, free - after, "reported freed pages match the freelist drop");
     }
 
     /// #62: punctuation-only searches carry no FTS terms and must return no
@@ -3986,7 +4081,7 @@ mod tests {
         s.insert_symbol("a.py", "foo", "function", None, 1, 2, true, None).unwrap();
         let rows = s.symbols_named("foo").unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].2.is_none());
+        assert!(rows[0].2.is_empty(), "NULL signature maps to the empty string");
     }
 
     /// #62: the revision content hash must not depend on insertion order for
@@ -4022,6 +4117,185 @@ mod tests {
         assert_eq!(s.entity_sources(&db).unwrap(), vec!["b.py".to_string()]);
         s.purge_path("b.py").unwrap();
         assert!(s.get_entity(&db).unwrap().is_none(), "last source gone deletes the entity");
+    }
+
+    /// #62 review: purge matching must be case-sensitive and literal for
+    /// JSON-escaped paths (quotes/backslashes), not SQLite LIKE.
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn purge_path_matches_case_and_escaped_paths_exactly() {
+        for (path, sibling) in [
+            ("Src/A.py", "src/a.py"),
+            ("dir/q\"uote\\back.py", "dir/q\"uote\\backx.py"),
+        ] {
+            let (s, _d) = tmp_store();
+            let repo = s.repo_id.clone();
+            let mut ids = Vec::new();
+            for p in [path, sibling] {
+                let sid = scc_core::symbol_id(&repo, p, "foo");
+                let mut e = Entity::new(sid.clone(), scc_core::kinds::SYMBOL, "foo");
+                e.attr("file", serde_json::json!(p));
+                s.insert_entity(&e, &[p.to_string()]).unwrap();
+                s.insert_symbol(p, "foo", "function", None, 1, 2, true, None).unwrap();
+                ids.push(sid);
+            }
+            let store = scc_core::entity_id(&repo, scc_core::kinds::DATA_STORE, "db");
+            s.insert_entity(
+                &Entity::new(store.clone(), scc_core::kinds::DATA_STORE, "db"),
+                &[path.to_string(), sibling.to_string()],
+            )
+            .unwrap();
+            s.purge_path(path).unwrap();
+            assert!(s.get_entity(&ids[0]).unwrap().is_none(), "purged symbol entity removed");
+            assert!(s.get_entity(&ids[1]).unwrap().is_some(), "case/escape sibling kept");
+            assert_eq!(s.entity_sources(&store).unwrap(), vec![sibling.to_string()]);
+            let purged: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM symbols WHERE file = ?1", params![path], |r| r.get(0))
+                .unwrap();
+            assert_eq!(purged, 0, "purged file symbols removed");
+            let kept: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM symbols WHERE file = ?1", params![sibling], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, 1, "sibling file symbols kept");
+        }
+    }
+
+    /// #62 review: purging removes embeddings for deleted entities and drops
+    /// evidence ids belonging to the purged file from surviving entities.
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn purge_path_drops_embeddings_and_stale_evidence() {
+        let (s, _d) = tmp_store();
+        let repo = s.repo_id.clone();
+        s.insert_evidence(&Evidence::source("evidence:aid", "a.py")).unwrap();
+        s.insert_evidence(&Evidence::source("evidence:bid", "b.py")).unwrap();
+        let shared = scc_core::entity_id(&repo, scc_core::kinds::DATA_STORE, "db");
+        let mut db = Entity::new(shared.clone(), scc_core::kinds::DATA_STORE, "db");
+        db.evidence = vec!["evidence:aid".into(), "evidence:bid".into()];
+        s.insert_entity(&db, &["a.py".into(), "b.py".into()]).unwrap();
+        s.put_embedding(&shared, &[1.0, 2.0], "m").unwrap();
+        let route = scc_core::entity_id(&repo, scc_core::kinds::ROUTE, "GET /a");
+        s.insert_entity(
+            &Entity::new(route.clone(), scc_core::kinds::ROUTE, "GET /a"),
+            &["a.py".into()],
+        )
+        .unwrap();
+        s.put_embedding(&route, &[3.0], "m").unwrap();
+        let sym = scc_core::symbol_id(&repo, "a.py", "f");
+        s.insert_entity(
+            &Entity::new(sym.clone(), scc_core::kinds::SYMBOL, "f"),
+            &["a.py".into()],
+        )
+        .unwrap();
+        s.insert_symbol("a.py", "f", "function", None, 1, 2, true, None).unwrap();
+        s.put_embedding(&sym, &[4.0], "m").unwrap();
+        s.purge_path("a.py").unwrap();
+        assert!(s.get_entity(&route).unwrap().is_none());
+        assert!(s.get_embedding(&route).unwrap().is_none(), "route embedding deleted");
+        assert!(s.get_embedding(&sym).unwrap().is_none(), "symbol embedding deleted");
+        assert!(s.get_embedding(&shared).unwrap().is_some(), "surviving entity keeps embedding");
+        let surviving = s.get_entity(&shared).unwrap().unwrap();
+        assert_eq!(surviving.evidence, vec!["evidence:bid".to_string()]);
+        assert_eq!(s.entity_sources(&shared).unwrap(), vec!["b.py".to_string()]);
+    }
+
+    /// #62 review: migration v11 rebuilds both FTS tables from canonical rows,
+    /// removing duplicates accumulated by earlier releases.
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn migration_rebuilds_fts_without_duplicates() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = dir.path().join("scc.db");
+        let entity_id;
+        {
+            let s = Store::open(&db, &root).unwrap();
+            s.insert_symbol("a.py", "foo", "function", None, 1, 2, true, None).unwrap();
+            entity_id = scc_core::entity_id(&s.repo_id, scc_core::kinds::DATA_STORE, "db");
+            s.insert_entity(
+                &Entity::new(entity_id.clone(), scc_core::kinds::DATA_STORE, "db"),
+                &["a.py".into()],
+            )
+            .unwrap();
+            for _ in 0..2 {
+                s.conn
+                    .execute(
+                        "INSERT INTO entities_fts (id, kind, name, attributes) VALUES (?1, ?2, ?3, '{}')",
+                        params![entity_id, scc_core::kinds::DATA_STORE, "db"],
+                    )
+                    .unwrap();
+                s.conn
+                    .execute(
+                        "INSERT INTO symbols_fts (name, signature, symbol_kind, file) VALUES ('foo', '', 'function', 'a.py')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            s.conn.execute_batch("PRAGMA user_version = 10").unwrap();
+        }
+        let s = Store::open(&db, &root).unwrap();
+        let version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version as u32, SCHEMA_VERSION);
+        let entity_fts: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entities_fts WHERE id = ?1",
+                params![entity_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(entity_fts, 1, "entities_fts deduped to canonical rows");
+        let symbol_fts: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM symbols_fts WHERE file = 'a.py'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(symbol_fts, 1, "symbols_fts deduped to canonical rows");
+        assert_eq!(s.search_entities("db", 10).unwrap().len(), 1);
+    }
+
+    /// #62 review: bounded reclaim never runs a full VACUUM on a legacy
+    /// (auto_vacuum = NONE) database; explicit conversion opts in.
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn legacy_db_reclaims_only_after_explicit_conversion() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = dir.path().join("scc.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(MIGRATION_1).unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+        }
+        let s = Store::open(&db, &root).unwrap();
+        let mode: i64 = s.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, 0, "legacy database keeps auto_vacuum = NONE");
+        for i in 0..200 {
+            let mut e = Entity::new(
+                format!("repo://t/symbol/f{i}.py/f"),
+                scc_core::kinds::SYMBOL,
+                "f",
+            );
+            e.attr("blob", serde_json::json!("x".repeat(4096)));
+            s.insert_entity(&e, &[format!("f{i}.py")]).unwrap();
+        }
+        s.conn.execute("DELETE FROM entities", []).unwrap();
+        s.conn.execute("DELETE FROM entities_fts", []).unwrap();
+        let free_before: i64 = s
+            .conn
+            .query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(free_before > 0);
+        assert_eq!(s.reclaim_freelist().unwrap(), 0, "no full VACUUM on legacy prune path");
+        let mode_after_reclaim: i64 = s.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode_after_reclaim, 0, "bounded reclaim leaves legacy database untouched");
+        assert!(s.convert_to_incremental_vacuum().unwrap(), "explicit conversion rewrites once");
+        let mode_after: i64 = s.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode_after, 2);
+        assert!(!s.convert_to_incremental_vacuum().unwrap(), "conversion is idempotent");
     }
 }
 
