@@ -642,7 +642,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
             continue;
         }
         if scope == AtlasScope::Production {
-            let self_prod = matches!(placed_role(view, &t), Some("production"));
+            let self_prod = matches!(placed_role(view, t), Some("production"));
             let parts_prod = participants_production(view, &participant_ids).unwrap_or(true);
             if !self_prod && !parts_prod {
                 *scoped_out.entry("contracts".into()).or_default() += 1;
@@ -668,7 +668,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
     // CONFIGURED_BY; consumers = READS edges + the configured-by symbols)
     for c in view.entities_of_kind(scc_core::kinds::CONFIGURATION) {
         if scope == AtlasScope::Production {
-            let self_prod = matches!(placed_role(view, &c), Some("production"));
+            let self_prod = matches!(placed_role(view, c), Some("production"));
             if !self_prod {
                 let mut party: Vec<String> = view
                     .out_pred(&c.id, scc_core::predicates::CONFIGURED_BY)

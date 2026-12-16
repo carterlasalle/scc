@@ -3691,7 +3691,7 @@ mod tests {
         assert!(
             found
                 .get(tid_bare)
-                .map_or(true, |r| !r.contains("state")),
+                .is_none_or(|r| !r.contains("state")),
             "file-level access must not mark unrelated symbol-bearing tests: {found:?}"
         );
         assert!(
