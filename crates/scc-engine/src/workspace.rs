@@ -31,6 +31,38 @@ pub fn scc_dir(root: &Path) -> PathBuf {
     root.join(SCC_DIR)
 }
 
+/// Resolve a caller-supplied path (relative to the repository root or
+/// absolute) and reject anything whose canonical target escapes the
+/// canonical repository root, including symlink escapes.
+// trace:v1 id=impl.scc-engine-workspace.contained-path work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn contained_path(root: &Path, path: &Path) -> crate::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(crate::EngineError::Other("path is empty".into()));
+    }
+    let root_canon = root.canonicalize().map_err(|e| {
+        crate::EngineError::Other(format!(
+            "cannot canonicalize repository root {}: {e}",
+            root.display()
+        ))
+    })?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root_canon.join(path)
+    };
+    let canonical = candidate.canonicalize().map_err(|e| {
+        crate::EngineError::Other(format!("cannot resolve path {}: {e}", candidate.display()))
+    })?;
+    if !canonical.starts_with(&root_canon) {
+        return Err(crate::EngineError::Other(format!(
+            "path '{}' escapes repository root '{}'",
+            path.display(),
+            root.display()
+        )));
+    }
+    Ok(canonical)
+}
+
 // trace:exempt reason=internal-detail
 pub fn db_path(root: &Path) -> PathBuf {
     state_dir(root).join(DB_FILE)

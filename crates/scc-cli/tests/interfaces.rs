@@ -595,6 +595,21 @@ fn http_daemon_endpoints() {
         let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (status, body)
     };
+    let raw = |head: &str, body: &str| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
+        write!(
+            stream,
+            "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut buf = String::new();
+        use std::io::Read;
+        stream.read_to_string(&mut buf).unwrap();
+        let status: u16 = buf.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    };
 
     let (s, _) = get("/healthz");
     assert_eq!(s, 200);
@@ -637,6 +652,39 @@ fn http_daemon_endpoints() {
     assert_eq!(s, 404);
     let (s, _) = get("/v1/nope");
     assert_eq!(s, 404);
+    // Request guards: DNS-rebinding Host, cross-site Origin/Sec-Fetch-Site,
+    // non-JSON POSTs, and state-mutating generic operations are rejected.
+    let (s, _) = raw("GET /healthz HTTP/1.1\r\nHost: evil.example\r\n", "");
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n",
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n",
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 415);
+    let (s, _) = raw(
+        "POST /v1/operations/lessons.add HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n",
+        r#"{"text":"csrf-write"}"#,
+    );
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        "POST /v1/operations/plugins.enable HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n",
+        r#"{"id":"acme"}"#,
+    );
+    assert_eq!(s, 403);
+    assert!(
+        !workdir(repo.path()).join(".scc/lessons.jsonl").exists(),
+        "rejected mutation must not write state"
+    );
     drop(_child);
 }
 

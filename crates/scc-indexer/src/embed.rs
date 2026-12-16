@@ -7,6 +7,7 @@
 //! lexical/graph ranker.
 
 use scc_store::Store;
+use url::{Host, Url};
 
 #[derive(Debug, Clone)]
 pub struct EmbedConfig {
@@ -20,18 +21,34 @@ impl EmbedConfig {
     /// True when the endpoint is NOT loopback — repository-derived content
     /// (entity names, goal text) would leave the machine. Loopback providers
     /// (default ollama at 127.0.0.1) are local and need no remote-model
-    /// permission.
+    /// permission. Malformed URLs, non-http(s) schemes, userinfo, wildcard
+    /// bind addresses, and non-loopback hosts all classify as remote so the
+    /// policy fails closed.
     pub fn is_remote(&self) -> bool {
-        let host = self
+        let Ok(parsed) = Url::parse(&self.base_url) else {
+            return true;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return true;
+        }
+        let raw_authority = self
             .base_url
             .split("://")
             .nth(1)
-            .and_then(|rest| rest.split(['/', ':']).next())
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
             .unwrap_or("");
-        !matches!(
-            host.trim_matches(['[', ']']),
-            "" | "127.0.0.1" | "::1" | "localhost" | "0.0.0.0"
-        )
+        if raw_authority.contains('@')
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return true;
+        }
+        match parsed.host() {
+            Some(Host::Domain(domain)) => !domain.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(ip)) => !ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => !ip.is_loopback(),
+            None => true,
+        }
     }
 }
 
@@ -69,13 +86,23 @@ impl EmbedConfig {
     }
 }
 
+/// Build a POST request with no automatic redirect following: a 3xx must
+/// never re-send repository text or the Bearer token to another host.
+fn post_no_redirect(url: &str) -> ureq::Request {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .post(url)
+}
+
 /// Embed one or more texts via POST {base}/embeddings (OpenAI shape).
 pub fn embed_texts(cfg: &EmbedConfig, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
     let url = format!("{}/embeddings", cfg.base_url);
-    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(60));
+    let mut req = post_no_redirect(&url);
     if let Some(key) = &cfg.api_key {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
@@ -118,7 +145,7 @@ pub fn rerank(
         .as_ref()
         .ok_or_else(|| "no rerank model configured".to_string())?;
     let url = format!("{}/rerank", cfg.base_url);
-    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(60));
+    let mut req = post_no_redirect(&url);
     if let Some(key) = &cfg.api_key {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
@@ -362,6 +389,32 @@ mod tests {
         };
         assert!(embed_texts(&cfg, &["hi"]).is_err());
         assert!(rerank(&cfg, "q", &["d".into()]).is_err());
+    }
+
+    #[test]
+    fn embed_texts_does_not_follow_redirects() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirector.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let cfg = test_cfg(&format!("http://{redirect_addr}"));
+        assert!(embed_texts(&cfg, &["x"]).is_err(), "3xx must not produce embeddings");
+        handle.join().unwrap();
+        assert!(
+            target.accept().is_err(),
+            "redirect target must not receive a follow-up request"
+        );
     }
 
     #[test]

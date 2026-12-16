@@ -708,8 +708,8 @@ pub fn cmd_drift(root: &Path, json: bool) -> crate::Result<()> {
 }
 
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-system work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub fn cmd_system(_root: &Path, members: &[std::path::PathBuf], json: bool) -> crate::Result<()> {
-    let (members, all) = scc_engine::systems::stitch(members).map_err(engine_err)?;
+pub fn cmd_system(root: &Path, members: &[std::path::PathBuf], json: bool) -> crate::Result<()> {
+    let (members, all) = scc_engine::systems::stitch(root, members).map_err(engine_err)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
@@ -1290,6 +1290,7 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         Some(v) => v.to_string(),
         None => latest_release_tag()?,
     };
+    validate_update_version(&resolved)?;
     // The installer lives next to the release binaries, so it comes from
     // the same release path by construction. A `SCC_DOWNLOAD_BASE` fixture
     // (the contract test layout) resolves the same way — `scc update` and
@@ -1305,17 +1306,64 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         Some(dir) => format!("{dir}/install.sh"),
         None => format!("{trimmed}/install.sh"),
     };
+    let script = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "60", &installer_url])
+        .output()
+        .map_err(|e| crate::CliError::Other(format!("update failed to launch curl: {e}")))?;
+    if !script.status.success() {
+        let detail = String::from_utf8_lossy(&script.stderr);
+        let detail = detail.trim();
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {installer_url}: curl exited with status {}{}",
+            script.status,
+            if detail.is_empty() { String::new() } else { format!(": {detail}") },
+        )));
+    }
+    if script.stdout.is_empty() {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {installer_url}: empty script"
+        )));
+    }
     let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(format!(
-        "curl -fsSL {url:?} | sh -s -- --version {ver} --dir {dir} {dry}",
-        url = installer_url,
-        ver = resolved,
-        dir = target_dir.display(),
-        dry = if dry_run { "--dry-run" } else { "" },
-    ));
-    let status = cmd.status().map_err(|e| crate::CliError::Other(format!("update failed to launch installer: {e}")))?;
+    cmd.arg("-s")
+        .arg("--")
+        .arg("--version")
+        .arg(&resolved)
+        .arg("--dir")
+        .arg(&target_dir);
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| crate::CliError::Other(format!("update failed to launch installer: {e}")))?;
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&script.stdout),
+        None => Ok(()),
+    };
+    let status = child
+        .wait()
+        .map_err(|e| crate::CliError::Other(format!("update installer wait failed: {e}")))?;
     if !status.success() {
         return Err(crate::CliError::Other(format!("installer exited with status {status}")));
+    }
+    write_result
+        .map_err(|e| crate::CliError::Other(format!("failed to feed installer script: {e}")))?;
+    Ok(())
+}
+
+/// Release version validation before it reaches the installer URL/argv.
+// trace:exempt reason=internal-detail
+fn validate_update_version(version: &str) -> crate::Result<()> {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(crate::CliError::Other(format!(
+            "invalid release version '{version}': expected only ASCII letters, digits, '.', '_' or '-'"
+        )));
     }
     Ok(())
 }

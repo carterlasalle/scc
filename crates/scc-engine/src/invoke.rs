@@ -353,7 +353,7 @@ pub fn invoke(
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|s| s.as_str().map(std::path::PathBuf::from)).collect())
                 .unwrap_or_default();
-            let (members, stitches) = crate::systems::stitch(&members)?;
+            let (members, stitches) = crate::systems::stitch(root, &members)?;
             serde_json::json!({"members": members.iter().map(|m| &m.repo_id).collect::<Vec<_>>(), "stitches": stitches})
         }
         "import.scip" | "import.ccg" | "import.gitnexus" | "import.tracelayer" | "import.beads" | "import.hindsight" | "import.cbm" => {

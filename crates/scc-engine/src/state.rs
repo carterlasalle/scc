@@ -40,41 +40,47 @@ pub fn beads(root: &Path, limit: usize) -> crate::Result<Vec<String>> {
     Ok(scc_indexer::adapters::beads::active_beads(root, limit))
 }
 
-// trace:exempt reason=internal-detail
+// trace:v1 id=impl.scc-engine-state.import-contained work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_evidence(root: &Path, format: &str, file: &str) -> crate::Result<scc_indexer::adapters::ImportReport> {
+    if file.trim().is_empty() {
+        return Err(crate::EngineError::Other(
+            "import requires a file path inside the repository root".into(),
+        ));
+    }
+    let resolved = crate::workspace::contained_path(root, Path::new(file))?;
     let store = crate::workspace::open_store(root)?;
     let report = match format {
-        "scip" => scc_indexer::adapters::import_scip(&store, std::path::Path::new(file)),
-        "ccg" => scc_indexer::adapters::import_ccg(&store, std::path::Path::new(file)),
-        "gitnexus" => scc_indexer::adapters::gitnexus::import_gitnexus(&store, std::path::Path::new(file))
+        "scip" => scc_indexer::adapters::import_scip(&store, &resolved),
+        "ccg" => scc_indexer::adapters::import_ccg(&store, &resolved),
+        "gitnexus" => scc_indexer::adapters::gitnexus::import_gitnexus(&store, &resolved)
             .map(|r| scc_indexer::adapters::ImportReport {
                 symbols: r.symbols,
                 calls: r.edges,
                 imports: 0,
                 errors: r.errors,
             }),
-        "beads" => scc_indexer::adapters::beads::import_beads(&store, std::path::Path::new(file))
+        "beads" => scc_indexer::adapters::beads::import_beads(&store, &resolved)
             .map(|r| scc_indexer::adapters::ImportReport {
                 symbols: r.tasks,
                 calls: r.dependencies,
                 imports: r.active,
                 errors: r.errors,
             }),
-        "cbm" => scc_indexer::adapters::cbm::import_cbm(&store, std::path::Path::new(file))
+        "cbm" => scc_indexer::adapters::cbm::import_cbm(&store, &resolved)
             .map(|r| scc_indexer::adapters::ImportReport {
                 symbols: r.symbols,
                 calls: r.relationships,
                 imports: 0,
                 errors: r.errors,
             }),
-        "hindsight" => scc_indexer::adapters::hindsight::import_hindsight(&store, std::path::Path::new(file))
+        "hindsight" => scc_indexer::adapters::hindsight::import_hindsight(&store, &resolved)
             .map(|r| scc_indexer::adapters::ImportReport {
                 symbols: r.lessons,
                 calls: 0,
                 imports: 0,
                 errors: r.errors,
             }),
-        "tracelayer" => scc_indexer::adapters::tracelayer::import_tracelayer(&store, std::path::Path::new(file))
+        "tracelayer" => scc_indexer::adapters::tracelayer::import_tracelayer(&store, &resolved)
             .map(|r| scc_indexer::adapters::ImportReport {
                 symbols: r.requirements + r.implementations + r.tests + r.decisions,
                 calls: r.relationships,
@@ -82,7 +88,7 @@ pub fn import_evidence(root: &Path, format: &str, file: &str) -> crate::Result<s
                 errors: r.errors,
             }),
         other => {
-            return import_plugin_evidence(root, other, file);
+            return import_plugin_evidence(root, other, &resolved.to_string_lossy());
         }
     }
     .map_err(crate::EngineError::Other)?;

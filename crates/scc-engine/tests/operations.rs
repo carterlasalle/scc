@@ -16,6 +16,49 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+// trace:v1 id=test.scc-engine-operations.path-containment verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained,impl.scc-engine-systems.stitch-contained
+fn imports_and_stitch_reject_paths_outside_repository_root() {
+    let (_dir, root) = fixture();
+    let outside = tempfile::TempDir::new().unwrap();
+    let outside_file = outside.path().join("lessons.jsonl");
+    std::fs::write(&outside_file, "{\"id\":\"l1\",\"text\":\"outside\"}\n").unwrap();
+    for op in ["import.hindsight", "import.scip", "import.beads"] {
+        let err = scc_engine::invoke(
+            &root,
+            op,
+            json!({"file": outside_file.to_string_lossy()}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("escapes repository root"),
+            "{op}: {err}"
+        );
+    }
+    let err = scc_engine::invoke(
+        &root,
+        "system.stitch",
+        json!({"members": [outside.path().to_string_lossy()]}),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("escapes repository root"),
+        "system.stitch: {err}"
+    );
+
+    let inside_file = root.join("lessons.jsonl");
+    std::fs::write(&inside_file, "{\"id\":\"l1\",\"text\":\"inside\"}\n").unwrap();
+    let ok = scc_engine::invoke(&root, "import.hindsight", json!({"file": "lessons.jsonl"})).unwrap();
+    assert_eq!(ok["symbols"], json!(1), "{ok}");
+    let ok = scc_engine::invoke(
+        &root,
+        "system.stitch",
+        json!({"members": [root.to_string_lossy()]}),
+    )
+    .unwrap();
+    assert!(ok.get("members").is_some(), "{ok}");
+}
+
+#[test]
 // trace:v1 id=test.scc-engine-operations.model-get verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-exports.model-get
 fn model_get_returns_complete_envelope() {
     let (_dir, root) = fixture();

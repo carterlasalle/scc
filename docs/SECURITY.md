@@ -54,12 +54,19 @@ Unknown adapters should be sandboxed.
 Loopback only in local mode. The daemon (`scc serve`) refuses non-loopback
 binds unless `SCC_ALLOW_REMOTE_LISTEN=1` is set — and even then the service
 is UNAUTHENTICATED (no TLS/auth yet): bind 127.0.0.1 for local use, and treat
-any LAN bind as trusted-network-only. Remote mode with TLS/auth/project
-scoping is future work, not a current control.
+any LAN bind as trusted-network-only. Requests must carry an allowed loopback
+Host header, must not carry a cross-site Origin/Sec-Fetch-Site, POST bodies
+must be `application/json`, and generic HTTP operation dispatch rejects
+model-mutating and external-mutating operations. Remote mode with
+TLS/auth/project scoping is future work, not a current control.
 
 ## 8. Remote models
 
 Explicit opt-in, visible egress policy, redaction, never send secrets.
+Remote endpoints are classified with a real URL parser: malformed URLs,
+non-http(s) schemes, userinfo, wildcard bind addresses (`0.0.0.0`), and
+non-loopback hosts require `security.allow_remote_models`; HTTP redirects are
+never followed automatically.
 
 ## 9. Runtime traces
 
