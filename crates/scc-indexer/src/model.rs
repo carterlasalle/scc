@@ -239,6 +239,13 @@ pub struct StoreRef {
     pub caller: Option<String>,
     /// Store client variable name (e.g. `db`, `redis`, `kafka`).
     pub store: String,
+    /// Stable binding identity used to key the DATA_STORE entity: resolved
+    /// module + constructor/import, or connection string/env reference for
+    /// shared targets, scope-qualified for local/module bindings. `store`
+    /// remains the call-site label. Empty lets the writer scope by
+    /// path + caller + label (legacy/plugin extractors).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
     /// Storage technology hint when identifiable (e.g. `postgres`, `redis`,
     /// `kafka`, `mongo`, `sqlite`, `s3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +256,27 @@ pub struct StoreRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub line: u32,
+}
+
+/// Resolved receiver binding for a store client variable. Extractors build
+/// this from assignments/parameters/bindings; `shared` means the identity
+/// names a connection string/env target shared across files (e.g.
+/// `sqlite3.connect('app.db')`), while local bindings stay scope-qualified.
+#[derive(Debug, Clone, Default)]
+// trace:exempt reason=internal-detail
+pub struct StoreBinding {
+    /// Binding identity: resolved module + constructor/import, optionally
+    /// suffixed with the connection string or env reference.
+    pub identity: String,
+    /// Storage technology inferred from the constructor/import/type.
+    pub technology: Option<String>,
+    /// True when the constructor/import/type names a store/DB/cache/queue client.
+    pub store_like: bool,
+    /// True when identity includes a connection string or env reference.
+    pub shared: bool,
+    /// Defining lexical scope for non-shared keys (function/method, class
+    /// field, or empty for module-level bindings).
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

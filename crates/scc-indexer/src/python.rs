@@ -6,7 +6,8 @@
 use crate::facts;
 use crate::model::{
     Call, Entrypoint, ExtractedFile, FnRhs, Import, ImportType, LanguageExtractor, Retry, Route,
-    SemanticFact, SourceFile, StoreOp, StoreRef, Symbol, SymbolKind, Test, TestKind, TypeBind,
+    SemanticFact, SourceFile, StoreBinding, StoreOp, StoreRef, Symbol, SymbolKind, Test,
+    TestKind, TypeBind,
 };
 use tree_sitter::{Node, Parser};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +44,7 @@ impl LanguageExtractor for PythonExtractor {
         };
         let mut ctx = Ctx {
             module_name: facts::module_stem(&file.path),
+            path: file.path.clone(),
             ..Default::default()
         };
         self.walk(tree.root_node(), &mut ctx, src);
@@ -631,6 +633,17 @@ struct Ctx {
     class_bases: Vec<(String, Vec<String>)>,
     /// Root module names imported in this file (framework verification).
     imported_modules: BTreeSet<String>,
+    /// Store receiver bindings keyed by `(scope, variable)`: scope is the
+    /// caller symbol (`Class.method`/function) or class name for class-body
+    /// fields; module-level uses `""`.
+    store_bindings: BTreeMap<(String, String), crate::model::StoreBinding>,
+    /// Class field receiver bindings keyed by `(class, field)`.
+    field_store_bindings: BTreeMap<(String, String), crate::model::StoreBinding>,
+    /// Local factory functions whose return expression resolves to a store
+    /// binding (e.g. `def get_conn(): return sqlite3.connect("app.db")`).
+    function_store_bindings: BTreeMap<String, crate::model::StoreBinding>,
+    /// Repo-relative source path, for scope-qualified store keys.
+    path: String,
     /// Module-symbol name (file stem) owning module-level STATE facts.
     module_name: String,
     /// Module-level factory functions (name → class it constructs, when a
@@ -662,6 +675,11 @@ impl Ctx {
     }
     fn top_name(&self) -> String {
         self.scopes.last().map(|s| s.name.clone()).unwrap_or_default()
+    }
+    /// Scope-qualified key for a non-shared store binding.
+    fn store_key(&self, scope: &str, identity: &str) -> String {
+        let scope = if scope.is_empty() { "module" } else { scope };
+        format!("python:{}:{}:{}", self.path, scope, identity)
     }
     // trace:exempt reason=internal-detail
     fn push_type_bind(&mut self, name: String, type_name: String, line: u32) {
@@ -1026,6 +1044,10 @@ impl PythonExtractor {
             "class_definition" => self.walk_class(node, ctx, src),
             "decorated_definition" => self.walk_decorated(node, ctx, src),
             "call" => self.record_call(node, ctx, src),
+            "return_statement" => {
+                self.record_return_store_binding(node, ctx, src);
+                self.walk_children(node, ctx, src);
+            }
             "assignment" => {
                 self.record_assignment(node, ctx, src);
                 self.walk_children(node, ctx, src);
@@ -1325,9 +1347,11 @@ impl PythonExtractor {
             // queue consumer (the decorator name is the registration
             // evidence).
             if method == "consumer" {
+                let key = ctx.store_key(sym, "queue");
                 ctx.store_refs.push(StoreRef {
                     caller: Some(sym.to_string()),
                     store: "queue".to_string(),
+                    key,
                     technology: None,
                     op: StoreOp::Subscribe,
                     target: None,
@@ -1477,16 +1501,60 @@ impl PythonExtractor {
         }
         // `self.db.execute(...)` / `cls.redis.set(...)` / `this.db.query(...)`:
         // unwrap the instance prefix and treat the next segment as the store.
-        if matches!(segs[0].as_str(), "self" | "cls" | "this") && segs.len() >= 3 {
+        let is_field = matches!(segs[0].as_str(), "self" | "cls" | "this") && segs.len() >= 3;
+        if is_field {
             segs.remove(0);
         }
         let store = segs[0].clone();
-        if !STORE_RECEIVERS.contains(&store.as_str()) {
-            return;
-        }
+        let allow_name = STORE_RECEIVERS.contains(&store.as_str());
+        let field_class = if is_field {
+            ctx.enclosing_class_name().or_else(|| {
+                ctx.caller()
+                    .and_then(|c| c.split_once('.').map(|(class, _)| class.to_string()))
+            })
+        } else {
+            None
+        };
+        let binding = if is_field {
+            field_class.as_ref().and_then(|c| {
+                ctx.field_store_bindings
+                    .get(&(c.clone(), store.clone()))
+                    .cloned()
+            })
+        } else {
+            let scope = ctx.caller().unwrap_or_default();
+            python_lookup_binding(ctx, &scope, &store).or_else(|| {
+                if ctx.top_is_class() {
+                    ctx.field_store_bindings.get(&(scope, store.clone())).cloned()
+                } else {
+                    None
+                }
+            })
+        };
+        let (identity, binding_tech, shared, binding_scope) = match binding {
+            Some(b) if b.store_like || allow_name => {
+                (b.identity, b.technology, b.shared, Some(b.scope))
+            }
+            Some(_) => return,
+            None if allow_name => (format!("name:{store}"), None, false, None),
+            None => return,
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(op) = classify_op(&op_name) else {
             return;
+        };
+        let technology = binding_tech.or_else(|| technology_for(&store));
+        let scope = binding_scope.unwrap_or_else(|| {
+            if is_field {
+                field_class.unwrap_or_default()
+            } else {
+                ctx.caller().unwrap_or_default()
+            }
+        });
+        let key = if shared {
+            format!("python:{identity}")
+        } else {
+            ctx.store_key(&scope, &identity)
         };
         // mid-chain segment is the entity (table/model/collection) when present
         let mut target = if segs.len() >= 3 {
@@ -1495,34 +1563,206 @@ impl PythonExtractor {
             None
         };
         // string-literal keys/topics for redis/kafka-ish roots
-        if STRING_TARGET_ROOTS.contains(&store.as_str()) {
+        let string_root = STRING_TARGET_ROOTS.contains(&store.as_str())
+            || matches!(
+                technology.as_deref(),
+                Some("redis") | Some("kafka") | Some("rabbit") | Some("rabbitmq")
+            );
+        if string_root {
             if let Some(s) = first_string_arg(node, src) {
                 target = Some(s);
             }
         }
+        let line = node.start_position().row as u32 + 1;
         // SQL sniffing for execute-family ops overrides op + target
         if matches!(op_name.as_str(), "execute" | "executemany" | "executescript") {
             if let Some(sql) = first_string_arg(node, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
                 ctx.store_refs.push(StoreRef {
                     caller: ctx.caller(),
-                    technology: technology_for(&store),
                     store,
+                    key,
+                    technology,
                     op: sniff_op,
                     target: sniff_target,
-                    line: node.start_position().row as u32 + 1,
+                    line,
                 });
                 return;
             }
         }
         ctx.store_refs.push(StoreRef {
             caller: ctx.caller(),
-            technology: technology_for(&store),
             store,
+            key,
+            technology,
             op,
             target,
-            line: node.start_position().row as u32 + 1,
+            line,
         });
+    }
+
+    /// Resolve a dotted Python name through the file's imports
+    /// (`httpx.Client` stays; `from sqlite3 import connect` -> `sqlite3.connect`).
+    fn python_resolve_dotted(&self, ctx: &Ctx, dotted: &str) -> String {
+        let first = dotted.split('.').next().unwrap_or(dotted);
+        if first.is_empty() {
+            return dotted.to_string();
+        }
+        for imp in ctx.imports.iter().rev() {
+            for (local, imported) in &imp.names {
+                if local != first {
+                    continue;
+                }
+                let rest = &dotted[first.len()..];
+                if matches!(imp.r#type, ImportType::Member) {
+                    return format!("{}.{}{}", imp.module, imported, rest);
+                }
+                if imported == local {
+                    if imp.module == *local || imp.module.starts_with(&format!("{local}.")) {
+                        return dotted.to_string();
+                    }
+                    return format!("{}{}", imp.module, rest);
+                }
+                return format!("{}{}", imported, rest);
+            }
+        }
+        dotted.to_string()
+    }
+
+    /// Resolve a RHS expression into a store receiver binding.
+    fn python_binding_from_expr(
+        &self,
+        expr: Node,
+        ctx: &Ctx,
+        src: &[u8],
+    ) -> Option<StoreBinding> {
+        let mut node = expr;
+        while node.kind() == "parenthesized_expression" {
+            let Some(inner) = node.named_child(0) else {
+                return None;
+            };
+            node = inner;
+        }
+        if let Some(env) = python_env_ref(node, src) {
+            return Some(StoreBinding {
+                identity: format!("env:{env}"),
+                technology: None,
+                store_like: false,
+                shared: true,
+                scope: String::new(),
+            });
+        }
+        if let Some(s) = string_literal_value(node, src) {
+            return Some(StoreBinding {
+                identity: format!("value:{s}"),
+                technology: None,
+                store_like: false,
+                shared: true,
+                scope: String::new(),
+            });
+        }
+        match node.kind() {
+            "call" => {
+                let fn_node = node.child_by_field_name("function")?;
+                let callee = collapse(node_text(Some(fn_node), src));
+                let resolved = self.python_resolve_dotted(ctx, &callee);
+                if let Some(b) = ctx.function_store_bindings.get(&resolved) {
+                    return Some(b.clone());
+                }
+                let (technology, store_like) = python_binding_props(&resolved);
+                let target = python_call_target_arg(node, ctx, src);
+                let (identity, shared) = match target {
+                    Some((arg, shared)) => (format!("{resolved}:{arg}"), shared),
+                    None => (resolved, false),
+                };
+                Some(StoreBinding {
+                    identity,
+                    technology,
+                    store_like,
+                    shared,
+                    scope: ctx.caller().unwrap_or_default(),
+                })
+            }
+            "identifier" => {
+                let name = clean(node_text(Some(node), src));
+                if name.is_empty() {
+                    return None;
+                }
+                let scope = ctx.caller().unwrap_or_default();
+                python_lookup_binding(ctx, &scope, &name).or_else(|| {
+                    if ctx.top_is_class() {
+                        ctx.field_store_bindings.get(&(scope, name.clone())).cloned()
+                    } else {
+                        None
+                    }
+                })
+            }
+            "attribute" => {
+                let mut segs = Vec::new();
+                attribute_segments(node, &mut segs, src);
+                if segs.len() == 2 && matches!(segs[0].as_str(), "self" | "cls") {
+                    let class = ctx.enclosing_class_name().or_else(|| {
+                        ctx.caller()
+                            .and_then(|c| c.split_once('.').map(|(class, _)| class.to_string()))
+                    });
+                    if let Some(class) = class {
+                        return ctx
+                            .field_store_bindings
+                            .get(&(class, segs[1].clone()))
+                            .cloned();
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve an annotation into a store receiver binding.
+    fn python_binding_from_type(
+        &self,
+        type_node: Node,
+        ctx: &Ctx,
+        src: &[u8],
+    ) -> Option<StoreBinding> {
+        let raw = collapse(node_text(Some(type_node), src));
+        let mut text = raw.trim();
+        if let Some(inner) = text
+            .strip_prefix("Optional[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            text = inner.trim();
+        }
+        if let Some(first) = text.split('|').next() {
+            text = first.trim();
+        }
+        if text.is_empty() {
+            return None;
+        }
+        let resolved = self.python_resolve_dotted(ctx, text);
+        let (technology, store_like) = python_binding_props(&resolved);
+        Some(StoreBinding {
+            identity: resolved,
+            technology,
+            store_like,
+            shared: false,
+            scope: ctx.caller().unwrap_or_default(),
+        })
+    }
+
+    /// Record a factory function's returned store binding so callers that
+    /// bind through it (`conn = get_conn()`) share the same target identity.
+    fn record_return_store_binding(&self, node: Node, ctx: &mut Ctx, src: &[u8]) {
+        let Some(caller) = ctx.caller() else {
+            return;
+        };
+        let mut cursor = node.walk();
+        let Some(expr) = node.named_children(&mut cursor).next() else {
+            return;
+        };
+        if let Some(binding) = self.python_binding_from_expr(expr, ctx, src) {
+            ctx.function_store_bindings.insert(caller, binding);
+        }
     }
 
     /// argparse CLI surface: `sub.add_parser("serve")` registers a
@@ -1695,14 +1935,45 @@ impl PythonExtractor {
                 }
             }
         }
+        // Store receiver bindings: the RHS constructor/connection target (or
+        // annotation) identifies the store, never the variable label alone.
+        let type_node = node.child_by_field_name("type");
+        let binding = right
+            .and_then(|r| self.python_binding_from_expr(r, ctx, src))
+            .or_else(|| type_node.and_then(|t| self.python_binding_from_type(t, ctx, src)));
+        if let (Some(l), Some(mut binding)) = (left, binding) {
+            if l.kind() == "identifier" {
+                let name = clean(node_text(Some(l), src));
+                if !name.is_empty() && name != "_" && name != "__all__" {
+                    if ctx.top_is_class() {
+                        let class = ctx.top_name();
+                        binding.scope = class.clone();
+                        ctx.field_store_bindings.insert((class, name), binding);
+                    } else {
+                        let scope = ctx.caller().unwrap_or_default();
+                        ctx.store_bindings.insert((scope, name), binding);
+                    }
+                }
+            } else if l.kind() == "attribute" {
+                let mut segs: Vec<String> = Vec::new();
+                attribute_segments(l, &mut segs, src);
+                if segs.len() == 2 && segs[0] == "self" {
+                    if let Some(class) = ctx.enclosing_class_name() {
+                        binding.scope = class.clone();
+                        ctx.field_store_bindings.insert((class, segs[1].clone()), binding);
+                    }
+                }
+            }
+        }
     }
 
     // trace:exempt reason=internal-detail
     fn record_param_types(&self, params: Node, ctx: &mut Ctx, src: &[u8]) {
+        let scope = ctx.caller().unwrap_or_default();
         let mut cursor = params.walk();
         for p in params.named_children(&mut cursor) {
             let line = p.start_position().row as u32 + 1;
-            match p.kind() {
+            let (name, type_node, default_node) = match p.kind() {
                 "typed_parameter" | "typed_default_parameter" => {
                     let Some(n) = p.named_child(0) else {
                         continue;
@@ -1714,17 +1985,18 @@ impl PythonExtractor {
                     if name.is_empty() || name == "self" || name == "cls" {
                         continue;
                     }
-                    if let Some(ty_node) = p.child_by_field_name("type") {
-                        if let Some(ty) = simple_type_ident(&collapse(node_text(Some(ty_node), src)))
-                        {
-                            ctx.push_type_bind(name, ty, line);
-                            continue;
-                        }
-                    }
-                    ctx.push_local_shadow(name, line);
+                    (
+                        name,
+                        p.child_by_field_name("type"),
+                        p.child_by_field_name("value"),
+                    )
                 }
                 "identifier" => {
-                    ctx.push_local_shadow(clean(node_text(Some(p), src)), line);
+                    let name = clean(node_text(Some(p), src));
+                    if name.is_empty() || name == "self" || name == "cls" {
+                        continue;
+                    }
+                    (name, None, None)
                 }
                 "default_parameter" => {
                     let Some(n) = p.named_child(0) else {
@@ -1733,10 +2005,44 @@ impl PythonExtractor {
                     if n.kind() != "identifier" {
                         continue;
                     }
-                    ctx.push_local_shadow(clean(node_text(Some(n), src)), line);
+                    let name = clean(node_text(Some(n), src));
+                    if name.is_empty() || name == "self" || name == "cls" {
+                        continue;
+                    }
+                    (name, None, p.child_by_field_name("value"))
                 }
-                _ => {}
+                _ => continue,
+            };
+            if let Some(ty_node) = type_node {
+                if let Some(ty) = simple_type_ident(&collapse(node_text(Some(ty_node), src))) {
+                    ctx.push_type_bind(name.clone(), ty, line);
+                } else {
+                    ctx.push_local_shadow(name.clone(), line);
+                }
+            } else {
+                ctx.push_local_shadow(name.clone(), line);
             }
+            let binding = default_node
+                .and_then(|d| self.python_binding_from_expr(d, ctx, src))
+                .or_else(|| type_node.and_then(|t| self.python_binding_from_type(t, ctx, src)));
+            let binding = match binding {
+                Some(mut b) => {
+                    if !b.store_like {
+                        b.identity = format!("param:{name}");
+                        b.shared = false;
+                        b.scope = scope.clone();
+                    }
+                    b
+                }
+                None => StoreBinding {
+                    identity: format!("param:{name}"),
+                    technology: None,
+                    store_like: false,
+                    shared: false,
+                    scope: scope.clone(),
+                },
+            };
+            ctx.store_bindings.insert((scope.clone(), name), binding);
         }
     }
 
@@ -1909,9 +2215,11 @@ impl PythonExtractor {
         if callee.rsplit('.').next() == Some("AIOKafkaConsumer")
             && ctx.has_framework("aiokafka")
         {
+            let key = ctx.store_key(&ctx.caller().unwrap_or_default(), "kafka");
             ctx.store_refs.push(StoreRef {
                 caller,
                 store: "kafka".to_string(),
+                key,
                 technology: Some("kafka".to_string()),
                 op: StoreOp::Subscribe,
                 target: first_string_arg(node, src),
@@ -1936,9 +2244,11 @@ impl PythonExtractor {
                 }
                 None
             });
+            let key = ctx.store_key(&ctx.caller().unwrap_or_default(), "rabbit");
             ctx.store_refs.push(StoreRef {
                 caller,
                 store: "queue".to_string(),
+                key,
                 technology: Some("rabbit".to_string()),
                 op: StoreOp::Subscribe,
                 target,
@@ -2282,6 +2592,173 @@ fn attribute_segments(mut node: Node, out: &mut Vec<String>, src: &[u8]) {
         }
     }
     out.extend(stack.into_iter().rev());
+}
+
+/// Lexical lookup for a Python receiver binding: current scope first, then
+/// the module-level binding when a function reads a module global.
+fn python_lookup_binding(ctx: &Ctx, scope: &str, name: &str) -> Option<StoreBinding> {
+    if let Some(b) = ctx
+        .store_bindings
+        .get(&(scope.to_string(), name.to_string()))
+    {
+        return Some(b.clone());
+    }
+    if !scope.is_empty() {
+        if let Some(b) = ctx
+            .store_bindings
+            .get(&(String::new(), name.to_string()))
+        {
+            return Some(b.clone());
+        }
+    }
+    None
+}
+
+/// Environment-variable reference (`os.getenv("K")`, `os.environ["K"]`,
+/// `os.environ.K`) used as a store binding target.
+fn python_env_ref(node: Node, src: &[u8]) -> Option<String> {
+    match node.kind() {
+        "call" => {
+            let f = node.child_by_field_name("function")?;
+            let dotted = collapse(node_text(Some(f), src));
+            let is_env_get = dotted == "os.getenv"
+                || dotted == "getenv"
+                || dotted == "os.environ.get"
+                || dotted == "environ.get"
+                || dotted.ends_with(".getenv")
+                || dotted.ends_with(".environ.get");
+            if is_env_get {
+                return first_string_arg(node, src);
+            }
+            None
+        }
+        "subscript" => {
+            let value = node.child_by_field_name("value")?;
+            let val = collapse(node_text(Some(value), src));
+            if val == "os.environ" || val == "environ" || val.ends_with(".environ") {
+                let sub = node.child_by_field_name("subscript")?;
+                return string_literal_value(sub, src);
+            }
+            None
+        }
+        "attribute" => {
+            let text = collapse(node_text(Some(node), src));
+            let rest = text
+                .strip_prefix("os.environ.")
+                .or_else(|| text.strip_prefix("environ."))?;
+            if !rest.is_empty() && !rest.contains('.') {
+                Some(rest.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Connection-string/env target argument of a constructor call. Returns
+/// `(target_text, shared)` where `shared` is always true for a concrete
+/// connection target (it identifies the same logical store across files).
+fn python_call_target_arg(call: Node, ctx: &Ctx, src: &[u8]) -> Option<(String, bool)> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut first_string: Option<String> = None;
+    let mut cursor = args.walk();
+    for c in args.named_children(&mut cursor) {
+        let expr = if c.kind() == "keyword_argument" {
+            match c.child_by_field_name("value") {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            c
+        };
+        if let Some(env) = python_env_ref(expr, src) {
+            return Some((format!("env:{env}"), true));
+        }
+        if let Some(s) = string_literal_value(expr, src) {
+            if first_string.is_none() {
+                first_string = Some(s);
+            }
+            continue;
+        }
+        if expr.kind() == "identifier" {
+            let name = clean(node_text(Some(expr), src));
+            let scope = ctx.caller().unwrap_or_default();
+            if let Some(b) = python_lookup_binding(ctx, &scope, &name) {
+                if b.shared {
+                    if let Some(rest) = b.identity.strip_prefix("env:") {
+                        return Some((format!("env:{rest}"), true));
+                    }
+                    if let Some(rest) = b.identity.strip_prefix("value:") {
+                        return Some((rest.to_string(), true));
+                    }
+                }
+            }
+        }
+    }
+    first_string.map(|s| (s, true))
+}
+
+fn python_binding_props(resolved: &str) -> (Option<String>, bool) {
+    let lower = resolved.to_ascii_lowercase();
+    let technology = python_technology_for_resolved(&lower);
+    let store_like = technology.is_some() || python_is_store_like_resolved(&lower);
+    (technology, store_like)
+}
+
+fn python_technology_for_resolved(lower: &str) -> Option<String> {
+    let root = lower
+        .split(|c| c == '.' || c == ':')
+        .next()
+        .unwrap_or(lower);
+    match root {
+        "sqlite3" | "sqlalchemy" | "sqlmodel" | "peewee" | "databases" | "aiosqlite"
+        | "psycopg" | "psycopg2" | "asyncpg" | "pymysql" | "mysqldb" | "mysql" => {
+            Some("sql".to_string())
+        }
+        "redis" | "aioredis" | "fakeredis" => Some("redis".to_string()),
+        "pymongo" | "motor" | "mongoengine" => Some("mongodb".to_string()),
+        "kafka" | "aiokafka" | "confluent_kafka" => Some("kafka".to_string()),
+        "pika" | "aio_pika" | "kombu" | "celery" => Some("rabbit".to_string()),
+        "boto3" | "botocore" | "minio" => Some("s3".to_string()),
+        "elasticsearch" | "opensearchpy" => Some("elasticsearch".to_string()),
+        "firebase_admin" => Some("firestore".to_string()),
+        "supabase" => Some("postgres".to_string()),
+        "django" if lower.contains(".db") => Some("sql".to_string()),
+        _ => None,
+    }
+}
+
+fn python_is_store_like_resolved(lower: &str) -> bool {
+    let root = lower
+        .split(|c| c == '.' || c == ':')
+        .next()
+        .unwrap_or(lower);
+    if matches!(
+        root,
+        "httpx" | "requests" | "aiohttp" | "urllib3" | "http" | "grpc" | "paramiko" | "docker"
+    ) {
+        return true;
+    }
+    let last = lower
+        .split(|c| c == '.' || c == ':')
+        .last()
+        .unwrap_or(lower);
+    last.ends_with("client")
+        || last.ends_with("connection")
+        || last.ends_with("session")
+        || last.ends_with("engine")
+        || last.ends_with("pool")
+        || last.ends_with("redis")
+        || last.ends_with("producer")
+        || last.ends_with("consumer")
+        || last.ends_with("queue")
+        || last.ends_with("database")
+        || last.ends_with("store")
+        || last.ends_with("repository")
+        || last.ends_with("cache")
+        || last.ends_with("bucket")
+        || last.ends_with("storage")
 }
 
 // trace:exempt reason=internal-detail
@@ -3052,6 +3529,92 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].store, "client");
         assert_eq!(refs[0].op, StoreOp::Read);
+    }
+
+    #[test]
+    fn store_refs_detect_renamed_bindings_and_connection_targets() {
+        let ef = extract(
+            "import httpx\nimport sqlite3\n\ndef fetch(url):\n    api = httpx.Client()\n    api.get(url)\n    handle = sqlite3.connect('x.db')\n    handle.execute('SELECT * FROM users')\n",
+        );
+        let refs = &ef.store_refs;
+        assert_eq!(refs.len(), 2, "refs: {refs:?}");
+        let get = refs.iter().find(|r| r.store == "api").expect("api.get");
+        assert_eq!(get.op, StoreOp::Read);
+        assert!(get.key.contains("httpx.Client"), "key: {}", get.key);
+        let exec = refs.iter().find(|r| r.store == "handle").expect("handle.execute");
+        assert_eq!(exec.technology.as_deref(), Some("sql"));
+        assert!(exec.key.contains("sqlite3.connect:x.db"), "key: {}", exec.key);
+    }
+
+    #[test]
+    fn store_refs_scope_locals_but_share_connection_strings() {
+        let extract_path = |path: &str, src: &str| {
+            PythonExtractor::default().extract(&SourceFile::new(path, src))
+        };
+        let body = "import httpx\n\ndef fetch(url):\n    client = httpx.Client()\n    client.get(url)\n";
+        let billing = extract_path("billing/service.py", body);
+        let shipping = extract_path("shipping/service.py", body);
+        assert_eq!(billing.store_refs.len(), 1);
+        assert_eq!(shipping.store_refs.len(), 1);
+        assert_ne!(
+            billing.store_refs[0].key, shipping.store_refs[0].key,
+            "unrelated service-local clients must not share a store id"
+        );
+        let c1 = extract(
+            "import sqlite3\n\ndef f():\n    conn = sqlite3.connect('app.db')\n    conn.execute('SELECT 1')\n",
+        );
+        let c2 = extract(
+            "import sqlite3\n\ndef g():\n    handle = sqlite3.connect('app.db')\n    handle.execute('SELECT 1')\n",
+        );
+        assert_eq!(c1.store_refs[0].key, c2.store_refs[0].key);
+        assert_eq!(c1.store_refs[0].key, "python:sqlite3.connect:app.db");
+        assert_eq!(c2.store_refs[0].key, "python:sqlite3.connect:app.db");
+        let module_client = extract(
+            "import httpx\nclient = httpx.Client()\n\ndef fetch(url):\n    api = client\n    api.get(url)\n",
+        );
+        assert_eq!(module_client.store_refs.len(), 1);
+        assert_eq!(
+            module_client.store_refs[0].key,
+            "python:test.py:module:httpx.Client"
+        );
+    }
+
+    #[test]
+    fn store_refs_import_aliases_env_and_connection_variables() {
+        let ef = extract(
+            "import sqlite3 as sqldb\nfrom sqlite3 import connect as open_db\nimport os\n\nDB_PATH = os.getenv('DB_PATH')\nDSN = 'app.db'\n\ndef save():\n    conn = open_db(DB_PATH)\n    conn.execute('SELECT 1')\n    h = sqldb.connect(DSN)\n    h.execute('SELECT 1')\n",
+        );
+        assert_eq!(ef.store_refs.len(), 2, "refs: {:?}", ef.store_refs);
+        let conn = ef.store_refs.iter().find(|r| r.store == "conn").expect("conn");
+        assert_eq!(conn.key, "python:sqlite3.connect:env:DB_PATH");
+        assert_eq!(conn.technology.as_deref(), Some("sql"));
+        let h = ef.store_refs.iter().find(|r| r.store == "h").expect("h");
+        assert_eq!(h.key, "python:sqlite3.connect:app.db");
+        assert_eq!(h.technology.as_deref(), Some("sql"));
+    }
+
+    #[test]
+    fn store_refs_follow_factory_return_binding() {
+        let ef = extract(
+            "import sqlite3\n\ndef get_conn():\n    return sqlite3.connect('app.db')\n\ndef save():\n    conn = get_conn()\n    conn.execute('SELECT 1')\n",
+        );
+        assert_eq!(ef.store_refs.len(), 1, "refs: {:?}", ef.store_refs);
+        assert_eq!(ef.store_refs[0].store, "conn");
+        assert_eq!(ef.store_refs[0].key, "python:sqlite3.connect:app.db");
+    }
+
+    #[test]
+    fn store_refs_typed_injected_params_and_class_fields() {
+        let ef = extract(
+            "import httpx\nfrom sqlite3 import Connection\n\nclass Service:\n    def __init__(self):\n        self.client = httpx.Client()\n\n    def fetch(self, conn: Connection):\n        self.client.get('/x')\n        conn.execute('SELECT 1')\n",
+        );
+        let refs = &ef.store_refs;
+        assert_eq!(refs.len(), 2, "refs: {refs:?}");
+        let client = refs.iter().find(|r| r.store == "client").expect("self.client");
+        assert!(client.key.contains("httpx.Client"), "key: {}", client.key);
+        let conn = refs.iter().find(|r| r.store == "conn").expect("conn");
+        assert_eq!(conn.technology.as_deref(), Some("sql"));
+        assert!(conn.key.contains("sqlite3.Connection"), "key: {}", conn.key);
     }
 
     #[test]

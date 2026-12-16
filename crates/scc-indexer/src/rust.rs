@@ -1425,25 +1425,21 @@ impl RustExtractor {
         if matches!(op_name.as_str(), "execute" | "executemany" | "executescript") {
             if let Some(sql) = first_string_arg(call, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef {
-                    caller: ctx.caller(),
-                    technology: technology_for(&store),
-                    store,
-                    op: sniff_op,
-                    target: sniff_target,
-                    line: call.start_position().row as u32 + 1,
-                });
+                ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
+                technology: technology_for(&store),
+                store,
+                op: sniff_op,
+                target: sniff_target,
+                line: call.start_position().row as u32 + 1, });
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
-            technology: technology_for(&store),
-            store,
-            op,
-            target,
-            line: call.start_position().row as u32 + 1,
-        });
+        ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
+        technology: technology_for(&store),
+        store,
+        op,
+        target,
+        line: call.start_position().row as u32 + 1, });
     }
 
     /// axum route/middleware registrations:

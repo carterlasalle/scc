@@ -706,7 +706,8 @@ fn store_ref(graph: &RealityGraph, id: &str) -> String {
     match graph.entities.get(id) {
         Some(e) if e.kind == kinds::DATA_ENTITY => e
             .attributes
-            .get("store")
+            .get("store_label")
+            .or_else(|| e.attributes.get("store"))
             .and_then(|v| v.as_str())
             .map(|s| format!("{s}.{}", e.name))
             .unwrap_or_else(|| e.name.clone()),

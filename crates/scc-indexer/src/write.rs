@@ -995,8 +995,22 @@ impl<'a> Writer<'a> {
         file_id: &str,
     ) -> Result<(), scc_store::StoreError> {
         for sr in &ef.store_refs {
-            let store_id = entity_id(self.repo_id, kinds::DATA_STORE, &sr.store);
+            let binding_key = if sr.key.is_empty() {
+                // Legacy/plugin extractors: at minimum isolate by
+                // file + enclosing scope so unrelated services never share
+                // a store entity by bare variable name.
+                format!(
+                    "{}::{}::{}",
+                    path,
+                    sr.caller.as_deref().unwrap_or("module"),
+                    sr.store
+                )
+            } else {
+                sr.key.clone()
+            };
+            let store_id = entity_id(self.repo_id, kinds::DATA_STORE, &binding_key);
             let mut se = scc_core::Entity::new(store_id.clone(), kinds::DATA_STORE, sr.store.clone());
+            se.attr("binding", serde_json::json!(binding_key.clone()));
             if let Some(tech) = &sr.technology {
                 se.attr("technology", serde_json::json!(tech));
             }
@@ -1036,7 +1050,8 @@ impl<'a> Writer<'a> {
                     StoreOp::Publish | StoreOp::Subscribe => {
                         let topic_id = entity_id(self.repo_id, kinds::TOPIC, target);
                         let mut te = scc_core::Entity::new(topic_id.clone(), kinds::TOPIC, target.clone());
-                        te.attr("store", serde_json::json!(sr.store));
+                        te.attr("store", serde_json::json!(binding_key.clone()));
+                        te.attr("store_label", serde_json::json!(sr.store));
                         self.store.insert_entity(&te, &[path.to_string()])?;
                         let rel = Relationship::new(
                             rel_id(&["topic", &caller_id, predicate, &topic_id]),
@@ -1052,10 +1067,11 @@ impl<'a> Writer<'a> {
                         let data_id = entity_id(
                             self.repo_id,
                             kinds::DATA_ENTITY,
-                            &format!("{}.{}", sr.store, target),
+                            &format!("{}.{}", binding_key, target),
                         );
                         let mut de = scc_core::Entity::new(data_id.clone(), kinds::DATA_ENTITY, target.clone());
-                        de.attr("store", serde_json::json!(sr.store));
+                        de.attr("store", serde_json::json!(binding_key.clone()));
+                        de.attr("store_label", serde_json::json!(sr.store));
                         self.store.insert_entity(&de, &[path.to_string()])?;
                         // store contains data
                         let rel = Relationship::new(
@@ -1259,6 +1275,59 @@ mod tests {
         }
         let exps = store.entities_by_kind(scc_core::kinds::EXPORT).unwrap();
         assert_eq!(exps.len(), 2, "exports stay per file too: {exps:?}");
+    }
+
+    #[test]
+    fn store_refs_key_by_binding_and_scope_legacy_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let writer = Writer::new(&store, "r", "rev");
+
+        let mut ef = ExtractedFile::default();
+        ef.store_refs.push(StoreRef {
+            caller: Some("fetch".into()),
+            store: "client".into(),
+            key: "python:billing/service.py:fetch:httpx.Client".into(),
+            technology: None,
+            op: StoreOp::Read,
+            target: None,
+            line: 2,
+        });
+        writer
+            .write_source("billing/service.py", "h1", &ef, &[], &[], &SymbolIndex::new("r"))
+            .unwrap();
+
+        let mut legacy = ExtractedFile::default();
+        legacy.store_refs.push(StoreRef {
+            caller: Some("fetch".into()),
+            store: "client".into(),
+            key: String::new(),
+            technology: None,
+            op: StoreOp::Read,
+            target: None,
+            line: 2,
+        });
+        writer
+            .write_source("shipping/service.py", "h2", &legacy, &[], &[], &SymbolIndex::new("r"))
+            .unwrap();
+
+        let stores = store.entities_by_kind(scc_core::kinds::DATA_STORE).unwrap();
+        assert_eq!(stores.len(), 2, "unrelated services keep distinct stores: {stores:?}");
+        let mut bindings: Vec<&str> = stores
+            .iter()
+            .map(|e| e.attributes["binding"].as_str().unwrap())
+            .collect();
+        bindings.sort();
+        assert_eq!(
+            bindings,
+            vec![
+                "python:billing/service.py:fetch:httpx.Client",
+                "shipping/service.py::fetch::client",
+            ]
+        );
+        assert!(stores.iter().all(|e| e.name == "client"), "label stays call-site name");
     }
 
     #[test]

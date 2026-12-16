@@ -1300,25 +1300,21 @@ impl GoExtractor {
         if matches!(op_name.as_str(), "Exec" | "Query" | "QueryRow") {
             if let Some(sql) = first_string_arg(node, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef {
-                    caller: ctx.caller(),
-                    technology: technology_for(&store),
-                    store,
-                    op: sniff_op,
-                    target: sniff_target,
-                    line: node.start_position().row as u32 + 1,
-                });
+                ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
+                technology: technology_for(&store),
+                store,
+                op: sniff_op,
+                target: sniff_target,
+                line: node.start_position().row as u32 + 1, });
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
-            technology: technology_for(&store),
-            store,
-            op,
-            target,
-            line: node.start_position().row as u32 + 1,
-        });
+        ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
+        technology: technology_for(&store),
+        store,
+        op,
+        target,
+        line: node.start_position().row as u32 + 1, });
     }
 
     /// Wave 9 framework facts. Framework verification rules:
@@ -1367,14 +1363,12 @@ impl GoExtractor {
         let nats_sub = has_nats && matches!(method.as_str(), "Subscribe" | "QueueSubscribe");
         if nats_sub || (has_rabbit && method == "Consume") {
             let store = if nats_sub { "nats" } else { "rabbitmq" };
-            ctx.store_refs.push(StoreRef {
-                caller: Some(owner.clone()),
-                store: store.to_string(),
-                technology: Some(store.to_string()),
-                op: StoreOp::Subscribe,
-                target: first_string_arg(node, src),
-                line: node.start_position().row as u32 + 1,
-            });
+            ctx.store_refs.push(StoreRef { key: String::new(), caller: Some(owner.clone()),
+            store: store.to_string(),
+            technology: Some(store.to_string()),
+            op: StoreOp::Subscribe,
+            target: first_string_arg(node, src),
+            line: node.start_position().row as u32 + 1, });
             return;
         }
         // Wave 11: robfig/cron + gocron schedule registrations → Schedule.

@@ -52,6 +52,14 @@ noise-model fixes — no new features.
   ids instead of colliding (second file's symbols attached to the first
   file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
   recall scoring strips the digest back to the slug.
+- **Binding-keyed store entities (#28).** `DATA_STORE` entities are keyed
+  by what the receiver binds to — constructor/import plus module/scope,
+  or connection string/env reference — rather than the variable name.
+  Renamed receivers (`api = httpx.Client()`, `handle = sqlite3.connect(...)`)
+  are detected, matching connection strings still share one store across
+  files, and unrelated service-local `client` variables no longer merge.
+  The call-site variable stays the entity label; legacy/plugin extractors
+  fall back to path + enclosing scope + label.
 
 ## [0.2.11] — 2026-10-06
 

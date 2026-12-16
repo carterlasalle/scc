@@ -1436,14 +1436,12 @@ impl JavaExtractor {
                 None
             };
             let Some(store) = store else { continue };
-            ctx.store_refs.push(StoreRef {
-                caller: Some(format!("{class}.{method}")),
-                store: store.to_string(),
-                technology: Some(store.to_string()),
-                op: StoreOp::Subscribe,
-                target: annotation_string_arg(node, src, &simple),
-                line,
-            });
+            ctx.store_refs.push(StoreRef { key: String::new(), caller: Some(format!("{class}.{method}")),
+            store: store.to_string(),
+            technology: Some(store.to_string()),
+            op: StoreOp::Subscribe,
+            target: annotation_string_arg(node, src, &simple),
+            line, });
         }
     }
 
@@ -1586,14 +1584,12 @@ impl JavaExtractor {
                 target = sniff_target;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
-            technology: technology_for(&store),
-            store,
-            op,
-            target,
-            line: node.start_position().row as u32 + 1,
-        });
+        ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
+        technology: technology_for(&store),
+        store,
+        op,
+        target,
+        line: node.start_position().row as u32 + 1, });
     }
 
     fn record_import(&self, node: Node, ctx: &mut Ctx, src: &[u8]) {

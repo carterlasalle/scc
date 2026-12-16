@@ -2168,14 +2168,12 @@ fn queue_consumers(root: &Node, src: &[u8], imports: &[Import]) -> Vec<StoreRef>
                     .unwrap_or(false);
                 if is_worker {
                     if let Some(target) = first_string_arg(&node, src) {
-                        out.push(StoreRef {
-                            caller: caller.clone(),
-                            store: "bullmq".into(),
-                            technology: Some("bullmq".into()),
-                            op: StoreOp::Subscribe,
-                            target: Some(target),
-                            line: line_of(&node),
-                        });
+                        out.push(StoreRef { key: String::new(), caller: caller.clone(),
+                        store: "bullmq".into(),
+                        technology: Some("bullmq".into()),
+                        op: StoreOp::Subscribe,
+                        target: Some(target),
+                        line: line_of(&node), });
                     }
                 }
             }
@@ -2188,14 +2186,12 @@ fn queue_consumers(root: &Node, src: &[u8], imports: &[Import]) -> Vec<StoreRef>
                             .unwrap_or("");
                         if method == "consume" {
                             if let Some(target) = first_string_arg(&node, src) {
-                                out.push(StoreRef {
-                                    caller: caller.clone(),
-                                    store: "amqp".into(),
-                                    technology: Some("rabbitmq".into()),
-                                    op: StoreOp::Subscribe,
-                                    target: Some(target),
-                                    line: line_of(&node),
-                                });
+                                out.push(StoreRef { key: String::new(), caller: caller.clone(),
+                                store: "amqp".into(),
+                                technology: Some("rabbitmq".into()),
+                                op: StoreOp::Subscribe,
+                                target: Some(target),
+                                line: line_of(&node), });
                             }
                         }
                     }
@@ -3492,14 +3488,12 @@ fn store_ref(function: &Node, call: &Node, src: &[u8], ctx: &Ctx) -> Option<Stor
             }
             let method = target_segments.remove(0);
             let op = orm_op(&method)?;
-            Some(StoreRef {
-                caller: ctx.caller.clone(),
-                store: name.clone(),
-                technology: Some("sql".into()),
-                op,
-                target: first_string_arg.clone(),
-                line: line_of(call),
-            })
+            Some(StoreRef { key: String::new(), caller: ctx.caller.clone(),
+            store: name.clone(),
+            technology: Some("sql".into()),
+            op,
+            target: first_string_arg.clone(),
+            line: line_of(call), })
         }
         ChainRoot::Ident(_) => store_ref_impl(&root_text(&root), &segments, call, src, ctx),
     }
@@ -3536,28 +3530,24 @@ fn store_ref_impl(
                     Some(r.to_string())
                 };
                 let technology = if r == "mongoose" || r == "Model" { "mongodb" } else { "sql" };
-                Some(StoreRef {
-                    caller,
-                    store: r.to_string(),
-                    technology: Some(technology.into()),
-                    op,
-                    target,
-                    line,
-                })
+                Some(StoreRef { key: String::new(), caller,
+                store: r.to_string(),
+                technology: Some(technology.into()),
+                op,
+                target,
+                line, })
             }
             "db" | "database" | "pool" | "client" | "sql" => {
                 // drizzle chains (`db.insert(t).values(...)`) are handled
                 // by the inner `db.insert(t)` call, which is recorded on its
                 // own; chain verbs like `values`/`set` map to no op here.
                 let (op, target) = sql_op(method, call, src)?;
-                Some(StoreRef {
-                    caller,
-                    store: r.to_string(),
-                    technology: Some("sql".into()),
-                    op,
-                    target,
-                    line,
-                })
+                Some(StoreRef { key: String::new(), caller,
+                store: r.to_string(),
+                technology: Some("sql".into()),
+                op,
+                target,
+                line, })
             }
             "redis" => {
                 let op = redis_op(method)?;
@@ -3566,36 +3556,30 @@ fn store_ref_impl(
                 } else {
                     None
                 };
-                Some(StoreRef {
-                    caller,
-                    store: r.to_string(),
-                    technology: Some("redis".into()),
-                    op,
-                    target,
-                    line,
-                })
+                Some(StoreRef { key: String::new(), caller,
+                store: r.to_string(),
+                technology: Some("redis".into()),
+                op,
+                target,
+                line, })
             }
             "kafka" | "producer" | "consumer" => {
                 let op = kafka_op(method)?;
-                Some(StoreRef {
-                    caller,
-                    store: r.to_string(),
-                    technology: Some("kafka".into()),
-                    op,
-                    target: topic_arg(call, src),
-                    line,
-                })
+                Some(StoreRef { key: String::new(), caller,
+                store: r.to_string(),
+                technology: Some("kafka".into()),
+                op,
+                target: topic_arg(call, src),
+                line, })
             }
             "s3" | "bucket" => {
                 let op = s3_op(method)?;
-                Some(StoreRef {
-                    caller,
-                    store: r.to_string(),
-                    technology: Some("s3".into()),
-                    op,
-                    target: first_string_arg(call, src),
-                    line,
-                })
+                Some(StoreRef { key: String::new(), caller,
+                store: r.to_string(),
+                technology: Some("s3".into()),
+                op,
+                target: first_string_arg(call, src),
+                line, })
             }
             _ => None,
     }
