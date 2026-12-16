@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 
 /// Compiled workflow views: intent-declared clones, branching sequence
 /// views, and retry/fallback component workflows. Sorted by name.
+// trace:v1 id=impl.scc.graph.workflows-compile work=WORK-SCC-005 satisfies=REQ-SCC-FLOW
 pub fn compile_workflows(graph: &RealityGraph, store: &Store) -> Result<Vec<Flow>> {
     let mut out: Vec<Flow> = Vec::new();
     let sequences: Vec<Flow> = store

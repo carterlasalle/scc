@@ -88,6 +88,7 @@ fn unit_for_component(comp: &Entity, units: &[(String, String)]) -> String {
 /// `store.insert_relationship`; the source path is empty (derived facts).
 /// Replaces any previously compiled crossings (stale edges from removed
 /// dependencies or calls do not survive a rebuild).
+// trace:v1 id=impl.scc-graph.boundaries-compile work=WORK-SCC-004 satisfies=REQ-SCC-IR
 pub fn compile_boundaries(graph: &RealityGraph, store: &Store) -> Result<Vec<(Relationship, String)>> {
     // drop the previous derived set so removed edges don't linger
     let stale: Vec<String> = store
@@ -409,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.graph.native-extracted-boundary work=WORK-SCC-004 verifies=REQ-SCC-IR exercises=impl.scc-graph.boundaries-compile
     fn native_extracted_dependency_crosses_boundary() {
         let (store, _t) = store_with();
         unit(&store, "web", "services/web");
@@ -425,6 +427,11 @@ mod tests {
             out.len(),
             1,
             "native EXTRACTED component deps must cross without LSP"
+        );
+        assert_eq!(
+            out[0].0.predicate,
+            scc_core::predicates::CROSSES_BOUNDARY,
+            "compiled relationship must be a boundary crossing"
         );
         assert_eq!(out[0].0.subject, web.id);
         assert_eq!(out[0].0.object, api.id);

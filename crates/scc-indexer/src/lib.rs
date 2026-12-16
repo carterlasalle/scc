@@ -328,6 +328,10 @@ impl Indexer {
         &self.config
     }
     pub fn index(&self) -> Result<IndexReport, IndexError> {
+        // Upgrade pre-fix caller->configuration rows (including unchanged
+        // files skipped by the incremental writer) before scanning.
+        configrefs::migrate_legacy_configured_by(&self.store)
+            .map_err(IndexError::ConfigRefs)?;
         let (scanned, scan_stats) = scan::scan_repo_with_stats(&self.store.root, &self.config.index)?;
         self.store.meta_set(
             "scan_stats",
@@ -773,6 +777,10 @@ impl Indexer {
     /// Refresh specific paths (watch events / post-edit). Unknown paths are
     /// ignored. Returns the number of files re-indexed.
     pub fn refresh_paths(&self, paths: &[String]) -> Result<IndexReport, IndexError> {
+        // Migrate legacy configured_by rows even when the refresh is a no-op:
+        // unchanged files never reach apply_config_refs.
+        configrefs::migrate_legacy_configured_by(&self.store)
+            .map_err(IndexError::ConfigRefs)?;
         let (scanned_vec, scan_stats) =
             scan::scan_repo_with_stats(&self.store.root, &self.config.index)?;
         self.store.meta_set(
@@ -1558,6 +1566,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unchanged_files_get_canonical_config_edges_after_legacy_migration() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.py"),
+            "import os\n\ndef main():\n    return os.getenv(\"API_KEY\")\n",
+        )
+        .unwrap();
+        let (idx, _t) = indexer_for(root);
+        idx.index().unwrap();
+
+        let configured = |store: &Store| -> Vec<scc_core::Relationship> {
+            store
+                .all_relationships()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
+                .collect()
+        };
+        let canonical = configured(&idx.store);
+        assert_eq!(canonical.len(), 1);
+        let canonical_rel = canonical[0].clone();
+        assert_eq!(
+            idx.store
+                .get_entity(&canonical_rel.subject)
+                .unwrap()
+                .unwrap()
+                .kind,
+            scc_core::kinds::CONFIGURATION
+        );
+
+        let write_legacy = || {
+            idx.store
+                .delete_relationship(&canonical_rel.id)
+                .unwrap();
+            let legacy = scc_core::Relationship::new(
+                "rel:legacy-configured-by",
+                canonical_rel.object.clone(),
+                scc_core::predicates::CONFIGURED_BY,
+                canonical_rel.subject.clone(),
+                scc_core::Provenance::Extracted,
+            )
+            .with_evidence(canonical_rel.evidence.clone());
+            idx.store.insert_relationship(&legacy, "src/app.py").unwrap();
+        };
+
+        // No-op watch refresh: file is unchanged, so only the migration can
+        // repair the legacy row.
+        write_legacy();
+        assert!(configured(&idx.store).iter().all(|r| r.id != canonical_rel.id));
+        idx.refresh_paths(&[]).unwrap();
+        let after_refresh = configured(&idx.store);
+        assert_eq!(after_refresh.len(), 1, "legacy row must be replaced");
+        assert_eq!(after_refresh[0].id, canonical_rel.id);
+        assert_eq!(after_refresh[0].subject, canonical_rel.subject);
+        assert_eq!(after_refresh[0].object, canonical_rel.object);
+
+        // Full index with zero content changes must also migrate.
+        write_legacy();
+        idx.index().unwrap();
+        let after_index = configured(&idx.store);
+        assert_eq!(after_index.len(), 1);
+        assert_eq!(after_index[0].id, canonical_rel.id);
+        assert_eq!(after_index[0].subject, canonical_rel.subject);
     }
 
     #[test]

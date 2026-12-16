@@ -350,7 +350,6 @@ pub struct StageCounts {
     pub boundaries: usize,
 }
 
-// trace:exempt reason=internal-detail
 impl<'a> CompilationPipeline<'a> {
     // trace:exempt reason=internal-detail
     pub fn new(store: &'a Store) -> CompilationPipeline<'a> {
@@ -367,7 +366,7 @@ impl<'a> CompilationPipeline<'a> {
         self
     }
 
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=impl.scc-graph.compilation-pipeline-run work=WORK-SCC-004 satisfies=REQ-SCC-IR
     pub fn run(self) -> Result<RecompileReport> {
         // invalidate epoch-keyed context caches before any derived write
         self.store
@@ -413,21 +412,7 @@ impl<'a> CompilationPipeline<'a> {
         // Canonical FlowGraph branch edges are the branch evidence for the
         // workflow projection: project them onto the stored sequence flows as
         // the "branches" attribute workflow::compile_workflows consumes.
-        let branch_by_flow: HashMap<String, Vec<String>> = graphs
-            .iter()
-            .filter_map(|g| {
-                let labels = flowgraph::branch_labels(g);
-                (!labels.is_empty()).then(|| (g.id.clone(), labels))
-            })
-            .collect();
-        for flow in &mut all {
-            if flow.kind == scc_core::FlowKind::Sequence {
-                if let Some(labels) = branch_by_flow.get(&flow.id) {
-                    flow.attributes
-                        .insert("branches".into(), serde_json::json!(labels));
-                }
-            }
-        }
+        flowgraph::project_branches(&graphs, &mut all);
         self.store.replace_flows(&all)?;
         let graph = RealityGraph::load(self.store)?;
         let mut lifecycles = lifecycle::compile_lifecycles(&graph, self.store)?;

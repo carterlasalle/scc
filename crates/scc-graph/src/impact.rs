@@ -94,63 +94,120 @@ pub fn forgotten_cochange_partners(
     out
 }
 
-/// Second wave — same-package / re-export callers: a file whose symbol
-/// calls a symbol defined in an affected file is itself affected, even with
-/// no import edge (Go same-package calls, unresolved receivers, facade
-/// re-exports). Depth-graded like the import wave: seed depth + 1,
-/// transitively.
+/// Relax a file's importer depth and enqueue it when improved. Visited-set
+/// dedup + shortest-depth relaxation makes the closure terminate without an
+/// arbitrary hop cap.
+// trace:exempt reason=internal-detail
+fn relax_importer(
+    importer_depth: &mut BTreeMap<String, u32>,
+    importer_prov: &mut BTreeMap<String, scc_core::Provenance>,
+    queue: &mut VecDeque<(String, u32)>,
+    file: &str,
+    depth: u32,
+    provenance: scc_core::Provenance,
+) {
+    if let Some(&known) = importer_depth.get(file) {
+        if known <= depth {
+            return;
+        }
+    }
+    importer_depth.insert(file.to_string(), depth);
+    importer_prov.insert(file.to_string(), provenance);
+    queue.push_back((file.to_string(), depth));
+}
+
+/// Whether an indexed `imports` row names `path` as its import target.
+/// Member imports match the stem exactly; package imports match only the
+/// package entry file (`__init__.*`, `index.*`), never sibling modules.
+// trace:exempt reason=internal-detail
+fn import_row_matches_path(
+    module: &str,
+    names: &[(String, String)],
+    path: &str,
+) -> bool {
+    let target = module.replace('.', "/");
+    let stem = path.rsplit_once('.').map(|(s, _)| s).unwrap_or(path);
+    let member_exact = names.iter().any(|(local, imported)| {
+        format!("{target}/{imported}") == stem || format!("{target}/{local}") == stem
+    });
+    let package_entry = path
+        .strip_prefix(&format!("{target}/"))
+        .map(|rel| {
+            !rel.contains('/')
+                && (rel.starts_with("__init__.")
+                    || matches!(
+                        rel,
+                        "index.ts"
+                            | "index.tsx"
+                            | "index.js"
+                            | "index.jsx"
+                            | "index.mts"
+                            | "index.cts"
+                            | "index.mjs"
+                            | "index.cjs"
+                    ))
+        })
+        .unwrap_or(false);
+    member_exact
+        || package_entry
+        || path == target
+        || target == stem
+        || path.ends_with(&format!("/{target}"))
+}
+
+/// Same-package / re-export callers for one affected file: a file whose
+/// symbol calls a symbol defined in the affected file is itself affected,
+/// even with no import edge (Go same-package calls, unresolved receivers,
+/// facade re-exports). Enqueues callers into the shared closure queue.
 #[allow(clippy::too_many_arguments)]
 // trace:v1 id=impl.scc.impact.caller-wave work=WORK-SI-MMMJA4G6 satisfies=REQ-SCC-IR
 fn caller_wave(
     view: &TrustedGraphView,
-    graph: &crate::RealityGraph,
+    sym_file: &std::collections::HashMap<String, String>,
+    symbols_by_file: &std::collections::HashMap<String, Vec<String>>,
     importer_depth: &mut BTreeMap<String, u32>,
     importer_prov: &mut BTreeMap<String, scc_core::Provenance>,
-    max_depth: u32,
+    queue: &mut VecDeque<(String, u32)>,
+    path: &str,
+    depth: u32,
 ) {
-    let mut queue: VecDeque<(String, u32)> = importer_depth.iter().map(|(f, d)| (f.clone(), *d)).collect();
-        // callee symbol id -> defining file (sweep once, not per edge).
-        let mut sym_file: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for e in graph.entities_of_kind(kinds::SYMBOL) {
-            if let Some(f) = e.attributes.get("file").and_then(|v| v.as_str()) {
-                sym_file.insert(e.id.as_str(), f);
-            }
-        }
-        while let Some((path, depth)) = queue.pop_front() {
-            if depth >= max_depth {
-                continue;
-            }
-            let target_file_id = scc_core::entity_id(&graph.repo_id, kinds::FILE, &path);
-            // symbols defined in this file: CONTAINS edges file -> symbol.
-            let mut owned: Vec<&str> = Vec::new();
-            for r in view.out_pred(&target_file_id, scc_core::predicates::CONTAINS) {
-                owned.push(r.object.as_str());
-            }
-            // reverse call edges into those symbols.
-            let mut callers: Vec<(&str, scc_core::Provenance)> = Vec::new();
-            for sym in &owned {
-                for r in view.in_pred(sym, scc_core::predicates::CALLS) {
-                    callers.push((r.subject.as_str(), r.provenance));
-                }
-            }
-            callers.sort_by(|a, b| a.0.cmp(b.0));
-            callers.dedup_by(|a, b| a.0 == b.0);
-            for (caller_id, prov) in callers {
-                let Some(caller_file) = sym_file.get(caller_id).copied() else { continue };
-                if caller_file == path {
-                    continue;
-                }
-                match importer_depth.get(caller_file) {
-                    Some(&d) if d <= depth + 1 => {}
-                    _ => {
-                        importer_depth.insert(caller_file.to_string(), depth + 1);
-                        importer_prov.entry(caller_file.to_string()).or_insert(prov);
-                        queue.push_back((caller_file.to_string(), depth + 1));
-                    }
-                }
+    let target_file_id = scc_core::entity_id(&view.graph.repo_id, kinds::FILE, path);
+    // symbols defined in this file: file-attribute map plus CONTAINS edges.
+    let mut owned: Vec<String> = symbols_by_file.get(path).cloned().unwrap_or_default();
+    for r in view.out_pred(&target_file_id, scc_core::predicates::CONTAINS) {
+        if let Some(e) = view.entity(&r.object) {
+            if e.kind == kinds::SYMBOL && !owned.iter().any(|s| s == &e.id) {
+                owned.push(e.id.clone());
             }
         }
     }
+    owned.sort();
+    owned.dedup();
+    // reverse call edges into those symbols.
+    let mut callers: Vec<(&str, scc_core::Provenance)> = Vec::new();
+    for sym in &owned {
+        for r in view.in_pred(sym, scc_core::predicates::CALLS) {
+            callers.push((r.subject.as_str(), r.provenance));
+        }
+    }
+    callers.sort_by(|a, b| a.0.cmp(b.0));
+    callers.dedup_by(|a, b| a.0 == b.0);
+    let next_depth = depth.saturating_add(1);
+    for (caller_id, prov) in callers {
+        let Some(caller_file) = sym_file.get(caller_id) else { continue };
+        if caller_file.as_str() == path {
+            continue;
+        }
+        relax_importer(
+            importer_depth,
+            importer_prov,
+            queue,
+            caller_file,
+            next_depth,
+            prov,
+        );
+    }
+}
 
 // trace:v1 id=impl.scc.impact work=WORK-SCC-013 satisfies=REQ-forgotten-impact-partners,REQ-SCC-IR
 // trace:v1 id=impl.scc.impact.importers work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
@@ -165,18 +222,51 @@ pub fn compute_impact(
     let graph = &view.graph;
     let mut imp = Impact::default();
 
-    // Ghost inputs must never produce a confident report: partition the
-    // requested files into indexed vs unknown. Unknown targets are reported
-    // in notes (partial) or refuse the whole query (all unknown).
-    let (resolved_files, unresolved_files): (Vec<&String>, Vec<&String>) =
-        files.iter().partition(|f| {
-            view.entity(&scc_core::entity_id(&graph.repo_id, kinds::FILE, f)).is_some()
+    // Ghost inputs must never produce a confident report. Indexed paths are
+    // resolved seeds; an unindexed path is accepted as a deleted/unindexed
+    // seed when stored import/caller/cochange evidence still points at it;
+    // otherwise it is unknown and either noted (partial) or refused (all
+    // unknown).
+    let all_symbols = graph.entities_of_kind(kinds::SYMBOL);
+    let import_rows = store.all_imports().unwrap_or_default();
+    let pairs = crate::cochange::cached_cochange_pairs(store).unwrap_or_default();
+    let has_cochange = files.iter().any(|f| {
+        pairs.iter().any(|p| p.a == **f || p.b == **f)
+    });
+
+    let mut resolved_files: Vec<&String> = Vec::new();
+    let mut deleted_seeds: Vec<String> = Vec::new();
+    let mut unresolved_files: Vec<&String> = Vec::new();
+    for f in files {
+        if view
+            .entity(&scc_core::entity_id(&graph.repo_id, kinds::FILE, f))
+            .is_some()
+        {
+            resolved_files.push(f);
+            continue;
+        }
+        let fid = scc_core::entity_id(&graph.repo_id, kinds::FILE, f);
+        let has_symbols = all_symbols.iter().any(|e| {
+            e.attributes.get("file").and_then(|v| v.as_str()) == Some(f.as_str())
         });
+        let has_callers = !view.in_pred(&fid, scc_core::predicates::IMPORTS).is_empty();
+        let has_import_row = import_rows.iter().any(|(file, module, names, _, _)| {
+            file != f && import_row_matches_path(module, names, f)
+        });
+        let has_pair = pairs.iter().any(|p| p.a == *f || p.b == *f);
+        if has_symbols || has_callers || has_import_row || has_pair {
+            deleted_seeds.push(f.clone());
+            imp.notes.push(format!(
+                "target '{f}': not in index; treating as deleted/unindexed seed and deriving dependents from stored facts"
+            ));
+        } else {
+            unresolved_files.push(f);
+        }
+    }
     // symbols may be given as plain names — resolve against the index
     // (one full symbol sweep, not one per requested symbol).
     let mut resolved_sym_ids: HashSet<String> = HashSet::new();
     let mut unresolved_symbols: Vec<String> = Vec::new();
-    let all_symbols = graph.entities_of_kind(kinds::SYMBOL);
     for s in symbols {
         let mut found = false;
         for e in &all_symbols {
@@ -196,14 +286,11 @@ pub fn compute_impact(
 
     // Cochange history is a legitimate signal on paths without file entities
     // (an unindexed repo still has git history): only refuse when there is
-    // genuinely nothing to analyze — no resolved graph targets AND no
+    // genuinely nothing to analyze — no resolved graph/deleted targets AND no
     // cochange pair touching a requested file. Otherwise proceed with a note.
-    let pairs = crate::cochange::cached_cochange_pairs(store).unwrap_or_default();
-    let has_cochange = files.iter().any(|f| {
-        pairs.iter().any(|p| p.a == **f || p.b == **f)
-    });
     if (!files.is_empty() || !symbols.is_empty())
         && resolved_files.is_empty()
+        && deleted_seeds.is_empty()
         && resolved_sym_ids.is_empty()
         && !has_cochange
     {
@@ -228,13 +315,14 @@ pub fn compute_impact(
         ));
     }
 
-    // Seed the importer/caller waves from both requested files and the files
-    // defining requested symbols, so symbol-only impact queries get the same
-    // transitive closure a file query gets.
+    // Seed the importer/caller closure from requested files, deleted seeds,
+    // and files defining requested symbols, so symbol-only impact queries get
+    // the same transitive closure a file query gets.
     let mut seed_files: BTreeSet<String> = resolved_files
         .iter()
         .map(|f| (*f).clone())
         .collect();
+    seed_files.extend(deleted_seeds);
     for sid in &resolved_sym_ids {
         if let Some(f) = view
             .entity(sid)
@@ -245,113 +333,89 @@ pub fn compute_impact(
         }
     }
 
-    // Per-file importer closure (the PRIMARY impact signal): BFS over
-    // `imports` edges reversed (importer -> imported), seeded from the
-    // resolved files. Components/flows below are interpretations of this
-    // closure, not the closure itself — so a glued mega-component can make
-    // them soupy without corrupting the file answer. Bounded: visited-set
-    // dedup makes each file expand once; depth caps the fan-out. Provenance
-    // travels with the edge; the shallowest depth wins on re-visit.
+    // Per-file importer closure (the PRIMARY impact signal): one worklist
+    // over reversed `imports` edges, reversed `calls`, and stored `imports`
+    // rows. Every newly discovered file is enqueued, so import-row matches
+    // continue through graph edges and further import rows to a fixed point.
+    // Visited-set shortest-depth relaxation makes the closure terminate
+    // without an arbitrary hop cap. Provenance travels with the edge; the
+    // shallowest depth wins on re-visit.
     let mut importer_depth: BTreeMap<String, u32> = BTreeMap::new();
     let mut importer_prov: BTreeMap<String, scc_core::Provenance> = BTreeMap::new();
-    // trace:exempt reason=const-data
-    const IMPORTER_MAX_DEPTH: u32 = 8;
-    {
-        let mut queue: VecDeque<(String, u32)> = VecDeque::new();
-        for f in &seed_files {
-            importer_depth.insert(f.clone(), 0);
-            queue.push_back((f.clone(), 0));
-        }
-        while let Some((path, depth)) = queue.pop_front() {
-            if depth >= IMPORTER_MAX_DEPTH {
-                continue;
-            }
-            let target_id = scc_core::entity_id(&graph.repo_id, kinds::FILE, &path);
-            for r in view.in_pred(&target_id, scc_core::predicates::IMPORTS) {
-                let importer = match view.entity(&r.subject) {
-                    Some(e) if e.kind == kinds::FILE => e.name.clone(),
-                    _ => continue,
-                };
-                if files.iter().any(|f| f == &importer) {
-                    continue;
-                }
-                match importer_depth.get(&importer) {
-                    Some(&d) if d <= depth + 1 => {}
-                    _ => {
-                        importer_depth.insert(importer.clone(), depth + 1);
-                        importer_prov.insert(importer.clone(), r.provenance);
-                        queue.push_back((importer, depth + 1));
-                    }
-                }
-            }
+    let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+    for f in &seed_files {
+        importer_depth.insert(f.clone(), 0);
+        queue.push_back((f.clone(), 0));
+    }
+    // callee symbol id -> defining file / reverse map (sweep once).
+    let mut sym_file: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut symbols_by_file: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for e in &all_symbols {
+        if let Some(f) = e.attributes.get("file").and_then(|v| v.as_str()) {
+            sym_file.insert(e.id.clone(), f.to_string());
+            symbols_by_file
+                .entry(f.to_string())
+                .or_default()
+                .push(e.id.clone());
         }
     }
-
-    caller_wave(view, graph, &mut importer_depth, &mut importer_prov, IMPORTER_MAX_DEPTH);
-
-    // Issue #15 supplement: consult the indexed `imports` rows directly
-    // (the same table the tests-to-run signal uses) for any wanted file
-    // the edge waves missed. Edge BFS misses when the changed file is
-    // imported through a form the resolver marks External/Unresolved
-    // (`from src import util` -> external_api `src`), but the imports
-    // row still names the importing file. Runs as a supplement, not an
-    // all-or-nothing fallback: files the waves already found keep their
-    // wave depth (contains_key guard); only genuinely missed files are
-    // added, and only indexed files — never fabricated, never external.
-    {
-        // trace:inherit impl.scc.impact reason=import-row-supplement-inside-compute-impact
-        let wanted: std::collections::BTreeSet<String> = seed_files.clone();
-        if !wanted.is_empty() {
-            if let Ok(rows) = store.all_imports() {
-                for (file, module, names, _line, _typ) in &rows {
-                    if files.iter().any(|f| f == file) {
-                        continue;
-                    }
-                    if importer_depth.contains_key(file) {
-                        continue;
-                    }
-                    if view.entity(&scc_core::entity_id(&graph.repo_id, kinds::FILE, file)).is_none() {
-                        continue;
-                    }
-                    let target = module.replace('.', "/");
-                    let hit = wanted.iter().any(|w| {
-                        let stem = w.rsplit_once('.').map(|(s, _)| s).unwrap_or(w);
-                        // member-exact: `from src import util` names stem
-                        // `src/util` exactly — precise, no fuzzy over-match.
-                        let member_exact = names.iter().any(|(local, imported)| {
-                            format!("{target}/{imported}") == stem
-                                || format!("{target}/{local}") == stem
-                        });
-                        // package import (`import src` / `from pkg import sub`)
-                        // matches only the package entry file, never sibling
-                        // modules that merely share the directory prefix.
-                        let package_entry = w
-                            .strip_prefix(&format!("{target}/"))
-                            .map(|rel| {
-                                !rel.contains('/')
-                                    && (rel.starts_with("__init__.")
-                                        || matches!(
-                                            rel,
-                                            "index.ts"
-                                                | "index.tsx"
-                                                | "index.js"
-                                                | "index.jsx"
-                                                | "index.mts"
-                                                | "index.cts"
-                                        ))
-                            })
-                            .unwrap_or(false);
-                        member_exact
-                            || package_entry
-                            || *w == target
-                            || target == *stem
-                            || w.ends_with(&format!("/{target}"))
-                    });
-                    if hit {
-                        importer_depth.insert(file.clone(), 1);
-                        importer_prov.insert(file.clone(), scc_core::Provenance::Extracted);
-                    }
-                }
+    for v in symbols_by_file.values_mut() {
+        v.sort();
+    }
+    while let Some((path, depth)) = queue.pop_front() {
+        let next_depth = depth.saturating_add(1);
+        let target_id = scc_core::entity_id(&graph.repo_id, kinds::FILE, &path);
+        for r in view.in_pred(&target_id, scc_core::predicates::IMPORTS) {
+            let importer = match view.entity(&r.subject) {
+                Some(e) if e.kind == kinds::FILE => e.name.clone(),
+                _ => continue,
+            };
+            if files.iter().any(|f| f == &importer) {
+                continue;
+            }
+            relax_importer(
+                &mut importer_depth,
+                &mut importer_prov,
+                &mut queue,
+                &importer,
+                next_depth,
+                r.provenance,
+            );
+        }
+        caller_wave(
+            view,
+            &sym_file,
+            &symbols_by_file,
+            &mut importer_depth,
+            &mut importer_prov,
+            &mut queue,
+            &path,
+            depth,
+        );
+        // Issue #15 supplement: consult indexed `imports` rows directly for
+        // forms the resolver marks External/Unresolved. Matches are enqueued
+        // like graph edges, so downstream importers and callers are reached.
+        for (file, module, names, _line, _typ) in &import_rows {
+            if files.iter().any(|f| f == file) {
+                continue;
+            }
+            if view
+                .entity(&scc_core::entity_id(&graph.repo_id, kinds::FILE, file))
+                .is_none()
+            {
+                continue;
+            }
+            if import_row_matches_path(module, names, &path) {
+                relax_importer(
+                    &mut importer_depth,
+                    &mut importer_prov,
+                    &mut queue,
+                    file,
+                    next_depth,
+                    scc_core::Provenance::Extracted,
+                );
             }
         }
     }
@@ -363,12 +427,14 @@ pub fn compute_impact(
         imp.importers.push(Importer {
             file: file.clone(),
             depth: *depth,
-            provenance: importer_prov.get(file).copied().unwrap_or(scc_core::Provenance::Extracted),
+            provenance: importer_prov
+                .get(file)
+                .copied()
+                .unwrap_or(scc_core::Provenance::Extracted),
         });
     }
-    imp.importers.sort_by(|a, b| {
-        a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file))
-    });
+    imp.importers
+        .sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)));
 
     // Every resolved target and the full transitive importer/caller closure
     // is affected: components, flows, contracts, invariants, tests, and the
@@ -389,7 +455,9 @@ pub fn compute_impact(
         }
     }
 
-    // affected components: components containing affected files or symbols
+    // affected components: path assignment plus stable symbol identity via
+    // CONTAINS edges (component -> file -> symbol or component -> symbol),
+    // never by matching symbol names against implementation lists.
     let mut affected_comps: BTreeSet<String> = BTreeSet::new();
     let comps = store.components()?;
     let candidates = component_candidates(&comps);
@@ -397,43 +465,30 @@ pub fn compute_impact(
         .iter()
         .map(|f| component_for_path(f, &candidates))
         .collect();
-    let affected_sym_names: HashSet<&str> = all_symbols
-        .iter()
-        .filter(|e| affected_symbol_ids.contains(&e.id))
-        .map(|e| e.name.as_str())
-        .collect();
-    for c in &comps {
-        if affected_comp_names.contains(&c.name) {
-            affected_comps.insert(c.id.clone());
-        }
-        let symbols_list: Vec<String> = c
-            .attributes
-            .get("implementation")
-            .and_then(|i| i.get("symbols"))
-            .and_then(|p| p.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if symbols_list
-            .iter()
-            .any(|s| affected_sym_names.contains(s.as_str()))
-        {
-            affected_comps.insert(c.id.clone());
-        }
-    }
-    // also via contains relationships
     let affected_file_ids: HashSet<String> = affected_files
         .iter()
         .map(|f| scc_core::entity_id(&graph.repo_id, kinds::FILE, f))
         .collect();
     for c in &comps {
+        if affected_comp_names.contains(&c.name) {
+            affected_comps.insert(c.id.clone());
+            continue;
+        }
+        let mut matched = false;
         for r in view.out_pred(&c.id, scc_core::predicates::CONTAINS) {
-            if affected_file_ids.contains(&r.object) {
-                affected_comps.insert(c.id.clone());
+            if affected_file_ids.contains(&r.object)
+                || affected_symbol_ids.contains(&r.object)
+                || view
+                    .out_pred(&r.object, scc_core::predicates::CONTAINS)
+                    .iter()
+                    .any(|sr| affected_symbol_ids.contains(&sr.object))
+            {
+                matched = true;
+                break;
             }
+        }
+        if matched {
+            affected_comps.insert(c.id.clone());
         }
     }
 
@@ -597,7 +652,6 @@ pub fn compute_impact(
         ));
     }
 
-    let pairs = crate::cochange::cached_cochange_pairs(store).unwrap_or_default();
     imp.forgotten_partners = forgotten_cochange_partners(&pairs, &imp.files);
     if !imp.forgotten_partners.is_empty() {
         imp.notes.push(format!(
@@ -1101,5 +1155,212 @@ mod tests {
         let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
         let files = diff_files(&store, None).unwrap();
         assert!(files.iter().any(|f| f == "gone.py"), "deleted file dropped: {files:?}");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn import_row_supplement_enqueues_downstream_closure() {
+        use scc_core::Entity;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        for path in ["lib.py", "mid.py", "route.py"] {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(
+                    &Entity::new(fid, kinds::FILE, path.to_string()),
+                    &[path.to_string()],
+                )
+                .unwrap();
+        }
+        // Both import hops are recorded only in the imports table (no
+        // resolved file edges). The first match must be enqueued so the
+        // second hop is discovered too.
+        store
+            .insert_imports(
+                "mid.py",
+                &[("lib".into(), vec![("core".into(), "core".into())], 1, "member".into())],
+            )
+            .unwrap();
+        store
+            .insert_imports("route.py", &[("mid".into(), vec![], 1, "module".into())])
+            .unwrap();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["lib.py".to_string()], &[]).unwrap();
+        assert!(
+            imp.importers.iter().any(|i| i.file == "mid.py" && i.depth == 1),
+            "{imp:?}"
+        );
+        assert!(
+            imp.importers
+                .iter()
+                .any(|i| i.file == "route.py" && i.depth == 2),
+            "import-row match must continue traversing: {imp:?}"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn impact_closure_is_not_truncated_at_eight_hops() {
+        use scc_core::{Entity, Relationship};
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        let mut paths: Vec<String> = vec!["lib.py".into()];
+        for i in 1..=11 {
+            paths.push(format!("n{i}.py"));
+        }
+        for path in &paths {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(
+                    &Entity::new(fid, kinds::FILE, path.clone()),
+                    std::slice::from_ref(path),
+                )
+                .unwrap();
+        }
+        for i in 1..paths.len() {
+            let from = scc_core::entity_id(&repo, kinds::FILE, &paths[i]);
+            let to = scc_core::entity_id(&repo, kinds::FILE, &paths[i - 1]);
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("imp-{i}"),
+                        from,
+                        scc_core::predicates::IMPORTS,
+                        to,
+                        scc_core::Provenance::Extracted,
+                    ),
+                    &paths[i],
+                )
+                .unwrap();
+        }
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["lib.py".to_string()], &[]).unwrap();
+        assert!(
+            imp.importers.iter().any(|i| i.file == "n11.py" && i.depth == 11),
+            "closure must continue past eight hops: {imp:?}"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn deleted_unindexed_seed_derives_dependents() {
+        use scc_core::Entity;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        let route_id = scc_core::entity_id(&repo, kinds::FILE, "route.py");
+        store
+            .insert_entity(
+                &Entity::new(route_id, kinds::FILE, "route.py"),
+                &["route.py".into()],
+            )
+            .unwrap();
+        // lib.py has been deleted and purged; only the importer's stored row
+        // and route.py's entity remain.
+        store
+            .insert_imports(
+                "route.py",
+                &[("lib".into(), vec![("core".into(), "core".into())], 1, "member".into())],
+            )
+            .unwrap();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["lib.py".to_string()], &[])
+            .expect("deleted path with stored dependents must be an impact seed");
+        assert!(
+            imp.importers.iter().any(|i| i.file == "route.py" && i.depth == 1),
+            "{imp:?}"
+        );
+        assert!(
+            imp.notes.iter().any(|n| n.contains("deleted/unindexed seed")),
+            "{imp:?}"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn package_import_fallback_matches_mjs_and_cjs_entries() {
+        use scc_core::Entity;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        for path in ["pkg/index.mjs", "pkg/index.cjs", "app.ts"] {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(
+                    &Entity::new(fid, kinds::FILE, path.to_string()),
+                    &[path.to_string()],
+                )
+                .unwrap();
+        }
+        store
+            .insert_imports("app.ts", &[("pkg".into(), vec![], 1, "module".into())])
+            .unwrap();
+        for entry in ["pkg/index.mjs", "pkg/index.cjs"] {
+            let g = crate::RealityGraph::load(&store).unwrap();
+            let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+            let imp = compute_impact(&v, &store, &[entry.to_string()], &[]).unwrap();
+            assert!(
+                imp.importers.iter().any(|i| i.file == "app.ts"),
+                "package fallback must match {entry}: {imp:?}"
+            );
+        }
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn component_matching_uses_symbol_identity_not_names() {
+        use scc_core::{component_id, Entity};
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        for path in ["core.py", "other.py"] {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(
+                    &Entity::new(fid, kinds::FILE, path.to_string()),
+                    &[path.to_string()],
+                )
+                .unwrap();
+            let sid = scc_core::symbol_id(&repo, path, "handle");
+            let mut se = Entity::new(sid, kinds::SYMBOL, "handle");
+            se.attr("file", serde_json::json!(path));
+            store.insert_entity(&se, &[path.to_string()]).unwrap();
+        }
+        let mut core = Entity::new(component_id(&repo, "core"), kinds::COMPONENT, "core");
+        core.attr(
+            "implementation",
+            serde_json::json!({ "paths": ["core.py"], "symbols": ["handle"] }),
+        );
+        let mut other = Entity::new(component_id(&repo, "other"), kinds::COMPONENT, "other");
+        other.attr(
+            "implementation",
+            serde_json::json!({ "paths": ["other.py"], "symbols": ["handle"] }),
+        );
+        store
+            .replace_components(&[core.clone(), other.clone()])
+            .unwrap();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["core.py".to_string()], &[]).unwrap();
+        assert!(imp.components.contains(&core.id), "{imp:?}");
+        assert!(
+            !imp.components.contains(&other.id),
+            "same-named symbol in unrelated component must not be affected: {imp:?}"
+        );
     }
 }
