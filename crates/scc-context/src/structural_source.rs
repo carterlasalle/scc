@@ -69,10 +69,10 @@ const CONTRACT_VERBS: &[&str] = &[
 /// Callee names containing any of these words are logging noise and are
 /// stripped from the skeleton.
 const LOGGING_TOKENS: &[&str] = &[
-    "log", "debug", "info", "warn", "print", "println", "eprintln", "printf",
+    "log", "debug", "info", "warn", "warning", "print", "println", "eprintln", "printf",
 ];
 /// Logging receiver names paired with a logging verb (e.g. `logger.info`).
-const LOGGING_RECEIVERS: &[&str] = &["logger", "logging", "console"];
+const LOGGING_RECEIVERS: &[&str] = &["logger", "logging", "console", "log"];
 
 /// Map a control-block kind to its skeleton verb.
 // trace:exempt reason=internal-detail
@@ -137,6 +137,19 @@ fn is_logging(name: &str) -> bool {
     };
     if LOGGING_TOKENS.contains(&first.as_str()) {
         return true;
+    }
+    let last = words.last().map(String::as_str).unwrap_or("");
+    if words.len() >= 2 && LOGGING_TOKENS.contains(&last) {
+        let receivers = &words[..words.len() - 1];
+        if receivers
+            .iter()
+            .any(|w| LOGGING_RECEIVERS.contains(&w.as_str()))
+            || receivers
+                .windows(2)
+                .any(|w| w[0] == "system" && w[1] == "out")
+        {
+            return true;
+        }
     }
     LOGGING_RECEIVERS.contains(&first.as_str())
         && words
@@ -815,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.structural.logging-lookalikes verifies=REQ-SCC-IR exercises=impl.scc.structural_source
     fn non_logging_lookalikes_and_class_construction_survive() {
         let (_d, store, mut graph) = fixture();
         let repo = "repo";
@@ -852,6 +865,16 @@ mod tests {
         cls.attr("file", serde_json::json!("app.py"));
         graph.entities.insert(cls_id.clone(), cls);
         add_call(&mut graph, cls_id);
+        for name in ["logger.warning", "System.out.println"] {
+            let id = mk(name);
+            let mut e = Entity::new(&id, kinds::SYMBOL, name);
+            e.attr("file", serde_json::json!("app.py"));
+            e.attr("signature", serde_json::json!(format!("def {name}():", name = name)));
+            e.attr("start_line", serde_json::json!(22));
+            e.attr("end_line", serde_json::json!(23));
+            graph.entities.insert(id.clone(), e);
+            add_call(&mut graph, id);
+        }
 
         let c = compiler(&store, &graph);
         let units = structural_source(&c, &["app.py".to_string()], 10);
@@ -867,6 +890,8 @@ mod tests {
             "class target must render as CONSTRUCT: {content}"
         );
         assert!(!content.contains("debug_log"), "{content}");
+        assert!(!content.contains("logger.warning"), "{content}");
+        assert!(!content.contains("System.out.println"), "{content}");
     }
 
     #[test]

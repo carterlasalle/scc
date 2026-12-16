@@ -650,8 +650,23 @@ fn path_line_from(t: &str) -> Option<QueryLocus> {
     // JS/TS `at foo (src/app.ts:10:5)` and Java `at pkg.Main.main
     // (Main.java:12)` wrap the path in a call/paren suffix; take the
     // parenthesized span itself before trimming the closing delimiter.
-    let token = token.rsplit_once('(').map_or(token, |(_, inner)| inner);
-    let token = token.trim_start_matches(['(', '[', ' ']);
+    // Strip a wrapped frame delimiter. For JS `at fn (path:line:col)` the
+    // token starts with `(`; for Java `at pkg.Main.main(path:line)` the
+    // method prefix precedes the first `(`. A path that legitimately
+    // contains parentheses has a slash/colon in its prefix and must not be
+    // split at an inner `(`.
+    let token = if let Some(inner) = token.strip_prefix('(') {
+        inner
+    } else if let Some((prefix, inner)) = token.split_once('(') {
+        if !prefix.contains('/') && !prefix.contains('\\') && !prefix.contains(':') {
+            inner
+        } else {
+            token
+        }
+    } else {
+        token
+    };
+    let token = token.trim_start_matches(['[', ' ']);
     let token = token.trim_end_matches([')', ',', ']']);
     if token.contains("://") {
         return None;
@@ -1255,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.core.stack-frame-parens verifies=REQ-stack-locus-ingest exercises=impl.scc.core.path-matches-locus
     fn stack_frames_strip_parenthesized_path_wrappers() {
         let js = "TypeError: boom\n    at Object.foo (src/app.ts:10:5)\n    at src/runner.js:22:1";
         let loci = extract_loci(js);
@@ -1274,6 +1289,25 @@ mod tests {
         assert!(
             loci.iter()
                 .any(|l| l.path == "Main.java" && l.line == 12),
+            "{loci:?}"
+        );
+        let nested = "at Object.foo (src/path(with)/app.ts:10:5)\n\tat pkg.Main.main(src/path(with)/Main.java:12)";
+        let loci = extract_loci(nested);
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "src/path(with)/app.ts" && l.line == 10),
+            "{loci:?}"
+        );
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "src/path(with)/Main.java" && l.line == 12),
+            "{loci:?}"
+        );
+        let raw = "at src/path(with)/app.ts:10:5";
+        let loci = extract_loci(raw);
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "src/path(with)/app.ts" && l.line == 10),
             "{loci:?}"
         );
     }

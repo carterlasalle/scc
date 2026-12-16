@@ -34,7 +34,7 @@ fn attr_str(e: &scc_core::Entity, key: &str) -> String {
 }
 
 // trace:exempt reason=internal-detail
-fn entity_to_doc(e: &scc_core::Entity) -> LexDoc {
+fn entity_to_doc(e: &scc_core::Entity, policy: &scc_graph::TrustPolicy) -> LexDoc {
     let path = attr_str(e, "file");
     let path = if path.is_empty() {
         attr_str(e, "path")
@@ -43,8 +43,13 @@ fn entity_to_doc(e: &scc_core::Entity) -> LexDoc {
     };
     let doc = attr_str(e, "docstring");
     let mut body = attr_str(e, "signature");
-    if body.is_empty() {
-        body = scc_core::responsibility_text(e);
+    let responsibility =
+        scc_core::responsibility_text_with(e, |prov, confidence| policy.allows(prov, confidence));
+    if !responsibility.is_empty() {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&responsibility);
     }
     LexDoc {
         id: e.id.clone(),
@@ -104,7 +109,10 @@ pub fn collect_relevance_candidates(
         .entities()
         .filter(|e| RELEVANCE_KINDS.contains(&e.kind.as_str()))
         .collect();
-    let docs: Vec<LexDoc> = entities.iter().map(|e| entity_to_doc(e)).collect();
+    let docs: Vec<LexDoc> = entities
+        .iter()
+        .map(|e| entity_to_doc(e, view.policy()))
+        .collect();
     let mut hits = match corpus {
         Some(stats) => relevance_hits_with_stats(query, &docs, stats),
         None => relevance_hits(query, &docs),
@@ -385,21 +393,30 @@ mod tests {
     }
 
     #[test]
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.context.relevance-responsibility verifies=REQ-ranking-arms-inspectable exercises=impl.scc.context.relevance-collect
     fn entity_doc_reads_structured_responsibility_claims() {
         let mut e = Entity::new("comp:orders", scc_core::kinds::COMPONENT, "orders");
+        e.attr("signature", serde_json::json!("class OrderService:"));
         e.attr(
             "responsibility",
-            serde_json::json!([{
-                "text": "persist invoices",
-                "provenance": "DECLARED",
-                "confidence": 1.0
-            }]),
+            serde_json::json!([
+                {"text": "persist invoices", "provenance": "DECLARED", "confidence": 1.0},
+                {"text": "secretwidget", "provenance": "INFERRED", "confidence": 0.5}
+            ]),
         );
-        let doc = entity_to_doc(&e);
+        let policy = scc_graph::TrustPolicy::default();
+        let doc = entity_to_doc(&e, &policy);
+        let body = doc.fields.last().map(|f| f.text.as_str()).unwrap_or("");
+        assert!(body.contains("OrderService"), "signature dropped: {doc:?}");
+        assert!(body.contains("invoices"), "responsibility dropped: {doc:?}");
+        assert!(!body.contains("secretwidget"), "rejected claim leaked: {doc:?}");
+        let permissive = entity_to_doc(&e, &policy.clone().with_inferred_floor(0.0));
         assert!(
-            doc.fields.iter().any(|f| f.text.contains("invoices")),
-            "{doc:?}"
+            permissive
+                .fields
+                .iter()
+                .any(|f| f.text.contains("secretwidget")),
+            "explicit floor must admit the claim: {permissive:?}"
         );
     }
 
@@ -650,7 +667,7 @@ mod tests {
         let docs: Vec<LexDoc> = view
             .entities()
             .filter(|e| e.kind == kinds::SYMBOL)
-            .map(entity_to_doc)
+            .map(|e| entity_to_doc(e, view.policy()))
             .collect();
         let stats = Bm25CorpusStats::from_docs(&docs);
         let one = vec![docs

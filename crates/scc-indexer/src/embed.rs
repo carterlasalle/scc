@@ -177,15 +177,17 @@ pub const EMBED_KINDS: &[&str] = &[
 ];
 
 /// Entity text sent to the embeddings model: name + docstring +
-/// structured responsibility claims (array slots with `{text}`).
+/// structured responsibility claims (array slots with `{text}`) that pass
+/// the configured inferred-confidence floor.
 // trace:exempt reason=internal-detail
-fn embed_text_for_entity(e: &scc_core::Entity) -> String {
+fn embed_text_for_entity(e: &scc_core::Entity, min_inferred_confidence: f64) -> String {
     let mut text = e.name.clone();
     if let Some(doc) = e.attributes.get("docstring").and_then(|v| v.as_str()) {
         text.push(' ');
         text.push_str(doc);
     }
-    let resp = scc_core::responsibility_text(e);
+    let resp =
+        scc_core::responsibility_text_with_inferred_floor(e, min_inferred_confidence);
     if !resp.is_empty() {
         text.push(' ');
         text.push_str(&resp);
@@ -193,13 +195,29 @@ fn embed_text_for_entity(e: &scc_core::Entity) -> String {
     text
 }
 
-/// Compute and store embeddings for every embeddable entity. Returns the
-/// number of vectors stored.
+/// Compute and store embeddings for every embeddable entity using the
+/// default trust policy. Returns the number of vectors stored.
 pub fn embed_repository(store: &Store, cfg: &EmbedConfig) -> Result<usize, String> {
+    embed_repository_with_trust(store, cfg, false)
+}
+
+/// [`embed_repository`] with the configured low-confidence inference toggle
+/// applied to structured responsibility claims.
+// trace:v1 id=impl.scc.index.embed-repository work=WORK-SCC-001 satisfies=REQ-SCC-CTX
+pub fn embed_repository_with_trust(
+    store: &Store,
+    cfg: &EmbedConfig,
+    include_low_confidence_inference: bool,
+) -> Result<usize, String> {
+    let floor = if include_low_confidence_inference {
+        0.0
+    } else {
+        0.85
+    };
     let mut texts: Vec<(String, String)> = Vec::new(); // (entity_id, text)
     for kind in EMBED_KINDS {
         for e in store.entities_by_kind(kind).map_err(|e| e.to_string())? {
-            texts.push((e.id.clone(), embed_text_for_entity(&e)));
+            texts.push((e.id.clone(), embed_text_for_entity(&e, floor)));
         }
     }
     // batch in chunks of 32
@@ -361,19 +379,23 @@ mod tests {
     }
 
     #[test]
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.index.embed-responsibility verifies=REQ-SCC-CTX exercises=impl.scc.index.embed-repository
     fn embedding_text_keeps_structured_responsibility_claims() {
         let mut e = scc_core::Entity::new("comp:orders", "component", "orders");
         e.attr(
             "responsibility",
             serde_json::json!([
                 {"text": "persist orders", "provenance": "DECLARED", "confidence": 1.0},
-                {"text": "publish receipts", "provenance": "RESOLVED", "confidence": 0.9}
+                {"text": "publish receipts", "provenance": "RESOLVED", "confidence": 0.9},
+                {"text": "untrusted guess", "provenance": "INFERRED", "confidence": 0.5}
             ]),
         );
-        let text = embed_text_for_entity(&e);
+        let text = embed_text_for_entity(&e, 0.85);
         assert!(text.contains("persist orders"), "{text}");
         assert!(text.contains("publish receipts"), "{text}");
+        assert!(!text.contains("untrusted guess"), "rejected claim leaked: {text}");
+        let permissive = embed_text_for_entity(&e, 0.0);
+        assert!(permissive.contains("untrusted guess"), "{permissive}");
     }
 
     #[test]

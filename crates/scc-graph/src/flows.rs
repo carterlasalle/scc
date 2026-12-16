@@ -8,11 +8,11 @@
 //! component-level steps (collapse consecutive same-actor hops).
 
 use crate::components::prov_rank;
-use crate::{RealityGraph, Result};
+use crate::{RealityGraph, Result, TrustedGraphView};
 use scc_core::kinds;
 use scc_core::{
-    entity_id, Flow, FlowKind, FlowStep, InvocationSurface, InvocationSurfaceKind, Provenance,
-    Relationship,
+    entity_id, Entity, Flow, FlowKind, FlowStep, InvocationSurface, InvocationSurfaceKind,
+    Provenance, Relationship,
 };
 use scc_store::Store;
 use serde_json::json;
@@ -65,8 +65,81 @@ fn last_segment(id: &str) -> String {
 /// - cli surfaces: `cli_flags` attrs / `cli` entrypoint kind → Cli
 /// - scheduled jobs: @Scheduled annotation facts → Schedule
 /// - plugin registrations: REGISTERS to `plugin`-kind contracts → Plugin
+// trace:exempt reason=internal-detail
+trait InvocationSource {
+    fn all_rels(&self) -> Vec<&Relationship>;
+    fn entity(&self, id: &str) -> Option<&Entity>;
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity>;
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship>;
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship>;
+}
+
+impl InvocationSource for RealityGraph {
+    fn all_rels(&self) -> Vec<&Relationship> {
+        RealityGraph::all_rels(self)
+    }
+    fn entity(&self, id: &str) -> Option<&Entity> {
+        RealityGraph::entity(self, id)
+    }
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity> {
+        RealityGraph::entities_of_kind(self, kind)
+    }
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        RealityGraph::out_pred(self, id, predicate)
+    }
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        RealityGraph::in_pred(self, id, predicate)
+    }
+}
+
+impl InvocationSource for TrustedGraphView<'_> {
+    fn all_rels(&self) -> Vec<&Relationship> {
+        TrustedGraphView::all_rels(self)
+    }
+    fn entity(&self, id: &str) -> Option<&Entity> {
+        TrustedGraphView::entity(self, id).filter(|e| !self.is_stale_entity_or_path(e))
+    }
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity> {
+        TrustedGraphView::entities_of_kind(self, kind)
+            .into_iter()
+            .filter(|e| !self.is_stale_entity_or_path(e))
+            .collect()
+    }
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        TrustedGraphView::out_pred(self, id, predicate)
+    }
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        TrustedGraphView::in_pred(self, id, predicate)
+    }
+}
+
+/// Discovery of invocation surfaces from semantic facts:
+/// - public exports: `symbol EXPORTS export(...)` → PublicApi
+/// - exported module symbols + methods of exported classes → PublicApi
+/// - queue consumers: `symbol SUBSCRIBES topic` relationships → Queue
+/// - framework callbacks: `owner HANDLES_CALLBACK callback` → FrameworkCallback
+/// - lifecycle callbacks: JUnit @Before*/@After* annotation facts → Lifecycle
+/// - event handlers: `symbol CONSUMES|PUBLISHES topic` relationships → Event
+/// - process entrypoints (`main-guard`/`bin` entrypoint attrs) → Process
+/// - http surfaces: ROUTE entities (handler symbol) → Http
+/// - cli surfaces: `cli_flags` attrs / `cli` entrypoint kind → Cli
+/// - scheduled jobs: @Scheduled annotation facts → Schedule
+/// - plugin registrations: REGISTERS to `plugin`-kind contracts → Plugin
 // trace:v1 id=impl.scc.flows.surfaces work=WORK-SCC-005 satisfies=REQ-SCC-IR
 pub fn invocation_surfaces(graph: &RealityGraph) -> Vec<InvocationSurface> {
+    invocation_surfaces_from(graph)
+}
+
+/// Invocation surfaces built from the trusted view: stale relationship or
+/// entity evidence, provenance rejected by policy, and stale symbol paths
+/// cannot seed entrypoints.
+// trace:exempt reason=internal-detail
+pub fn invocation_surfaces_trusted(view: &TrustedGraphView<'_>) -> Vec<InvocationSurface> {
+    invocation_surfaces_from(view)
+}
+
+// trace:exempt reason=internal-detail
+fn invocation_surfaces_from<S: InvocationSource>(graph: &S) -> Vec<InvocationSurface> {
     let mut out: Vec<InvocationSurface> = Vec::new();
     // dedup key: (kind, symbol id) — keep the first occurrence after a
     // deterministic sort so multi-trigger symbols pick a stable trigger
@@ -424,7 +497,7 @@ const CLASS_KINDS: [&str; 13] = [
 
 /// Names of exported classes (deterministic: sorted by id over symbol
 /// entities). Methods of these classes are public-api surfaces.
-fn exported_class_names(graph: &RealityGraph) -> BTreeSet<String> {
+fn exported_class_names<S: InvocationSource>(graph: &S) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for e in graph.entities_of_kind(kinds::SYMBOL) {
         let name = e.name.as_str();

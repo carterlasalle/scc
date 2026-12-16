@@ -180,7 +180,12 @@ pub fn embeddings_build(root: &Path) -> crate::Result<serde_json::Value> {
     if store.snapshot_status()?.is_none() {
         return Err(crate::EngineError::Other("not indexed — run `scc index` first".into()));
     }
-    let n = scc_indexer::embed::embed_repository(&store, &cfg).map_err(crate::EngineError::Other)?;
+    let n = scc_indexer::embed::embed_repository_with_trust(
+        &store,
+        &cfg,
+        config.context.include_low_confidence_inference,
+    )
+    .map_err(crate::EngineError::Other)?;
     store.cache_clear()?;
     Ok(serde_json::json!({"stored": n, "model": cfg.model}))
 }

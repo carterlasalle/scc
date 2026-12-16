@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.context.startup-critical-symbols verifies=REQ-SCC-IR exercises=impl.scc.context.startup
     fn under_budget_startup_keeps_system_critical_symbols() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("repo");

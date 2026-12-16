@@ -91,6 +91,21 @@ impl Provenance {
     pub fn is_trusted(&self) -> bool {
         !matches!(self, Provenance::Stale)
     }
+
+    /// Parse a serialized provenance class (claim attributes use the
+    /// uppercase `as_str()` form).
+    // trace:exempt reason=internal-detail
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "EXTRACTED" => Some(Provenance::Extracted),
+            "RESOLVED" => Some(Provenance::Resolved),
+            "OBSERVED" => Some(Provenance::Observed),
+            "DECLARED" => Some(Provenance::Declared),
+            "INFERRED" => Some(Provenance::Inferred),
+            "STALE" => Some(Provenance::Stale),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,29 +326,81 @@ impl Entity {
     }
 }
 
-/// Plain text of an entity's `responsibility` claims. The structured
-/// attribute is an array of `{text, provenance, confidence}` claims on
-/// compiled components; legacy fixtures may still carry a plain string.
 // trace:exempt reason=internal-detail
-pub fn responsibility_text(e: &Entity) -> String {
+fn responsibility_claim_allowed<F>(
+    claim: &serde_json::Value,
+    allow: &F,
+) -> bool
+where
+    F: Fn(Provenance, f64) -> bool,
+{
+    let Some(prov) = claim.get("provenance").and_then(|p| p.as_str()) else {
+        return true;
+    };
+    let prov = Provenance::parse(prov).unwrap_or(Provenance::Inferred);
+    let confidence = claim
+        .get("confidence")
+        .and_then(|c| c.as_f64())
+        .unwrap_or(1.0);
+    allow(prov, confidence)
+}
+
+/// Plain text of an entity's `responsibility` claims under a
+/// provenance/confidence policy. The structured attribute is an array of
+/// `{text, provenance, confidence}` claims on compiled components; legacy
+/// fixtures may still carry a plain string or object.
+// trace:exempt reason=internal-detail
+pub fn responsibility_text_with<F>(e: &Entity, allow: F) -> String
+where
+    F: Fn(Provenance, f64) -> bool,
+{
+    let claim_text = |c: &serde_json::Value| -> Option<String> {
+        let text = c
+            .as_str()
+            .or_else(|| c.get("text").and_then(|t| t.as_str()))?;
+        if text.is_empty() {
+            return None;
+        }
+        if c.is_object() && !responsibility_claim_allowed(c, &allow) {
+            return None;
+        }
+        Some(text.to_string())
+    };
     match e.attributes.get("responsibility") {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Array(claims)) => claims
             .iter()
-            .filter_map(|c| {
-                c.as_str()
-                    .or_else(|| c.get("text").and_then(|t| t.as_str()))
-            })
-            .filter(|t| !t.is_empty())
+            .filter_map(claim_text)
             .collect::<Vec<_>>()
             .join(" "),
-        Some(serde_json::Value::Object(claim)) => claim
-            .get("text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string(),
+        Some(serde_json::Value::Object(claim)) => {
+            let value = serde_json::Value::Object(claim.clone());
+            claim_text(&value).unwrap_or_default()
+        }
         _ => String::new(),
     }
+}
+
+/// Flatten responsibility claims under the default trust policy
+/// (`INFERRED` requires the default 0.85 confidence floor; `STALE` never
+/// enters retrieval).
+// trace:exempt reason=internal-detail
+pub fn responsibility_text(e: &Entity) -> String {
+    responsibility_text_with_inferred_floor(e, 0.85)
+}
+
+/// Flatten responsibility claims using the configured low-confidence
+/// inference floor (indexer/embedding config exposes only this toggle).
+// trace:exempt reason=internal-detail
+pub fn responsibility_text_with_inferred_floor(
+    e: &Entity,
+    min_inferred_confidence: f64,
+) -> String {
+    responsibility_text_with(e, |prov, confidence| match prov {
+        Provenance::Stale => false,
+        Provenance::Inferred => confidence >= min_inferred_confidence,
+        _ => true,
+    })
 }
 
 // trace:exempt reason=internal-detail

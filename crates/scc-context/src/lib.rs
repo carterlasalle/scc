@@ -122,6 +122,10 @@ pub struct ContextPack {
     /// index has not persisted gauges yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_quality: Option<scc_core::AnalysisQuality>,
+    /// Stale ranking candidates excluded before task-pack selection, with
+    /// machine-readable reason/source codes (task pack only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rank_exclusions: Vec<crate::rank::CandidateExclusion>,
 }
 
 impl ContextPack {
@@ -142,6 +146,7 @@ impl ContextPack {
             truncated: false,
             compression_policy: None,
             analysis_quality: None,
+            rank_exclusions: Vec::new(),
         }
     }
 }
