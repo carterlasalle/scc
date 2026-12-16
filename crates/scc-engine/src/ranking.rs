@@ -673,6 +673,7 @@ pub struct RankHooks {
 // trace:exempt reason=internal-detail
 impl RankHooks {
     /// Build hooks carrying a shared sink for hook failures/diagnostics.
+    // trace:exempt reason=internal-detail
     pub(crate) fn with_events() -> (Self, HookEventsRef) {
         let events: HookEventsRef =
             std::sync::Arc::new(parking_lot::Mutex::new(HookEvents::default()));
@@ -684,6 +685,7 @@ impl RankHooks {
     }
 
     /// Drain failures/diagnostics recorded by hooks since the last call.
+    // trace:exempt reason=internal-detail
     pub(crate) fn take_events(&self) -> HookEvents {
         match &self.events {
             Some(events) => std::mem::take(&mut *events.lock()),

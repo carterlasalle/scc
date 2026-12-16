@@ -203,6 +203,7 @@ pub fn verify_diagnostics(
 /// characters (browsers ignore those inside URL schemes).
 // trace:exempt reason=internal-detail
 fn normalize_url_scan(s: &str) -> String {
+    // trace:exempt reason=internal-detail
     fn entity(s: &str) -> Option<(char, usize)> {
         let rest = s.strip_prefix('&')?;
         let (body, _) = rest.split_once(';')?;
