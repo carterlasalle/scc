@@ -448,3 +448,105 @@ test("non-zero scc exit rejects with stderr", { skip: skip ? skipReason : false 
   const client = new SCC({ bin: fakeBin, cwd: fixtureDir! });
   await assert.rejects(() => client.systemOverview(), /boom: exploded/);
 });
+
+test("RPC preserves split UTF-8, passes --root, and clears exited children", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-rpc-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, `#!/usr/bin/env node
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    const msg = JSON.parse(line);
+    const response = Buffer.from(JSON.stringify({ id: msg.id, output: { text: "€".repeat(100000), argv: process.argv.slice(2), pid: process.pid } }) + "\\n", "utf8");
+    process.stdout.write(response);
+  }
+});
+`);
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir });
+  try {
+    const out = await client.invoke<{ text: string; argv: string[] }>("acme.echo", {});
+    assert.equal(out.text, "€".repeat(100000));
+    assert.deepEqual(out.argv, ["--root", dir, "rpc", "--stdio"]);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC preserves trailing bytes after a response newline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-trail-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, `#!/usr/bin/env node
+let buf = "";
+let count = 0;
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    const msg = JSON.parse(line);
+    count += 1;
+    if (count === 1) {
+      process.stdout.write(JSON.stringify({ id: msg.id, output: { n: 1 } }) + "\\n" + JSON.stringify({ id: msg.id + 1, output: { n: 2 } }) + "\\n");
+    }
+  }
+});
+`);
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir });
+  try {
+    const first = await client.invoke<{ n: number }>("acme.echo", {});
+    const second = await client.invoke<{ n: number }>("acme.echo", {});
+    assert.equal(first.n, 1);
+    assert.equal(second.n, 2);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC rejects EPIPE without crashing and replaces the child", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-epipe-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, "#!/bin/sh\nexit 1\n");
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir });
+  try {
+    await assert.rejects(() => client.invoke("acme.echo", { data: "x".repeat(200000) }));
+    await assert.rejects(() => client.invoke("acme.echo", { data: "y".repeat(200000) }));
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC bounds buffered stderr on child exit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-err-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, "#!/usr/bin/env node\nprocess.stderr.write('e'.repeat(200000));\nprocess.exit(2);\n");
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir });
+  try {
+    let message = "";
+    await assert.rejects(
+      () => client.invoke("acme.echo", {}),
+      (err: Error) => {
+        message = err.message;
+        return true;
+      },
+    );
+    assert.ok(message.includes("e"));
+    assert.ok(message.length <= 70_000, `stderr was unbounded: ${message.length}`);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

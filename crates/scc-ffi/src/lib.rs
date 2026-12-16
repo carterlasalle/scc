@@ -8,6 +8,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // trace:exempt reason=internal-detail
 fn to_json_string(value: &serde_json::Value) -> *mut c_char {
@@ -20,7 +21,19 @@ fn to_json_string(value: &serde_json::Value) -> *mut c_char {
 }
 
 // trace:exempt reason=internal-detail
-fn c_str(ptr: *const c_char) -> Option<String> {
+fn panic_json(payload: Box<dyn std::any::Any + Send>) -> *mut c_char {
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    };
+    to_json_string(&serde_json::json!({"error": format!("panic: {message}")}))
+}
+
+// trace:exempt reason=internal-detail
+unsafe fn c_str(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
@@ -30,30 +43,40 @@ fn c_str(ptr: *const c_char) -> Option<String> {
 /// Invoke any registered engine operation as JSON.
 /// Returns heap JSON the caller frees with [`scc_string_free`]:
 /// success `{"output": ...}`, failure `{"error": "..."}`.
+///
+/// # Safety
+///
+/// Non-NULL pointer arguments must point to valid NUL-terminated C strings
+/// that remain alive for the duration of the call.
 #[no_mangle]
 // trace:v1 id=impl.scc-ffi.invoke work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub extern "C" fn scc_invoke_json(
+pub unsafe extern "C" fn scc_invoke_json(
     root: *const c_char,
     operation: *const c_char,
     input_json: *const c_char,
 ) -> *mut c_char {
-    let Some(root) = c_str(root) else {
-        return to_json_string(&serde_json::json!({"error": "NULL root"}));
-    };
-    let Some(operation) = c_str(operation) else {
-        return to_json_string(&serde_json::json!({"error": "NULL operation"}));
-    };
-    let input: serde_json::Value = match c_str(input_json) {
-        None => serde_json::json!({}),
-        Some(s) if s.trim().is_empty() => serde_json::json!({}),
-        Some(s) => match serde_json::from_str(&s) {
-            Ok(v) => v,
-            Err(e) => return to_json_string(&serde_json::json!({"error": format!("invalid input JSON: {e}")})),
-        },
-    };
-    match scc_engine::invoke(std::path::Path::new(&root), &operation, input) {
-        Ok(output) => to_json_string(&serde_json::json!({"output": output})),
-        Err(e) => to_json_string(&serde_json::json!({"error": e.to_string()})),
+    match catch_unwind(AssertUnwindSafe(|| {
+        let Some(root) = (unsafe { c_str(root) }) else {
+            return to_json_string(&serde_json::json!({"error": "NULL root"}));
+        };
+        let Some(operation) = (unsafe { c_str(operation) }) else {
+            return to_json_string(&serde_json::json!({"error": "NULL operation"}));
+        };
+        let input: serde_json::Value = match unsafe { c_str(input_json) } {
+            None => serde_json::json!({}),
+            Some(s) if s.trim().is_empty() => serde_json::json!({}),
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(v) => v,
+                Err(e) => return to_json_string(&serde_json::json!({"error": format!("invalid input JSON: {e}")})),
+            },
+        };
+        match scc_engine::invoke(std::path::Path::new(&root), &operation, input) {
+            Ok(output) => to_json_string(&serde_json::json!({"output": output})),
+            Err(e) => to_json_string(&serde_json::json!({"error": e.to_string()})),
+        }
+    })) {
+        Ok(p) => p,
+        Err(p) => panic_json(p),
     }
 }
 
@@ -68,9 +91,9 @@ pub extern "C" fn scc_invoke_json(
 // trace:v1 id=impl.scc-ffi.free work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub unsafe extern "C" fn scc_string_free(s: *mut c_char) {
     if !s.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(CString::from_raw(s));
-        }
+        }));
     }
 }
 
@@ -80,33 +103,53 @@ pub unsafe extern "C" fn scc_string_free(s: *mut c_char) {
 /// registry as every other transport (no per-transport behavior).
 // trace:exempt reason=internal-detail
 pub struct SccEngineHandle {
-    engine: scc_engine::facade::SccEngine,
+    engine: std::sync::Mutex<scc_engine::facade::SccEngine>,
+}
+
+// trace:exempt reason=internal-detail
+unsafe fn options_root(ptr: *const c_char) -> Option<String> {
+    match unsafe { c_str(ptr) } {
+        None => Some(".".to_string()),
+        Some(s) if s.trim().is_empty() => Some(".".to_string()),
+        Some(s) => {
+            let value: serde_json::Value = serde_json::from_str(&s).ok()?;
+            let root = value.get("root")?.as_str()?;
+            if root.trim().is_empty() {
+                return None;
+            }
+            Some(root.to_string())
+        }
+    }
 }
 
 /// Open an owned engine handle from a JSON options object.
 ///
 /// `options_json` is `{"root": "<repo-root>", ...}` (unknown keys
-/// ignored; NULL/empty/invalid JSON falls back to `"."` for the root,
-/// matching `scc_invoke_json` leniency). Returns an opaque handle the
-/// caller releases with [`scc_engine_close`], or NULL when the engine
-/// cannot be opened (unknown root, corrupt config, ...).
+/// ignored; NULL/empty defaults the root to `"."`). Malformed JSON,
+/// non-object options, or a missing/non-string/empty `root` returns NULL
+/// without opening or creating any repository state. Returns an opaque
+/// handle the caller releases with [`scc_engine_close`], or NULL when the
+/// engine cannot be opened (unknown root, corrupt config, ...).
+///
+/// # Safety
+///
+/// A non-NULL `options_json` must point to a valid NUL-terminated C string
+/// that remains alive for the duration of the call.
 #[no_mangle]
 // trace:v1 id=impl.scc-ffi.engine-open work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub extern "C" fn scc_engine_open(options_json: *const c_char) -> *mut SccEngineHandle {
-    let root = match c_str(options_json) {
-        None => ".".to_string(),
-        Some(s) if s.trim().is_empty() => ".".to_string(),
-        Some(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => v
-                .get("root")
-                .and_then(|r| r.as_str())
-                .unwrap_or(".")
-                .to_string(),
-            Err(_) => ".".to_string(),
-        },
-    };
-    match scc_engine::facade::SccEngine::open(&root) {
-        Ok(engine) => Box::into_raw(Box::new(SccEngineHandle { engine })),
+pub unsafe extern "C" fn scc_engine_open(options_json: *const c_char) -> *mut SccEngineHandle {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let Some(root) = (unsafe { options_root(options_json) }) else {
+            return std::ptr::null_mut();
+        };
+        match scc_engine::facade::SccEngine::open(&root) {
+            Ok(engine) => Box::into_raw(Box::new(SccEngineHandle {
+                engine: std::sync::Mutex::new(engine),
+            })),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })) {
+        Ok(p) => p,
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -127,24 +170,33 @@ pub unsafe extern "C" fn scc_engine_invoke(
     operation: *const c_char,
     input_json: *const c_char,
 ) -> *mut c_char {
-    if engine.is_null() {
-        return to_json_string(&serde_json::json!({"error": "NULL engine handle"}));
-    }
-    let Some(operation) = c_str(operation) else {
-        return to_json_string(&serde_json::json!({"error": "NULL operation"}));
-    };
-    let input: serde_json::Value = match c_str(input_json) {
-        None => serde_json::json!({}),
-        Some(s) if s.trim().is_empty() => serde_json::json!({}),
-        Some(s) => match serde_json::from_str(&s) {
-            Ok(v) => v,
-            Err(e) => return to_json_string(&serde_json::json!({"error": format!("invalid input JSON: {e}")})),
-        },
-    };
-    let handle = unsafe { &*engine };
-    match handle.engine.invoke(&operation, input) {
-        Ok(output) => to_json_string(&serde_json::json!({"output": output})),
-        Err(e) => to_json_string(&serde_json::json!({"error": e.to_string()})),
+    match catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return to_json_string(&serde_json::json!({"error": "NULL engine handle"}));
+        }
+        let Some(operation) = (unsafe { c_str(operation) }) else {
+            return to_json_string(&serde_json::json!({"error": "NULL operation"}));
+        };
+        let input: serde_json::Value = match unsafe { c_str(input_json) } {
+            None => serde_json::json!({}),
+            Some(s) if s.trim().is_empty() => serde_json::json!({}),
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(v) => v,
+                Err(e) => return to_json_string(&serde_json::json!({"error": format!("invalid input JSON: {e}")})),
+            },
+        };
+        let handle = unsafe { &*engine };
+        let guard = match handle.engine.lock() {
+            Ok(g) => g,
+            Err(_) => return to_json_string(&serde_json::json!({"error": "engine handle lock poisoned"})),
+        };
+        match guard.invoke(&operation, input) {
+            Ok(output) => to_json_string(&serde_json::json!({"output": output})),
+            Err(e) => to_json_string(&serde_json::json!({"error": e.to_string()})),
+        }
+    })) {
+        Ok(p) => p,
+        Err(p) => panic_json(p),
     }
 }
 
@@ -159,9 +211,9 @@ pub unsafe extern "C" fn scc_engine_invoke(
 // trace:v1 id=impl.scc-ffi.engine-close work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub unsafe extern "C" fn scc_engine_close(engine: *mut SccEngineHandle) {
     if !engine.is_null() {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(engine));
-        }
+        }));
     }
 }
 
@@ -169,20 +221,25 @@ pub unsafe extern "C" fn scc_engine_close(engine: *mut SccEngineHandle) {
 #[no_mangle]
 // trace:v1 id=impl.scc-ffi.operations work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub extern "C" fn scc_operations_json() -> *mut c_char {
-    let ops: Vec<serde_json::Value> = scc_engine::OPERATIONS
-        .iter()
-        .map(|d| {
-            serde_json::json!({
-                "id": d.id,
-                "description": d.description,
-                "mutation": format!("{:?}", d.mutation),
-                "streaming": d.streaming,
-                "stability": format!("{:?}", d.stability),
+    match catch_unwind(AssertUnwindSafe(|| {
+        let ops: Vec<serde_json::Value> = scc_engine::OPERATIONS
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "description": d.description,
+                    "mutation": format!("{:?}", d.mutation),
+                    "streaming": d.streaming,
+                    "stability": format!("{:?}", d.stability),
+                })
             })
-        })
-        .collect();
-    to_json_string(&serde_json::json!({
-        "operations": ops,
-        "api_version": scc_api::API_VERSION,
-    }))
+            .collect();
+        to_json_string(&serde_json::json!({
+            "operations": ops,
+            "api_version": scc_api::API_VERSION,
+        }))
+    })) {
+        Ok(p) => p,
+        Err(p) => panic_json(p),
+    }
 }

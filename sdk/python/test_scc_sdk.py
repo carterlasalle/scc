@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -222,12 +223,15 @@ class TestSCCSDK(unittest.TestCase):
         self.assertIn("FRESHNESS", pack["content"])
 
     # trace:exempt reason=internal-detail  # sdk integration test; behavior traced at impl.scc.cli
-    def test_context_startup_renders_fused_artifact(self):
+    def test_context_startup_returns_verbatim_triple(self):
         pack = self.scc.contextStartup()
-        self.assertEqual(pack["kind"], "startup")
-        self.assertIn("# SCC SYSTEM CONTEXT", pack["content"])
-        self.assertIn("## SYSTEM ATLAS", pack["content"])
-        self.assertIn("## SYSTEM SURFACE MAP", pack["content"])
+        self.assertIn("text", pack)
+        self.assertIn("budget", pack)
+        self.assertIn("artifact", pack)
+        self.assertNotIn("content", pack)
+        self.assertIn("# SCC SYSTEM CONTEXT", pack["text"])
+        self.assertIn("## SYSTEM ATLAS", pack["text"])
+        self.assertIn("## SYSTEM SURFACE MAP", pack["text"])
 
     # trace:exempt reason=internal-detail  # sdk integration test; behavior traced at impl.scc.cli
     def test_surface_map_renders_global_and_personalized(self):
@@ -535,6 +539,106 @@ class TestSCCSDK(unittest.TestCase):
         with self.assertRaises(SCCError) as ctx:
             client.systemOverview()
         self.assertIn("boom: exploded", str(ctx.exception))
+
+
+# trace:v1 id=test.scc.sdk.python-transport verifies=REQ-SCC-IR exercises=impl.sdk-python-scc-sdk-scc.invoke
+class TestSCCTransport(unittest.TestCase):
+    # trace:exempt reason=unit-test
+    @staticmethod
+    def _fake(tmp, name, body):
+        path = Path(tmp) / name
+        path.write_text("#!/usr/bin/env python3\n" + body)
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        return str(path)
+
+    # trace:exempt reason=unit-test
+    def test_drains_large_stderr_and_passes_root(self):
+        script = (
+            "import json, os, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    sys.stderr.write('e' * 200000)\n"
+            "    sys.stderr.flush()\n"
+            "    sys.stdout.write(json.dumps({'id': msg['id'], 'output': {'argv': sys.argv[1:], 'pid': os.getpid()}}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="scc-sdk-py-t-") as tmp:
+            fake = self._fake(tmp, "fake-rpc", script)
+            client = SCC(bin=fake, cwd=tmp)
+            try:
+                out = client.invoke("acme.echo", {"x": 1})
+                self.assertEqual(out["argv"], ["--root", tmp, "rpc", "--stdio"])
+            finally:
+                client.close()
+
+    # trace:exempt reason=unit-test
+    def test_concurrent_invokes_share_one_child(self):
+        script = (
+            "import json, os, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    sys.stdout.write(json.dumps({'id': msg['id'], 'output': {'pid': os.getpid()}}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="scc-sdk-py-c-") as tmp:
+            fake = self._fake(tmp, "fake-rpc", script)
+            client = SCC(bin=fake, cwd=tmp)
+            barrier = threading.Barrier(2)
+            results = []
+
+            def worker():
+                barrier.wait()
+                results.append(client.invoke("acme.echo", {})["pid"])
+
+            try:
+                threads = [threading.Thread(target=worker) for _ in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+                self.assertEqual(len(results), 2)
+                self.assertEqual(len(set(results)), 1)
+            finally:
+                client.close()
+
+    # trace:exempt reason=unit-test
+    def test_exited_child_is_reaped_and_replaced(self):
+        script = (
+            "import json, os, sys\n"
+            "line = sys.stdin.readline()\n"
+            "msg = json.loads(line)\n"
+            "sys.stdout.write(json.dumps({'id': msg['id'], 'output': {'pid': os.getpid()}}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="scc-sdk-py-r-") as tmp:
+            fake = self._fake(tmp, "fake-rpc", script)
+            client = SCC(bin=fake, cwd=tmp)
+            try:
+                first = client.invoke("acme.echo", {})["pid"]
+                proc = client._proc
+                self.assertIsNotNone(proc)
+                proc.wait(timeout=2.0)
+                second = client.invoke("acme.echo", {})["pid"]
+                self.assertNotEqual(first, second)
+            finally:
+                client.close()
+
+    # trace:exempt reason=unit-test
+    def test_close_reaps_child_process(self):
+        script = (
+            "import json, os, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    sys.stdout.write(json.dumps({'id': msg['id'], 'output': {'pid': os.getpid()}}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="scc-sdk-py-z-") as tmp:
+            fake = self._fake(tmp, "fake-rpc", script)
+            client = SCC(bin=fake, cwd=tmp)
+            pid = client.invoke("acme.echo", {})["pid"]
+            client.close()
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":

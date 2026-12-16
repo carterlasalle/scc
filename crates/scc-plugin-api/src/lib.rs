@@ -10,17 +10,23 @@ use serde::{Deserialize, Serialize};
 pub const PLUGIN_API_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 // trace:exempt reason=internal-detail
 pub enum Permission {
+    #[serde(rename = "repo.read")]
     RepoRead,
+    #[serde(rename = "graph.read")]
     GraphRead,
+    #[serde(rename = "graph.contribute")]
     GraphContribute,
     #[serde(rename = "evidence.contribute")]
     EvidenceContribute,
+    #[serde(rename = "state.read")]
     StateRead,
+    #[serde(rename = "state.write")]
     StateWrite,
+    #[serde(rename = "network")]
     Network,
+    #[serde(rename = "subprocess")]
     Subprocess,
 }
 
@@ -138,61 +144,164 @@ fn default_policy() -> String { "warn".into() }
 fn default_true() -> bool { true }
 
 // trace:exempt reason=internal-detail
+#[derive(Debug, Default, Deserialize)]
+struct ManifestDoc {
+    #[serde(default)]
+    plugin: PluginSection,
+    #[serde(default)]
+    runtime: Option<RuntimeField>,
+    #[serde(default)]
+    permissions: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    extensions: std::collections::BTreeMap<String, ExtensionValue>,
+}
+
+// trace:exempt reason=internal-detail
+#[derive(Debug, Default, Deserialize)]
+struct PluginSection {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default = "default_api")]
+    api: String,
+    #[serde(default)]
+    operations: Vec<String>,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "default_policy")]
+    failure_policy: String,
+    #[serde(default = "default_true")]
+    deterministic: bool,
+    #[serde(default)]
+    runtime: Option<PluginRuntime>,
+    #[serde(default)]
+    permissions: Option<Vec<Permission>>,
+}
+
+// trace:exempt reason=internal-detail
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RuntimeField {
+    Kind(PluginRuntime),
+    Section(RuntimeSection),
+}
+
+// trace:exempt reason=internal-detail
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeSection {
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<PluginRuntime>,
+}
+
+// trace:exempt reason=internal-detail
+#[derive(Debug, Default, Deserialize)]
+struct ExtensionValue {
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    after: Vec<String>,
+    #[serde(default)]
+    before: Vec<String>,
+}
+
+/// Map a manifest permission flag name to its [`Permission`]. Accepts the
+/// documented snake_case manifest keys and the canonical dotted names.
+// trace:exempt reason=internal-detail
+fn manifest_permission(key: &str) -> Option<Permission> {
+    match key {
+        "repo_read" => Some(Permission::RepoRead),
+        "graph_read" => Some(Permission::GraphRead),
+        "graph_contribute" => Some(Permission::GraphContribute),
+        "evidence_contribute" => Some(Permission::EvidenceContribute),
+        "state_read" => Some(Permission::StateRead),
+        "state_write" => Some(Permission::StateWrite),
+        "network" => Some(Permission::Network),
+        "subprocess" => Some(Permission::Subprocess),
+        other => Permission::parse(other).ok(),
+    }
+}
+
 impl PluginManifest {
 // trace:exempt reason=internal-detail
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let mut m = PluginManifest {
-            id: String::new(), name: String::new(), version: String::new(),
-            api: default_api(), operations: Vec::new(), permissions: Vec::new(),
-            timeout_ms: default_timeout(), failure_policy: default_policy(),
-            deterministic: true, command: Vec::new(), runtime: PluginRuntime::Process, extensions: Vec::new(),
-        };
-        let mut section = String::new();
-        for (ln, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() { continue; }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len()-1].trim().to_string();
-                continue;
-            }
-            let (k, v) = line.split_once('=').ok_or(format!("line {}: expected key = value", ln + 1))?;
-            let (k, v) = (k.trim(), v.trim());
-            let unq = |s: &str| s.trim_matches('"').trim_matches('\'').to_string();
-            let flag = v == "true";
-            match (section.as_str(), k) {
-                ("plugin", "id") => m.id = unq(v),
-                ("plugin", "name") => m.name = unq(v),
-                ("plugin", "version") => m.version = unq(v),
-                ("plugin", "api") => m.api = unq(v),
-                ("plugin", "operations") => m.operations = parse_str_array(v)?,
-                ("plugin", "timeout_ms") => m.timeout_ms = v.parse().unwrap_or(5000),
-                ("plugin", "failure_policy") => m.failure_policy = unq(v),
-                ("plugin", "deterministic") => m.deterministic = flag,
-                ("runtime", "command") => m.command = parse_str_array(v)?,
-                ("runtime", "type") => m.runtime = match unq(v).as_str() {
-                    "wasm" => PluginRuntime::Wasm,
-                    _ => PluginRuntime::Process,
-                },
-                ("extensions", k) => m.extensions.push(parse_extension(k, v)?),
-                ("permissions", key) => {
-                    let perm = match key {
-                        "repo_read" => Permission::RepoRead,
-                        "graph_read" => Permission::GraphRead,
-                        "graph_contribute" => Permission::GraphContribute,
-                        "evidence_contribute" => Permission::EvidenceContribute,
-                        "state_read" => Permission::StateRead,
-                        "state_write" => Permission::StateWrite,
-                        "network" => Permission::Network,
-                        "subprocess" => Permission::Subprocess,
-                        _ => continue,
-                    };
-                    if flag { m.permissions.push(perm); }
+        let doc: ManifestDoc = toml::from_str(text).map_err(|e| format!("invalid manifest TOML: {e}"))?;
+        let p = doc.plugin;
+        let mut runtime = PluginRuntime::Process;
+        if let Some(r) = p.runtime {
+            runtime = r;
+        }
+        let mut command = Vec::new();
+        if let Some(r) = doc.runtime {
+            match r {
+                RuntimeField::Kind(kind) => runtime = kind,
+                RuntimeField::Section(section) => {
+                    if let Some(kind) = section.kind {
+                        runtime = kind;
+                    }
+                    command = section.command;
                 }
-                _ => {}
             }
         }
-        if m.id.is_empty() { return Err("missing plugin.id".into()); }
-        if m.command.is_empty() { return Err("missing runtime.command".into()); }
+        let mut permissions: Vec<Permission> = Vec::new();
+        if let Some(declared) = p.permissions {
+            for perm in declared {
+                if !permissions.contains(&perm) {
+                    permissions.push(perm);
+                }
+            }
+        }
+        for (key, enabled) in doc.permissions {
+            if !enabled {
+                continue;
+            }
+            if let Some(perm) = manifest_permission(&key) {
+                if !permissions.contains(&perm) {
+                    permissions.push(perm);
+                }
+            }
+        }
+        let mut extensions = Vec::new();
+        for (key, ext) in doc.extensions {
+            let (extension_type, id) = key
+                .split_once(':')
+                .ok_or_else(|| format!("bad extension key {key:?} (want \"type:id\")"))?;
+            let (extension_type, id) = (extension_type.trim(), id.trim());
+            if extension_type.is_empty() || id.is_empty() {
+                return Err(format!("bad extension key {key:?}"));
+            }
+            extensions.push(ExtensionRegistration {
+                extension_type: extension_type.to_string(),
+                id: id.to_string(),
+                priority: ext.priority,
+                after: ext.after,
+                before: ext.before,
+            });
+        }
+        let m = PluginManifest {
+            id: p.id,
+            name: p.name,
+            version: p.version,
+            api: p.api,
+            operations: p.operations,
+            permissions,
+            timeout_ms: p.timeout_ms,
+            failure_policy: p.failure_policy,
+            deterministic: p.deterministic,
+            command,
+            runtime,
+            extensions,
+        };
+        if m.id.is_empty() {
+            return Err("missing plugin.id".into());
+        }
+        if m.runtime == PluginRuntime::Process && m.command.is_empty() {
+            return Err("missing runtime.command".into());
+        }
         Ok(m)
     }
 
@@ -204,19 +313,6 @@ impl PluginManifest {
             Err(format!("plugin '{}' requires plugin API {}, host provides {}", self.id, self.api, PLUGIN_API_VERSION))
         }
     }
-}
-
-// trace:exempt reason=internal-detail
-fn parse_str_array(s: &str) -> Result<Vec<String>, String> {
-    let s = s.trim();
-    if !s.starts_with('[') || !s.ends_with(']') { return Err(format!("expected string array, got {s:?}")); }
-    let mut out = Vec::new();
-    for part in s[1..s.len()-1].split(',') {
-        let part = part.trim();
-        if part.is_empty() { continue; }
-        out.push(part.trim_matches('"').trim_matches('\'').to_string());
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,35 +330,6 @@ pub struct PluginResponse {
     pub output: serde_json::Value,
     #[serde(default)]
     pub error: Option<String>,
-}
-
-// trace:v1 id=impl.crates-scc-plugin-api-src-lib.plugin-manifest-extension work=WORK-SI-MMMJA4G6 implements=PLAN-SI-SYKFPBEC
-fn parse_extension(key: &str, value: &str) -> Result<ExtensionRegistration, String> {
-    // Key: `"rank-feature:acme.id"` (quotes stripped). Value: inline table
-    // `{priority=10, after=[...], before=[...]}`; bare values default.
-    let key = key.trim_matches('"').trim_matches('\'');
-    let (extension_type, id) = key.split_once(':').ok_or(format!("bad extension key {key:?} (want \"type:id\")"))?;
-    let mut reg = ExtensionRegistration {
-        extension_type: extension_type.trim().into(),
-        id: id.trim().into(),
-        ..Default::default()
-    };
-    let body = value.trim().trim_matches(|c| c == '{' || c == '}');
-    for part in body.split(',') {
-        let part = part.trim();
-        if part.is_empty() { continue; }
-        let (k, v) = part.split_once('=').ok_or(format!("bad extension field {part:?}"))?;
-        match k.trim() {
-            "priority" => reg.priority = v.trim().parse().unwrap_or(0),
-            "after" => reg.after = parse_str_array(v)?,
-            "before" => reg.before = parse_str_array(v)?,
-            _ => {}
-        }
-    }
-    if reg.extension_type.is_empty() || reg.id.is_empty() {
-        return Err(format!("bad extension key {key:?}"));
-    }
-    Ok(reg)
 }
 
 /// WIT interface definition for the WASM Component Model host (spec §14).
@@ -301,6 +368,49 @@ mod tests {
         assert_eq!(e.canonical_id(), "rank-feature:acme.risk");
         assert_eq!(e.priority, 10);
         assert_eq!(e.after, vec!["core.lex"]);
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn manifest_parses_multi_entry_orderings_and_quoted_commands() {
+        let m = super::PluginManifest::from_toml(
+            "[plugin]\nid = \"x\"\nname = \"X\"\nversion = \"1\"\napi = \"1\"\noperations = [\"x.op\"]\n[runtime]\ncommand = [\"sh\", \"-c\", \"printf a,b # literal\"]\n[extensions]\n\"rank-feature:x.f\" = {priority=5, after=[\"a:1\", \"a:2\"], before=[\"b:1\"]}\n",
+        )
+        .unwrap();
+        assert_eq!(m.command, vec!["sh", "-c", "printf a,b # literal"]);
+        assert_eq!(m.extensions.len(), 1);
+        assert_eq!(m.extensions[0].after, vec!["a:1", "a:2"]);
+        assert_eq!(m.extensions[0].before, vec!["b:1"]);
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn wasm_manifest_needs_no_command() {
+        let m = super::PluginManifest::from_toml(
+            "[plugin]\nid = \"x\"\nname = \"X\"\nversion = \"1\"\napi = \"1\"\n[runtime]\ntype = \"wasm\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.runtime, super::PluginRuntime::Wasm);
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn permission_serde_matches_parse_names() {
+        for p in [
+            super::Permission::RepoRead,
+            super::Permission::GraphRead,
+            super::Permission::GraphContribute,
+            super::Permission::EvidenceContribute,
+            super::Permission::StateRead,
+            super::Permission::StateWrite,
+            super::Permission::Network,
+            super::Permission::Subprocess,
+        ] {
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(json, format!("\"{}\"", p.as_str()));
+            let round: super::Permission = serde_json::from_str(&json).unwrap();
+            assert_eq!(round, p);
+        }
     }
 
     #[test]

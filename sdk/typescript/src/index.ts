@@ -11,6 +11,26 @@ import { spawn, type ChildProcess } from "node:child_process";
 
 // trace:v1 id=impl.scc.sdk.typescript work=WORK-SCC-014 satisfies=REQ-SCC-IR
 
+// trace:exempt reason=internal-detail
+const MAX_RPC_STDERR_BYTES = 64 * 1024;
+
+// trace:exempt reason=internal-detail
+interface RpcProcState {
+  stdout: Buffer;
+  stderr: Buffer;
+  exited: boolean;
+}
+
+// trace:exempt reason=internal-detail
+const rpcStates = new WeakMap<ChildProcess, RpcProcState>();
+
+// trace:exempt reason=internal-detail
+function appendBounded(current: Buffer, chunk: Buffer, limit: number): Buffer {
+  if (chunk.length >= limit) return chunk.subarray(chunk.length - limit);
+  if (current.length + chunk.length <= limit) return Buffer.concat([current, chunk]);
+  return Buffer.concat([current, chunk]).subarray(current.length + chunk.length - limit);
+}
+
 /** A compiled context pack emitted by the scc CLI. */
 // trace:v1 id=impl.sdk-typescript-src-index.context-pack work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
 export interface ContextPack {
@@ -109,34 +129,65 @@ export class SCC {
   /** Lazily spawn the persistent `scc rpc --stdio` child. */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.rpc work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
   private rpc(): ChildProcess {
-    if (!this.rpcProc) {
-      const proc = spawn(this.bin, ["rpc", "--stdio"], {
-        cwd: this.cwd,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      // Accumulate stderr for failure messages (the fake-bin test asserts
-      // the child's stderr surfaces on early exit).
-      const buf: string[] = [];
-      proc.stderr?.on("data", (chunk: Buffer) => {
-        buf.push(chunk.toString());
-      });
-      (proc as unknown as { stderrBuf: string[] }).stderrBuf = buf;
-      // Don't hold the event loop: one-shot callers (and test runners)
-      // must exit without an explicit close().
-      proc.unref();
-      proc.on("error", () => {
-        this.rpcProc = null;
-      });
-      this.rpcProc = proc;
+    if (this.rpcProc) {
+      const state = rpcStates.get(this.rpcProc);
+      if (
+        state &&
+        !state.exited &&
+        this.rpcProc.exitCode === null &&
+        this.rpcProc.signalCode === null
+      ) {
+        return this.rpcProc;
+      }
+      this.rpcProc = null;
     }
-    return this.rpcProc;
+    const proc = spawn(this.bin, ["--root", this.cwd, "rpc", "--stdio"], {
+      cwd: this.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const state: RpcProcState = {
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      exited: false,
+    };
+    rpcStates.set(proc, state);
+    // Keep a bounded tail of stderr for failure messages (the fake-bin
+    // test asserts the child's stderr surfaces on early exit).
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      state.stderr = appendBounded(state.stderr, chunk, MAX_RPC_STDERR_BYTES);
+    });
+    // An EPIPE on stdin must never crash the host process; the pending
+    // write callback reports the error and the child is replaced.
+    proc.stdin?.on("error", () => {});
+    // Don't hold the event loop: one-shot callers (and test runners)
+    // must exit without an explicit close().
+    proc.unref();
+    proc.on("error", () => {
+      state.exited = true;
+      if (this.rpcProc === proc) this.rpcProc = null;
+    });
+    proc.on("exit", () => {
+      state.exited = true;
+      if (this.rpcProc === proc) this.rpcProc = null;
+    });
+    proc.on("close", () => {
+      state.exited = true;
+      if (this.rpcProc === proc) this.rpcProc = null;
+    });
+    this.rpcProc = proc;
+    return proc;
   }
 
   /** Terminate the RPC child. */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.close work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
   close(): void {
-    this.rpcProc?.kill();
+    const proc = this.rpcProc;
     this.rpcProc = null;
+    if (proc) {
+      const state = rpcStates.get(proc);
+      if (state) state.exited = true;
+      proc.kill();
+    }
   }
 
   /**
@@ -149,47 +200,106 @@ export class SCC {
     // trace:exempt reason=internal-detail
     const run = async (): Promise<T> => {
       const proc = this.rpc();
+      const state = rpcStates.get(proc)!;
       const id = this.rpcId++;
       const frame = JSON.stringify({ id, operation, input }) + "\n";
       const stdout = proc.stdout!;
-      const line: string = await new Promise((resolve, reject) => {
-        let buf = "";
-        // trace:exempt reason=internal-detail
-        const onData = (chunk: Buffer) => {
-          buf += chunk.toString();
-          const nl = buf.indexOf("\n");
-          if (nl >= 0) {
-            cleanup();
-            resolve(buf.slice(0, nl));
+      const { promise, resolve, reject } = Promise.withResolvers<string>();
+      let done = false;
+      // trace:exempt reason=internal-detail
+      const cleanup = () => {
+        stdout.off("data", onData);
+        proc.stdin?.off("error", onStdinError);
+        proc.off("error", onError);
+        proc.off("close", onClose);
+      };
+      // trace:exempt reason=internal-detail
+      const finish = (value: string) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(value);
+      };
+      // trace:exempt reason=internal-detail
+      const fail = (err: Error) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(err);
+      };
+      // trace:exempt reason=internal-detail
+      const consume = () => {
+        if (done) return false;
+        const nl = state.stdout.indexOf(0x0a);
+        if (nl >= 0) {
+          const lineBuf = state.stdout.subarray(0, nl);
+          state.stdout = state.stdout.subarray(nl + 1);
+          finish(lineBuf.toString("utf8"));
+          return true;
+        }
+        return false;
+      };
+      // trace:exempt reason=internal-detail
+      const onData = (chunk: Buffer) => {
+        state.stdout = state.stdout.length === 0 ? chunk : Buffer.concat([state.stdout, chunk]);
+        consume();
+      };
+      let writeError: Error | null = null;
+      // trace:exempt reason=internal-detail
+      const onStdinError = (err: Error) => {
+        writeError = err;
+        if (this.rpcProc === proc) {
+          state.exited = true;
+          this.rpcProc = null;
+        }
+        try {
+          proc.kill();
+        } catch {
+          // already gone
+        }
+      };
+      // trace:exempt reason=internal-detail
+      const onError = (err: Error) => {
+        if (this.rpcProc === proc) {
+          state.exited = true;
+          this.rpcProc = null;
+        }
+        fail(new Error(`failed to spawn ${this.bin}: ${err.message}`));
+      };
+      // trace:exempt reason=internal-detail
+      const onClose = () => {
+        state.exited = true;
+        if (this.rpcProc === proc) this.rpcProc = null;
+        const err = state.stderr.toString("utf8").trim();
+        if (err) {
+          fail(new Error(err));
+        } else if (writeError) {
+          fail(new Error(`${this.bin} rpc write failed: ${writeError.message}`));
+        } else {
+          fail(new Error(`${this.bin} rpc exited`));
+        }
+      };
+      stdout.on("data", onData);
+      proc.stdin?.on("error", onStdinError);
+      proc.once("error", onError);
+      proc.once("close", onClose);
+      proc.stdin!.write(frame, (err) => {
+        if (err) {
+          writeError = err;
+          if (this.rpcProc === proc) {
+            state.exited = true;
+            this.rpcProc = null;
           }
-        };
-        // trace:exempt reason=internal-detail
-        const onError = (err: Error) => {
-          cleanup();
-          reject(new Error(`failed to spawn ${this.bin}: ${err.message}`));
-        };
-        // trace:exempt reason=internal-detail
-        const onClose = () => {
-          cleanup();
-          const err = ((proc as unknown as { stderrBuf?: string[] }).stderrBuf ?? []).join("");
-          reject(new Error(err.trim() || `${this.bin} rpc exited`));
-        };
-        // trace:exempt reason=internal-detail
-        const cleanup = () => {
-          stdout.off("data", onData);
-          proc.off("error", onError);
-          proc.off("close", onClose);
-        };
-        stdout.on("data", onData);
-        proc.on("error", onError);
-        proc.on("close", onClose);
-        proc.stdin!.write(frame, (err) => {
-          if (err) {
-            cleanup();
-            reject(new Error(`${this.bin} rpc write failed: ${err.message}`));
+          try {
+            proc.kill();
+          } catch {
+            // already gone
           }
-        });
+          return;
+        }
+        consume();
       });
+      const line = await promise;
       let msg: { id: number; output?: T; error?: string };
       try {
         msg = JSON.parse(line) as typeof msg;
