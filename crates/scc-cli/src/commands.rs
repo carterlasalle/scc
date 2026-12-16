@@ -708,8 +708,8 @@ pub fn cmd_drift(root: &Path, json: bool) -> crate::Result<()> {
 }
 
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-system work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub fn cmd_system(root: &Path, members: &[std::path::PathBuf], json: bool) -> crate::Result<()> {
-    let (members, all) = scc_engine::systems::stitch(root, members).map_err(engine_err)?;
+pub fn cmd_system(_root: &Path, members: &[std::path::PathBuf], json: bool) -> crate::Result<()> {
+    let (members, all) = scc_engine::systems::stitch(members).map_err(engine_err)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
@@ -1306,24 +1306,8 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         Some(dir) => format!("{dir}/install.sh"),
         None => format!("{trimmed}/install.sh"),
     };
-    let script = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "60", &installer_url])
-        .output()
-        .map_err(|e| crate::CliError::Other(format!("update failed to launch curl: {e}")))?;
-    if !script.status.success() {
-        let detail = String::from_utf8_lossy(&script.stderr);
-        let detail = detail.trim();
-        return Err(crate::CliError::Other(format!(
-            "failed to download installer {installer_url}: curl exited with status {}{}",
-            script.status,
-            if detail.is_empty() { String::new() } else { format!(": {detail}") },
-        )));
-    }
-    if script.stdout.is_empty() {
-        return Err(crate::CliError::Other(format!(
-            "failed to download installer {installer_url}: empty script"
-        )));
-    }
+    let script_bytes = download_installer(&installer_url)?;
+    validate_installer_script(&script_bytes, &installer_url)?;
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-s")
         .arg("--")
@@ -1339,7 +1323,7 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         .spawn()
         .map_err(|e| crate::CliError::Other(format!("update failed to launch installer: {e}")))?;
     let write_result = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(&script.stdout),
+        Some(mut stdin) => stdin.write_all(&script_bytes),
         None => Ok(()),
     };
     let status = child
@@ -1350,6 +1334,82 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
     }
     write_result
         .map_err(|e| crate::CliError::Other(format!("failed to feed installer script: {e}")))?;
+    Ok(())
+}
+
+// trace:exempt reason=internal-detail
+const MAX_INSTALLER_BYTES: usize = 1024 * 1024;
+
+/// Download `install.sh` without a shell and with a hard response-size cap.
+// trace:exempt reason=internal-detail
+fn download_installer(url: &str) -> crate::Result<Vec<u8>> {
+    use std::io::Read;
+    let max = MAX_INSTALLER_BYTES.to_string();
+    let mut child = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "60", "--max-filesize", &max, url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| crate::CliError::Other(format!("update failed to launch curl: {e}")))?;
+    let mut bytes = Vec::new();
+    let read_result = match child.stdout.take() {
+        Some(stdout) => stdout
+            .take((MAX_INSTALLER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes),
+        None => Ok(0),
+    };
+    if let Err(e) = read_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(crate::CliError::Other(format!(
+            "failed to read installer from {url}: {e}"
+        )));
+    }
+    if bytes.len() > MAX_INSTALLER_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response exceeds {MAX_INSTALLER_BYTES} bytes"
+        )));
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        crate::CliError::Other(format!("failed to wait for curl {url}: {e}"))
+    })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: curl exited with status {}{}",
+            output.status,
+            if detail.is_empty() { String::new() } else { format!(": {detail}") },
+        )));
+    }
+    Ok(bytes)
+}
+
+// trace:exempt reason=internal-detail
+fn validate_installer_script(bytes: &[u8], url: &str) -> crate::Result<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        crate::CliError::Other(format!(
+            "failed to download installer {url}: response is not UTF-8 shell script"
+        ))
+    })?;
+    if text.trim().is_empty() {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: empty script"
+        )));
+    }
+    let first_line = text.lines().next().unwrap_or("");
+    if !first_line.starts_with("#!") || !first_line.to_ascii_lowercase().contains("sh") {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response is not a shell installer script"
+        )));
+    }
+    if !text.to_ascii_lowercase().contains("scc") {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response does not look like the SCC installer"
+        )));
+    }
     Ok(())
 }
 

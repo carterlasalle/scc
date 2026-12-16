@@ -363,7 +363,7 @@ fn context_parity_across_cli_http_mcp() {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -567,7 +567,7 @@ fn http_daemon_endpoints() {
 
     let get = |path: &str| -> (u16, String) {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
         let mut buf = String::new();
         use std::io::Read;
         stream.read_to_string(&mut buf).unwrap();
@@ -584,7 +584,7 @@ fn http_daemon_endpoints() {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -656,31 +656,31 @@ fn http_daemon_endpoints() {
     // non-JSON POSTs, and state-mutating generic operations are rejected.
     let (s, _) = raw("GET /healthz HTTP/1.1\r\nHost: evil.example\r\n", "");
     assert_eq!(s, 403);
+    let (s, _) = raw("GET /healthz HTTP/1.1\r\nHost: localhost\r\n", "");
+    assert_eq!(s, 403);
+    let valid_host = format!("Host: {addr}");
     let (s, _) = raw(
-        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n",
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n"),
         r#"{"goal":"transcript"}"#,
     );
     assert_eq!(s, 403);
     let (s, _) = raw(
-        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n"),
         r#"{"goal":"transcript"}"#,
     );
     assert_eq!(s, 403);
     let (s, _) = raw(
-        "POST /v1/context/task HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n",
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nContent-Type: text/plain\r\n"),
         r#"{"goal":"transcript"}"#,
     );
     assert_eq!(s, 415);
-    let (s, _) = raw(
-        "POST /v1/operations/lessons.add HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n",
-        r#"{"text":"csrf-write"}"#,
-    );
-    assert_eq!(s, 403);
-    let (s, _) = raw(
-        "POST /v1/operations/plugins.enable HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n",
-        r#"{"id":"acme"}"#,
-    );
-    assert_eq!(s, 403);
+    for op in ["lessons.add", "plugins.enable", "checkpoint.save", "surface.build"] {
+        let (s, _) = raw(
+            &format!("POST /v1/operations/{op} HTTP/1.1\r\n{valid_host}\r\nContent-Type: application/json\r\n"),
+            r#"{}"#,
+        );
+        assert_eq!(s, 403, "operation {op} must be blocked over HTTP");
+    }
     assert!(
         !workdir(repo.path()).join(".scc/lessons.jsonl").exists(),
         "rejected mutation must not write state"

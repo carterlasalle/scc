@@ -16,7 +16,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
-// trace:v1 id=test.scc-engine-operations.path-containment verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained,impl.scc-engine-systems.stitch-contained
+// trace:v1 id=test.scc-engine-operations.path-containment verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained,impl.scc-engine-systems.stitch-contained,impl.scc-engine-workspace.open-contained-file
 fn imports_and_stitch_reject_paths_outside_repository_root() {
     let (_dir, root) = fixture();
     let outside = tempfile::TempDir::new().unwrap();
@@ -49,13 +49,60 @@ fn imports_and_stitch_reject_paths_outside_repository_root() {
     std::fs::write(&inside_file, "{\"id\":\"l1\",\"text\":\"inside\"}\n").unwrap();
     let ok = scc_engine::invoke(&root, "import.hindsight", json!({"file": "lessons.jsonl"})).unwrap();
     assert_eq!(ok["symbols"], json!(1), "{ok}");
+    let repo_id = scc_engine::workspace::open_store(&root).unwrap().repo_id;
     let ok = scc_engine::invoke(
         &root,
         "system.stitch",
         json!({"members": [root.to_string_lossy()]}),
     )
     .unwrap();
-    assert!(ok.get("members").is_some(), "{ok}");
+    let members = ok["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("system.stitch members missing: {ok}"));
+    assert!(
+        members.iter().any(|m| m.as_str() == Some(repo_id.as_str())),
+        "in-root member {repo_id} missing from stitch result: {ok}"
+    );
+
+    // The explicit CLI/engine helper still stitches separately indexed
+    // checkouts outside the current repository root.
+    std::fs::write(outside.path().join("main.py"), "def other():\n    return 1\n").unwrap();
+    scc_engine::index::full(outside.path(), &scc_indexer::Config::default()).unwrap();
+    let outside_repo_id = scc_engine::workspace::open_store(outside.path()).unwrap().repo_id;
+    let (stitched, _) =
+        scc_engine::systems::stitch(&[outside.path().to_path_buf()]).unwrap();
+    assert_eq!(stitched.len(), 1, "separate checkout must stitch");
+    assert_eq!(stitched[0].repo_id, outside_repo_id);
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-operations.import-provenance verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained
+fn relative_import_provenance_stays_repo_relative() {
+    let (_dir, root) = fixture();
+    let nested = root.join("imports");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(
+        nested.join("index.scip"),
+        r#"{"documents":[{"relative_path":"a.py","symbols":[],"occurrences":[]}]}"#,
+    )
+    .unwrap();
+    let out = scc_engine::invoke(&root, "import.scip", json!({"file": "imports/index.scip"})).unwrap();
+    assert_eq!(out["symbols"], json!(0), "{out}");
+    let store = scc_engine::workspace::open_store(&root).unwrap();
+    let sources: Vec<String> = store
+        .all_entities()
+        .unwrap()
+        .iter()
+        .flat_map(|e| store.entity_sources(&e.id).unwrap_or_default())
+        .collect();
+    assert!(
+        sources.iter().any(|s| s == "imports/index.scip"),
+        "relative provenance expected, got {sources:?}"
+    );
+    assert!(
+        sources.iter().all(|s| !std::path::Path::new(s).is_absolute()),
+        "absolute checkout path leaked into provenance: {sources:?}"
+    );
 }
 
 #[test]

@@ -64,6 +64,151 @@ pub fn contained_path(root: &Path, path: &Path) -> crate::Result<PathBuf> {
 }
 
 // trace:exempt reason=internal-detail
+fn escape_error(path: &Path, root: &Path) -> crate::EngineError {
+    crate::EngineError::Other(format!(
+        "path '{}' escapes repository root '{}'",
+        path.display(),
+        root.display()
+    ))
+}
+
+/// Open a caller-supplied file strictly beneath `root` and return its open
+/// handle plus normalized repository-relative provenance path. The file is
+/// canonicalized for containment, then reopened from the canonical root
+/// component-by-component without following symlinks on Unix so a symlink
+/// swap between validation and read cannot escape the repository.
+// trace:v1 id=impl.scc-engine-workspace.open-contained-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn open_contained_file(root: &Path, path: &Path) -> crate::Result<(std::fs::File, String)> {
+    if path.as_os_str().is_empty() {
+        return Err(crate::EngineError::Other("path is empty".into()));
+    }
+    let root_canon = root.canonicalize().map_err(|e| {
+        crate::EngineError::Other(format!(
+            "cannot canonicalize repository root {}: {e}",
+            root.display()
+        ))
+    })?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root_canon.join(path)
+    };
+    let canonical = candidate.canonicalize().map_err(|e| {
+        crate::EngineError::Other(format!("cannot resolve path {}: {e}", candidate.display()))
+    })?;
+    if !canonical.starts_with(&root_canon) {
+        return Err(escape_error(path, root));
+    }
+    let rel = canonical.strip_prefix(&root_canon).map_err(|_| escape_error(path, root))?;
+    let relative = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if relative.is_empty() {
+        return Err(crate::EngineError::Other(format!(
+            "path '{}' is not a file inside repository root '{}'",
+            path.display(),
+            root.display()
+        )));
+    }
+    let file = open_beneath(&root_canon, rel, path, root)?;
+    Ok((file, relative))
+}
+
+#[cfg(unix)]
+// trace:exempt reason=internal-detail
+fn open_beneath(
+    root_canon: &Path,
+    rel: &Path,
+    original: &Path,
+    root: &Path,
+) -> crate::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if rel.as_os_str().is_empty() {
+        return Err(crate::EngineError::Other("path is empty".into()));
+    }
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root_canon)
+        .map_err(|e| {
+            crate::EngineError::Other(format!(
+                "cannot open repository root {}: {e}",
+                root_canon.display()
+            ))
+        })?;
+    let components: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(crate::EngineError::Other(format!(
+            "path '{}' is not a file inside repository root '{}'",
+            original.display(),
+            root.display()
+        )));
+    }
+    let last = components.len() - 1;
+    let mut final_file = None;
+    for (index, component) in components.iter().enumerate() {
+        let name = CString::new(component.as_bytes()).map_err(|_| {
+            crate::EngineError::Other(format!(
+                "path '{}' contains an invalid component",
+                original.display()
+            ))
+        })?;
+        let is_last = index == last;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if is_last { 0 } else { libc::O_DIRECTORY };
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(escape_error(original, root));
+            }
+            return Err(crate::EngineError::Other(format!(
+                "cannot resolve path '{}': {err}",
+                original.display()
+            )));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if is_last {
+            final_file = Some(file);
+        } else {
+            dir = file;
+        }
+    }
+    final_file.ok_or_else(|| {
+        crate::EngineError::Other(format!("cannot resolve path '{}'", original.display()))
+    })
+}
+
+#[cfg(not(unix))]
+// trace:exempt reason=internal-detail
+fn open_beneath(
+    root_canon: &Path,
+    rel: &Path,
+    _original: &Path,
+    _root: &Path,
+) -> crate::Result<std::fs::File> {
+    std::fs::File::open(root_canon.join(rel))
+        .map_err(|e| crate::EngineError::Other(format!("cannot open contained path: {e}")))
+}
+
+// trace:exempt reason=internal-detail
 pub fn db_path(root: &Path) -> PathBuf {
     state_dir(root).join(DB_FILE)
 }

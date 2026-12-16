@@ -78,10 +78,15 @@ fn classify_column(name: &str) -> Col {
 /// Import a CBM graph snapshot (plain SQLite or `.zst`).
 pub fn import_cbm(store: &Store, path: &Path) -> Result<CbmReport, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cbm: {e}"))?;
+    import_cbm_bytes(store, &raw)
+}
+
+/// CBM import from already-read bytes.
+pub fn import_cbm_bytes(store: &Store, raw: &[u8]) -> Result<CbmReport, String> {
     let sqlite_bytes = if raw.len() >= 4 && &raw[..4] == b"(\xb5/\xfd" {
-        zstd_decode(&raw)?
+        zstd_decode(raw)?
     } else {
-        raw
+        raw.to_vec()
     };
 
     let tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;

@@ -1626,6 +1626,7 @@ name = "scc-engine"
 version = "0.2.12"
 dependencies = [
  "blake3",
+ "libc",
  "scc-api",
  "scc-context",
  "scc-core",

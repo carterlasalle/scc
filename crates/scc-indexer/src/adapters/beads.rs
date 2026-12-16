@@ -120,7 +120,12 @@ fn parse_records(text: &str) -> Vec<BeadIssue> {
 /// capture).
 pub fn import_beads(store: &Store, path: &std::path::Path) -> Result<BeadsReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("beads: {e}"))?;
-    let issues = parse_records(&text);
+    import_beads_text(store, &text)
+}
+
+/// Beads import from already-read text.
+pub fn import_beads_text(store: &Store, text: &str) -> Result<BeadsReport, String> {
+    let issues = parse_records(text);
     let mut report = BeadsReport {
         tasks: issues.len(),
         ..Default::default()

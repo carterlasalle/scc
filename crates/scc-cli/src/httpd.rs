@@ -4,9 +4,9 @@
 //!
 //! Security: binds to 127.0.0.1 by default (config.security.listen),
 //! validates Host/Origin/Sec-Fetch-Site, requires application/json on POST,
-//! and rejects generic ModelMutation/ExternalMutation operations. All
-//! endpoints are repository read-only except `/v1/index` and
-//! `/v1/runtime/traces` (documented mutation class).
+//! and rejects non-read generic operations. All endpoints are repository
+//! read-only except `/v1/index` and `/v1/runtime/traces` (documented
+//! mutation class).
 
 use scc_store::Store;
 use std::io::Read;
@@ -118,11 +118,11 @@ fn handle_request(
 fn validate_request(request: &tiny_http::Request, addr: &str) -> Result<(), (u16, String)> {
     let host = header_value(request, "host")
         .ok_or_else(|| (400, "missing Host header".to_string()))?;
-    if !host_allowed(&host, addr) {
+    if !host_allowed(host, addr) {
         return Err((403, format!("Host '{host}' is not allowed")));
     }
     if let Some(origin) = header_value(request, "origin") {
-        if !origin_allowed(&origin, addr) {
+        if !origin_allowed(origin, addr) {
             return Err((
                 403,
                 format!("cross-origin request rejected (Origin: {origin})"),
@@ -140,7 +140,7 @@ fn validate_request(request: &tiny_http::Request, addr: &str) -> Result<(), (u16
     }
     if request.method() == &tiny_http::Method::Post
         && !header_value(request, "content-type")
-            .map(|ct| is_json_content_type(&ct))
+            .map(is_json_content_type)
             .unwrap_or(false)
     {
         return Err((
@@ -227,7 +227,7 @@ fn host_matches(req_host: &str, bound_host: &str) -> bool {
         return host_is_loopback(req_host);
     }
     if matches!(bound_host, "0.0.0.0" | "::") {
-        return req_host == "localhost" || req_host.parse::<IpAddr>().is_ok();
+        return host_is_loopback(req_host);
     }
     false
 }
@@ -240,10 +240,10 @@ fn host_allowed(host_header: &str, addr: &str) -> bool {
     let Some((bound_host, bound_port)) = split_authority(addr) else {
         return false;
     };
-    if let Some(port) = req_port {
-        if Some(port) != bound_port {
-            return false;
-        }
+    let req_port = req_port.unwrap_or(80);
+    let bound_port = bound_port.unwrap_or(80);
+    if req_port != bound_port {
+        return false;
     }
     host_matches(&req_host, &bound_host)
 }
@@ -484,15 +484,11 @@ fn route(
                 Some(d) => d,
                 None => return json_err(404, format!("unknown operation '{id}' (see GET /v1/operations)")),
             };
-            if matches!(
-                desc.mutation,
-                scc_engine::ops::MutationClass::ModelMutation
-                    | scc_engine::ops::MutationClass::ExternalMutation
-            ) {
+            if desc.mutation != scc_engine::ops::MutationClass::Read {
                 return json_err(
                     403,
                     format!(
-                        "operation '{id}' mutates state and is not allowed over the unauthenticated HTTP daemon; use the CLI"
+                        "operation '{id}' mutates state or session state and is not allowed over the unauthenticated HTTP daemon; use the CLI"
                     ),
                 );
             }
@@ -680,10 +676,14 @@ mod tests {
         let addr = "127.0.0.1:7777";
         assert!(host_allowed("127.0.0.1:7777", addr));
         assert!(host_allowed("localhost:7777", addr));
-        assert!(host_allowed("localhost", addr));
+        assert!(!host_allowed("localhost", addr));
         assert!(!host_allowed("evil.example", addr));
         assert!(!host_allowed("127.0.0.1:9999", addr));
         assert!(!host_allowed("localhost@evil.example:7777", addr));
+        assert!(host_allowed("localhost", "127.0.0.1:80"));
+        assert!(host_allowed("localhost:7777", "0.0.0.0:7777"));
+        assert!(!host_allowed("192.168.1.10:7777", "0.0.0.0:7777"));
+        assert!(!host_allowed("evil.example:7777", "0.0.0.0:7777"));
         assert!(origin_allowed("http://localhost:7777", addr));
         assert!(origin_allowed("http://127.0.0.1:7777", addr));
         assert!(!origin_allowed("http://evil.example", addr));

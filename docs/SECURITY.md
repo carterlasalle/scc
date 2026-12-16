@@ -55,10 +55,11 @@ Loopback only in local mode. The daemon (`scc serve`) refuses non-loopback
 binds unless `SCC_ALLOW_REMOTE_LISTEN=1` is set — and even then the service
 is UNAUTHENTICATED (no TLS/auth yet): bind 127.0.0.1 for local use, and treat
 any LAN bind as trusted-network-only. Requests must carry an allowed loopback
-Host header, must not carry a cross-site Origin/Sec-Fetch-Site, POST bodies
-must be `application/json`, and generic HTTP operation dispatch rejects
-model-mutating and external-mutating operations. Remote mode with
-TLS/auth/project scoping is future work, not a current control.
+Host header with the bound port (wildcard binds still accept loopback Hosts
+only), must not carry a cross-site Origin/Sec-Fetch-Site, POST bodies must be
+`application/json`, and generic HTTP operation dispatch rejects all non-read
+operations. Remote mode with TLS/auth/project scoping is future work, not a
+current control.
 
 ## 8. Remote models
 

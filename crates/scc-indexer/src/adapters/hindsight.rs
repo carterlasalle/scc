@@ -44,7 +44,12 @@ impl Lesson {
 /// JSON array. Stored as entities kind=lesson with INFERRED provenance.
 pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<HindsightReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("hindsight: {e}"))?;
-    let lessons = parse_lessons(&text);
+    import_hindsight_text(store, &text)
+}
+
+/// Hindsight import from already-read text.
+pub fn import_hindsight_text(store: &Store, text: &str) -> Result<HindsightReport, String> {
+    let lessons = parse_lessons(text);
     let mut report = HindsightReport {
         lessons: lessons.len(),
         ..Default::default()

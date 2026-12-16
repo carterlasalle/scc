@@ -57,6 +57,34 @@ fn update_rejects_shell_metacharacters_in_version() {
 }
 
 #[test]
+// trace:v1 id=test.scc-cli-update-invalid-installer verifies=REQ-SI-503JSBGP exercises=impl.scc-cli-update
+fn update_rejects_blank_or_non_script_installer() {
+    for (label, body) in [
+        ("whitespace", "   \n\t\n".as_bytes()),
+        ("html", b"<html><body>not an installer</body></html>"),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rel = dir.path().join("releases").join("download").join("v9.9.9");
+        std::fs::create_dir_all(&rel).unwrap();
+        let mut f = std::fs::File::create(rel.join("install.sh")).unwrap();
+        f.write_all(body).unwrap();
+        let base = format!("file://{}", dir.path().join("releases").join("download").display());
+        let out = std::process::Command::new(common::scc())
+            .args(["update", "--version", "9.9.9", "--dry-run"])
+            .current_dir(dir.path())
+            .env("SCC_DOWNLOAD_BASE", &base)
+            .output()
+            .expect("scc binary runs");
+        assert!(
+            !out.status.success(),
+            "{label} installer must fail; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 // trace:v1 id=test.scc-cli-update-curl-failure verifies=REQ-SI-503JSBGP exercises=impl.scc-cli-update
 fn update_fails_when_installer_download_fails() {
     let dir = tempfile::TempDir::new().unwrap();

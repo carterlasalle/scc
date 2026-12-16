@@ -24,6 +24,7 @@ impl EmbedConfig {
     /// permission. Malformed URLs, non-http(s) schemes, userinfo, wildcard
     /// bind addresses, and non-loopback hosts all classify as remote so the
     /// policy fails closed.
+    // trace:v1 id=impl.scc-indexer-embed.remote-policy work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn is_remote(&self) -> bool {
         let Ok(parsed) = Url::parse(&self.base_url) else {
             return true;
@@ -88,6 +89,7 @@ impl EmbedConfig {
 
 /// Build a POST request with no automatic redirect following: a 3xx must
 /// never re-send repository text or the Bearer token to another host.
+// trace:v1 id=impl.scc-indexer-embed.no-redirect work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn post_no_redirect(url: &str) -> ureq::Request {
     ureq::AgentBuilder::new()
         .redirects(0)
@@ -97,6 +99,7 @@ fn post_no_redirect(url: &str) -> ureq::Request {
 }
 
 /// Embed one or more texts via POST {base}/embeddings (OpenAI shape).
+// trace:v1 id=impl.scc-indexer-embed.embed-texts work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn embed_texts(cfg: &EmbedConfig, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
@@ -135,6 +138,7 @@ pub fn embed_texts(cfg: &EmbedConfig, texts: &[&str]) -> Result<Vec<Vec<f32>>, S
 /// Rerank documents against a query via POST {base}/rerank (Cohere/Jina
 /// shape). Returns relevance scores aligned with `documents`. Any failure
 /// returns Err — callers treat that as "no reranking".
+// trace:v1 id=impl.scc-indexer-embed.rerank work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn rerank(
     cfg: &EmbedConfig,
     query: &str,
@@ -392,6 +396,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc-indexer-embed.no-redirects verifies=REQ-SI-503JSBGP exercises=impl.scc-indexer-embed.no-redirect
     fn embed_texts_does_not_follow_redirects() {
         let target = TcpListener::bind("127.0.0.1:0").unwrap();
         target.set_nonblocking(true).unwrap();
