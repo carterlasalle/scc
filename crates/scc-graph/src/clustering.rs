@@ -1419,8 +1419,7 @@ fn service_fallback_name(members: &[usize], comps: &[scc_core::Entity]) -> Strin
     let segs: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').collect()).collect();
     let mut common: Vec<&str> = Vec::new();
     if let Some(first) = segs.first() {
-        'outer: for k in 0..first.len() {
-            let seg = first[k];
+        'outer: for (k, &seg) in first.iter().enumerate() {
             for other in segs.iter().skip(1) {
                 if other.get(k) != Some(&seg) {
                     break 'outer;
@@ -1440,7 +1439,7 @@ fn service_fallback_name(members: &[usize], comps: &[scc_core::Entity]) -> Strin
     }
     let mut best: Option<(&str, usize)> = None;
     for (seg, count) in counts {
-        if best.map_or(true, |(bseg, bcount)| {
+        if best.is_none_or(|(bseg, bcount)| {
             count > bcount || (count == bcount && seg < bseg)
         }) {
             best = Some((seg, count));
