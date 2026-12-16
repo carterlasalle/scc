@@ -15,12 +15,26 @@ pub fn invoke(
 ) -> crate::Result<Value> {
     let store = crate::workspace::open_store(root)?;
     let config = crate::workspace::load_config(root)?;
-    let stale = crate::workspace::stale_paths(&store)?;
-    let engine = crate::workspace::open_engine(&store, &config, stale)?;
+    invoke_with(root, &store, &config, operation, input)
+}
+
+/// Same dispatch as [`invoke`], but over an already-open store/config.
+/// The owned [`crate::SccEngine`] facade uses this so its handle actually
+/// reads the model it opened.
+// trace:exempt reason=internal-detail
+pub(crate) fn invoke_with(
+    root: &std::path::Path,
+    store: &scc_store::Store,
+    config: &scc_indexer::Config,
+    operation: &str,
+    input: Value,
+) -> crate::Result<Value> {
+    let stale = crate::workspace::stale_paths(store)?;
+    let engine = crate::workspace::open_engine(store, config, stale)?;
     let ctx = engine.context();
     let out = match operation {
         "workspace.status" => {
-            let s = status_value(&store)?;
+            let s = status_value(store)?;
             serde_json::to_value(&s)?
         }
         "workspace.languages" => Value::String(scc_core::support_matrix_markdown()),
@@ -55,7 +69,7 @@ pub fn invoke(
             // under provenance headers, appended by the engine so every
             // transport delivers them. Skips are recorded inline (startup
             // has no warnings channel); symbol visibility unaffected.
-            let (sections, notes) = crate::plugins::startup_sections(root, &config);
+            let (sections, notes) = crate::plugins::startup_sections(root, config)?;
             let mut text = text;
             text.push_str(&sections);
             for n in notes {
@@ -71,21 +85,21 @@ pub fn invoke(
         }
         "context.task" => {
             let req: scc_api::TaskContextRequest = serde_json::from_value(input)?;
-            let (scorer, reranker) = crate::inference::rankers(&store, &config, &req.goal);
+            let (scorer, reranker) = crate::inference::rankers(store, config, &req.goal);
             let scorer_trait: Option<&dyn scc_context::rank::SemanticScorer> =
                 scorer.as_ref().map(|s| s as &dyn scc_context::rank::SemanticScorer);
             let reranker_trait: Option<&dyn scc_context::rank::Reranker> =
                 reranker.as_ref().map(|r| r as &dyn scc_context::rank::Reranker);
-            serde_json::to_value(crate::task::build_task_context(&engine, &config, root, &req, scorer_trait, reranker_trait)?)?
+            serde_json::to_value(crate::task::build_task_context(&engine, config, root, &req, scorer_trait, reranker_trait)?)?
         }
         "context.task_pack" => {
             let req: scc_api::TaskContextRequest = serde_json::from_value(input)?;
-            let (scorer, reranker) = crate::inference::rankers(&store, &config, &req.goal);
+            let (scorer, reranker) = crate::inference::rankers(store, config, &req.goal);
             let scorer_trait: Option<&dyn scc_context::rank::SemanticScorer> =
                 scorer.as_ref().map(|s| s as &dyn scc_context::rank::SemanticScorer);
             let reranker_trait: Option<&dyn scc_context::rank::Reranker> =
                 reranker.as_ref().map(|r| r as &dyn scc_context::rank::Reranker);
-            serde_json::to_value(crate::task::build_enriched_task_pack(&engine, &config, root, &req, scorer_trait, reranker_trait)?)?
+            serde_json::to_value(crate::task::build_enriched_task_pack(&engine, config, root, &req, scorer_trait, reranker_trait)?)?
         }
         "context.task_delta" => {
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
@@ -94,7 +108,7 @@ pub fn invoke(
             // deltas. record_visibility=false skips the ledger write;
             // default true preserves current CLI behavior.
             let record = input.get("record_visibility").and_then(|v| v.as_bool()).unwrap_or(true);
-            let (scorer, _) = crate::inference::rankers(&store, &config, goal);
+            let (scorer, _) = crate::inference::rankers(store, config, goal);
             let semantic: Option<&dyn scc_context::rank::SemanticScorer> =
                 scorer.as_ref().map(|s| s as &dyn scc_context::rank::SemanticScorer);
             let (delta, ids) = ctx.task_delta(goal, budget, semantic)?;
@@ -115,20 +129,20 @@ pub fn invoke(
             // no ledger: same derivation the CLI uses with --cmd omitted.
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
             let budget = input.get("budget").and_then(|v| v.as_u64()).map(|b| b as usize);
-            let (scorer, reranker) = crate::inference::rankers(&store, &config, goal);
+            let (scorer, reranker) = crate::inference::rankers(store, config, goal);
             let scorer_trait: Option<&dyn scc_context::rank::SemanticScorer> =
                 scorer.as_ref().map(|s| s as &dyn scc_context::rank::SemanticScorer);
             let reranker_trait: Option<&dyn scc_context::rank::Reranker> =
                 reranker.as_ref().map(|r| r as &dyn scc_context::rank::Reranker);
-            let pack = crate::task::build_enriched_task_pack(&engine, &config, root, &scc_api::TaskContextRequest { goal: goal.into(), files: vec![], symbols: vec![], budget, hook: false, record_visibility: true }, scorer_trait, reranker_trait)?;
+            let pack = crate::task::build_enriched_task_pack(&engine, config, root, &scc_api::TaskContextRequest { goal: goal.into(), files: vec![], symbols: vec![], budget, hook: false, record_visibility: true }, scorer_trait, reranker_trait)?;
             serde_json::to_value(pack)?
         }
         "context.component" | "context.flow" | "context.impact" | "context.verify" | "context.structural" | "source.structural" | "surface.build" | "surface.compile" | "surface.global" | "surface.task" | "surface.render" => {
-            invoke_context(&ctx, &store, &config, operation, input)?
+            invoke_context(&ctx, store, config, operation, input)?
         }
         "graph.query" => {
             let req: scc_api::QueryRequest = serde_json::from_value(input)?;
-            let hit = crate::graph::query(&store, &req)?;
+            let hit = crate::graph::query(store, &req)?;
             serde_json::json!({
                 "entities": hit.entities,
                 "symbols": hit.symbols.iter().map(|(n, s, k, f, l)| serde_json::json!({"name": n, "signature": s, "kind": k, "file": f, "line": l})).collect::<Vec<_>>(),
@@ -140,13 +154,13 @@ pub fn invoke(
             let (entities, relationships) = crate::graph::traverse(&cc, &req)?;
             serde_json::json!({"entities": entities, "relationships": relationships, "trusted_only": req.trusted_only})
         }
-        "graph.entities" | "architecture.components" => serde_json::to_value(crate::graph::components(&store)?)?,
-        "graph.flows" | "architecture.flows" => serde_json::to_value(crate::graph::flows(&store)?)?,
+        "graph.entities" | "architecture.components" => serde_json::to_value(crate::graph::components(store)?)?,
+        "graph.flows" | "architecture.flows" => serde_json::to_value(crate::graph::flows(store)?)?,
         "graph.relationships" => {
             let subject = input.get("subject").and_then(|v| v.as_str());
             let predicate = input.get("predicate").and_then(|v| v.as_str());
             let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-            serde_json::to_value(crate::graph::relationships(&store, subject, predicate, limit)?)?
+            serde_json::to_value(crate::graph::relationships(store, subject, predicate, limit)?)?
         }
         "graph.search" => {
             let q = input.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -188,17 +202,20 @@ pub fn invoke(
                 None => serde_json::json!({"error": format!("unknown integration '{name}'")}),
             }
         }
-        "index.full" => serde_json::to_value(crate::index::full(root, &config)?)?,
+        "index.full" => serde_json::to_value(crate::index::full(root, config)?)?,
         "index.refresh" | "index.paths" => {
             let req: scc_api::IndexPathsRequest = serde_json::from_value(input)?;
-            serde_json::to_value(crate::index::refresh_paths(root, &config, &req.paths)?)?
+            serde_json::to_value(crate::index::refresh_paths(root, config, &req.paths)?)?
         }
-        "history.revisions" | "history.list" => serde_json::to_value(crate::history::revisions(&store)?)?,
+        "history.revisions" | "history.list" => serde_json::to_value(crate::history::revisions(store)?)?,
         "history.diff" => {
             let req: scc_api::DiffRequest = serde_json::from_value(input)?;
-            serde_json::to_value(crate::history::diff(&store, req.from, req.to)?)?
+            serde_json::to_value(crate::history::diff(store, req.from, req.to)?)?
         }
-        "model.get" | "model.components" | "model.flows" | "model.invariants" => serde_json::to_value(crate::exports::model_get(&store)?)?,
+        "model.get" => serde_json::to_value(crate::exports::model_get(store)?)?,
+        "model.components" => serde_json::to_value(crate::graph::components(store)?)?,
+        "model.flows" => serde_json::to_value(crate::graph::flows(store)?)?,
+        "model.invariants" => serde_json::to_value(crate::misc::check_invariants(store)?)?,
         "context.external_docs" | "context.docs" => {
             let dep = input.get("dependency").and_then(|v| v.as_str()).unwrap_or("");
             Value::String(crate::state::external_docs(root, dep)?)
@@ -206,17 +223,17 @@ pub fn invoke(
         "embeddings.build" => crate::state::embeddings_build(root)?,
         "embeddings.get" => {
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            crate::state::embeddings_get(&store, id)?
+            crate::state::embeddings_get(store, id)?
         }
-        "embeddings.status" => crate::state::embeddings_status(&store)?,
+        "embeddings.status" => crate::state::embeddings_status(store)?,
         "export.system_ir" => {
             let req: scc_api::ExportRequest = serde_json::from_value(input).unwrap_or(scc_api::ExportRequest { format: "system-ir.json".into() });
-            export_value(&store, root, &req.format)?
+            export_value(store, root, &req.format)?
         }
-        "export.system_ir_jsonl" => export_value(&store, root, "system-ir.jsonl")?,
-        "export.ccg" => export_value(&store, root, "ccg")?,
-        "export.flow_graphs" => export_value(&store, root, "flow-graphs.json")?,
-        "export.snap" | "export.capsule" => export_value(&store, root, "capsule.md")?,
+        "export.system_ir_jsonl" => export_value(store, root, "system-ir.jsonl")?,
+        "export.ccg" => export_value(store, root, "ccg")?,
+        "export.flow_graphs" => export_value(store, root, "flow-graphs.json")?,
+        "export.snap" | "export.capsule" => export_value(store, root, "capsule.md")?,
         "operations.list" => {
             serde_json::json!({"operations": crate::ops::ids(), "api_version": scc_api::API_VERSION})
         }
@@ -249,20 +266,20 @@ pub fn invoke(
         "workspace.state_path" => Value::String(crate::workspace::state_dir(root).to_string_lossy().into()),
         "workspace.scan" => {
             let path = input.get("path").and_then(|v| v.as_str());
-            serde_json::to_value(crate::status::scan(root, &config, path)?)?
+            serde_json::to_value(crate::status::scan(root, config, path)?)?
         }
-        "workspace.session" => serde_json::to_value(crate::workspace::open_session(&store, &config)?)?,
+        "workspace.session" => serde_json::to_value(crate::workspace::open_session(store, config)?)?,
         "workspace.session_check" => {
             let session: crate::workspace::Session = serde_json::from_value(input.get("session").cloned().unwrap_or(serde_json::Value::Null))?;
-            serde_json::json!({"current": crate::workspace::session_is_current(&store, &config, &session)?})
+            serde_json::json!({"current": crate::workspace::session_is_current(store, config, &session)?})
         }
         "index.status" => {
-            let s = status_value(&store)?;
+            let s = status_value(store)?;
             serde_json::to_value(&s)?
         }
         "resolution.run" => serde_json::to_value(crate::index::resolve_and_recompile(root)?)?,
         "graph.recompile" => {
-            let r = crate::index::recompile_with_signals(root, &config, &store)?;
+            let r = crate::index::recompile_with_signals(root, config, store)?;
             serde_json::json!({
                 "components": r.components,
                 "flows": r.flows,
@@ -292,24 +309,24 @@ pub fn invoke(
                 }
             }
         }
-        "architecture.drift" | "model.drift" => serde_json::to_value(crate::misc::drift(&store)?)?,
+        "architecture.drift" | "model.drift" => serde_json::to_value(crate::misc::drift(store)?)?,
         "architecture.cochange" => {
             let min = input.get("min_commits").and_then(|v| v.as_u64()).unwrap_or(2) as u32;
             let (pairs, enriched) = crate::misc::cochange(root, min)?;
             serde_json::json!({"pairs": pairs, "enriched": enriched})
         }
-        "integrity.invariants" | "architecture.invariants" => serde_json::to_value(crate::misc::check_invariants(&store)?)?,
+        "integrity.invariants" | "architecture.invariants" => serde_json::to_value(crate::misc::check_invariants(store)?)?,
         "integrity.ci" => {
             let max = input.get("max_severity").and_then(|v| v.as_str()).unwrap_or("medium");
-            let violations = crate::misc::check_invariants(&store)?;
-            let (ok, lines) = crate::misc::ci_check(&store, &violations, max)?;
+            let violations = crate::misc::check_invariants(store)?;
+            let (ok, lines) = crate::misc::ci_check(store, &violations, max)?;
             serde_json::json!({"ok": ok, "lines": lines})
         }
         "integrations.list" | "integration.list" => serde_json::to_value(crate::integrations::list(root)?)?,
         "integrations.doctor" | "integration.doctor" => {
             let deep = input.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
             let network = input.get("network").and_then(|v| v.as_bool()).unwrap_or(false);
-            serde_json::to_value(crate::integrations::doctor_report(&store, &config, root, deep, network)?)?
+            serde_json::to_value(crate::integrations::doctor_report(store, config, root, deep, network)?)?
         }
         "lessons.add" => {
             let text = input.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -325,7 +342,7 @@ pub fn invoke(
             // Plugin viewer panels (§124 item 32): structured data the CLI
             // renders into viewer pages — same provenance pattern as the
             // other contribution points, one seam every transport inherits.
-            let (panels, notes) = crate::plugins::viewer_panels(root, &config);
+            let (panels, notes) = crate::plugins::viewer_panels(root, config)?;
             serde_json::json!({"panels": panels, "skipped": notes})
         }
         "viewer.snapshot" => {
@@ -340,11 +357,11 @@ pub fn invoke(
         }
         "snapshot.get" => {
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            serde_json::to_value(crate::snapshots::get(&store, id)?)?
+            serde_json::to_value(crate::snapshots::get(store, id)?)?
         }
         "snapshot.diff" => {
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            serde_json::to_value(crate::snapshots::diff(&store, id)?)?
+            serde_json::to_value(crate::snapshots::diff(store, id)?)?
         }
         "checkpoint.save" => serde_json::to_value(crate::checkpoint::capture(root)?)?,
         "checkpoint.load" => serde_json::to_value(crate::checkpoint::load(root)?)?,
@@ -369,10 +386,26 @@ pub fn invoke(
         }
         _ if operation.starts_with("import.") => {
             // Plugin evidence providers (spec §31): `import.<plugin-id>`
-            // commits the plugin's batch through validate+commit.
+            // commits the plugin's batch through validate+commit. The
+            // literal pattern descriptor `import.plugin` takes the id in
+            // the input body (`{"plugin": "...", "file": "..."}`) instead
+            // of looking up a plugin named "plugin".
             let format = operation.trim_start_matches("import.");
             let file = input.get("file").and_then(|v| v.as_str()).unwrap_or("");
-            let r = crate::state::import_evidence(root, format, file)?;
+            let plugin_id = if format == "plugin" {
+                input
+                    .get("plugin")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        crate::EngineError::Other(
+                            "import.plugin requires a `plugin` id (or call import.<plugin-id>)".into(),
+                        )
+                    })?
+            } else {
+                format
+            };
+            let r = crate::state::import_evidence(root, plugin_id, file)?;
             serde_json::json!({
                 "symbols": r.symbols,
                 "calls": r.calls,
@@ -382,7 +415,7 @@ pub fn invoke(
         }
         "export.diagram" | "diagram.render" => {
             let format = input.get("format").and_then(|v| v.as_str()).unwrap_or("mermaid");
-            crate::exports::diagram(&store, format)?
+            crate::exports::diagram(store, format)?
         }
         "index.watch" => {
             return Err(crate::EngineError::Other("index.watch is a streaming filesystem watch, not a request/response operation; run `scc watch`".into()));
@@ -404,24 +437,23 @@ pub fn invoke(
         "ranking.symbols" | "surface.rank" => {
             let req: scc_api::RankRequest = serde_json::from_value(input)?;
             let ranker = engine.ranking();
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, req.goal.as_deref().unwrap_or(""));
-            let out = ranker.symbols_with_hooks(&req, &hooks)?;
+            let (out, diagnostics) =
+                ranking_symbols_with_plugins(root, config, &ranker, &req)?;
             let mut v = serde_json::to_value(&out)?;
-            if !ap.diagnostics.is_empty() {
-                v["plugin_diagnostics"] = serde_json::to_value(&ap.diagnostics)?;
+            if !diagnostics.is_empty() {
+                v["plugin_diagnostics"] = serde_json::to_value(&diagnostics)?;
             }
             v
         }
         "ranking.candidates" => {
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
             let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, goal)?;
             let cands = engine.ranking().candidates_with(goal, limit, &hooks)?;
-            serde_json::json!({"candidates": cands.iter().map(|c| serde_json::json!({"id": c.id, "kind": c.kind, "name": c.name, "score": c.score, "reason": c.reason})).collect::<Vec<_>>()})
+            finish_hooks(&mut ap, &hooks)?;
+            let out = serde_json::json!({"candidates": cands.iter().map(|c| serde_json::json!({"id": c.id, "kind": c.kind, "name": c.name, "score": c.score, "reason": c.reason})).collect::<Vec<_>>()});
+            attach_diagnostics(out, &ap)
         }
         "ranking.project_symbols" => {
             // Projection introspection (§123 intermediate): map a
@@ -449,18 +481,19 @@ pub fn invoke(
             // as ranking.symbols; no new math, projection only.
             let req: scc_api::RankRequest = serde_json::from_value(input)?;
             let ranker = engine.ranking();
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, req.goal.as_deref().unwrap_or(""));
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, req.goal.as_deref().unwrap_or(""))?;
             let out = ranker.symbols_with_hooks(&req, &hooks)?;
-            serde_json::json!({"features": out.items.iter().map(|i| serde_json::json!({
+            finish_hooks(&mut ap, &hooks)?;
+            let v = serde_json::json!({"features": out.items.iter().map(|i| serde_json::json!({
                 "id": i.id, "position": i.position,
                 "task_ppr": i.features.task_ppr, "global_ppr": i.features.global_ppr,
                 "lexical": i.features.lexical, "semantic": i.features.semantic,
                 "confidence": i.features.confidence, "criticality": i.features.criticality,
                 "change_risk": i.features.change_risk, "novelty": i.features.novelty,
                 "specificity": i.specificity, "plugin_features": i.plugin_features,
-            })).collect::<Vec<_>>()})
+            })).collect::<Vec<_>>()});
+            attach_diagnostics(v, &ap)
         }
         "ranking.reference_graph" => {
             let edges = engine.ranking().reference_graph()?;
@@ -471,11 +504,12 @@ pub fn invoke(
             // rank-node providers (same merge symbols_with_hooks diffuses
             // over) — the node table every vector is indexed by.
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, goal)?;
             let nodes = engine.ranking().universe_with(&hooks, goal)?;
-            serde_json::json!({"nodes": nodes.iter().map(|(id, k)| serde_json::json!({"id": id, "kind": k})).collect::<Vec<_>>()})
+            finish_hooks(&mut ap, &hooks)?;
+            let v = serde_json::json!({"nodes": nodes.iter().map(|(id, k)| serde_json::json!({"id": id, "kind": k})).collect::<Vec<_>>()});
+            attach_diagnostics(v, &ap)
         }
         "ranking.edges" => {
             let edges = engine.ranking().rank_edges()?;
@@ -486,11 +520,12 @@ pub fn invoke(
             // plugin seed providers (weight sums by id). Read-only stage
             // view — the same merge symbols_with_hooks consumes.
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, goal)?;
             let seeds = engine.ranking().seeds_with(goal, &hooks)?;
-            serde_json::json!({"seeds": seeds.iter().map(|x| serde_json::json!({"id": x.id, "kind": x.kind, "weight": x.weight})).collect::<Vec<_>>()})
+            finish_hooks(&mut ap, &hooks)?;
+            let v = serde_json::json!({"seeds": seeds.iter().map(|x| serde_json::json!({"id": x.id, "kind": x.kind, "weight": x.weight})).collect::<Vec<_>>()});
+            attach_diagnostics(v, &ap)
         }
         "ranking.pagerank.global" | "ranking.global_vector" => {
             // Raw stage introspection: no plugin hooks by contract.
@@ -570,37 +605,42 @@ pub fn invoke(
             // ranking.symbols; the envelope is the audit path.
             let req: scc_api::RankRequest = serde_json::from_value(input)?;
             let goal = req.goal.clone().unwrap_or_default();
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, &goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, &goal)?;
             let (out, seeds, required) = engine.ranking().trace_with_hooks(&req, &hooks)?;
+            finish_hooks(&mut ap, &hooks)?;
             let mut v = serde_json::to_value(&out)?;
             v["seeds"] = serde_json::json!(seeds);
             v["required"] = serde_json::json!(required);
-            v
+            attach_diagnostics(v, &ap)
         }
         "ranking.explain" | "surface.explain" => {
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
             let req = scc_api::RankRequest { profile: None, goal: Some(goal.into()), limit: 1000, explain: true, include_features: true, include_intermediate: true };
             let ranker = engine.ranking();
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, goal)?;
             let out = ranker.symbols_with_hooks(&req, &hooks)?;
-            match out.items.into_iter().find(|i| i.id == id) {
+            finish_hooks(&mut ap, &hooks)?;
+            let v = match out.items.into_iter().find(|i| i.id == id) {
                 Some(item) => serde_json::to_value(&item)?,
                 None => serde_json::json!({"error": format!("symbol {id} not in ranking")}),
-            }
+            };
+            attach_diagnostics(v, &ap)
         }
         "ranking.global" | "ranking.task" | "ranking.entities" => {
             let goal = input.get("goal").and_then(|v| v.as_str()).map(|s| s.to_string());
             let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
             let req = scc_api::RankRequest { profile: None, goal, limit, explain: false, include_features: true, include_intermediate: false };
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, req.goal.as_deref().unwrap_or(""));
-            serde_json::to_value(engine.ranking().symbols_with_hooks(&req, &hooks)?)?
+            let ranker = engine.ranking();
+            let (out, diagnostics) =
+                ranking_symbols_with_plugins(root, config, &ranker, &req)?;
+            let mut v = serde_json::to_value(&out)?;
+            if !diagnostics.is_empty() {
+                v["plugin_diagnostics"] = serde_json::to_value(&diagnostics)?;
+            }
+            v
         }
         "selection.mmr" => {
             let req: scc_api::SelectionRequest = serde_json::from_value(input)?;
@@ -609,27 +649,26 @@ pub fn invoke(
             // Similarity hook chain (DoD 27): `similarity` extensions fire
             // first; the same-group default runs last. Groups ride the
             // request's `group` field (component/path supplied by caller).
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
+            let mut ap = crate::plugins::active(root, config);
             // Diversity-policy replacement (§124 item 24): a single
             // declarer replaces MMR wholesale (verbatim answer).
-            if let Some(sel) = crate::plugins::diversity_selection(&ap, &req)? {
-                let mut out = serde_json::json!({"selected": sel});
-                if !ap.diagnostics.is_empty() { out["plugin_diagnostics"] = serde_json::to_value(&ap.diagnostics)?; }
-                return Ok(out);
+            if let Some(sel) = crate::plugins::diversity_selection(&mut ap, &req)? {
+                let out = serde_json::json!({"selected": sel});
+                return Ok(attach_diagnostics(out, &ap));
             }
-            let hooks = ranking_hooks_from_plugins(&mut ap, "");
-            let sims = std::sync::Arc::new(hooks.similarities);
+            let hooks = ranking_hooks_from_plugins(&mut ap, "")?;
             let out = scc_context::selector::mmr_diversify(
                 &ranked,
                 |a: &str, b: &str| {
                     let (ga, gb) = (crate::ranking::group_of2(&ranked, &groups, a), crate::ranking::group_of2(&ranked, &groups, b));
-                    crate::ranking::fold_similarity(&sims, a, b, ga, gb)
+                    crate::ranking::fold_similarity(&hooks.similarities, a, b, ga, gb)
                 },
                 req.lambda.unwrap_or(0.5),
                 ranked.len(),
             );
-            serde_json::json!({"selected": out})
+            finish_hooks(&mut ap, &hooks)?;
+            let v = serde_json::json!({"selected": out});
+            attach_diagnostics(v, &ap)
         }
         "selection.quotas" => {
             let req: scc_api::SelectionRequest = serde_json::from_value(input)?;
@@ -638,34 +677,33 @@ pub fn invoke(
             // Quota-policy extensions (§124 item 25): declaring plugins
             // override per-kind fractions (plugin wins per kind). Merged
             // before the single apply_quotas call — one math path.
-            let mut ap = crate::plugins::active(root, &config);
-            let (overrides, notes) = crate::plugins::quota_overrides(&ap, &req);
+            let mut ap = crate::plugins::active(root, config);
+            let overrides = crate::plugins::quota_overrides(&mut ap, &req)?;
             for (kind, frac) in &overrides {
                 if let Some(slot) = quotas.iter_mut().find(|(k, _)| k == kind) { slot.1 = *frac; }
                 else { quotas.push((kind.clone(), *frac)); }
             }
-            if !notes.is_empty() { ap.diagnostics.extend(notes); }
-            let budget: usize = req.ranked.iter().map(|e| e.token_cost).sum();
+            let budget: usize = req.budget;
             let mut out = serde_json::json!({"selected": crate::ranking::apply_quotas(&rows, &quotas, budget)});
             if !overrides.is_empty() {
                 out["quota_overrides"] = serde_json::json!(overrides.iter().map(|(k, f)| serde_json::json!({"kind": k, "fraction": f})).collect::<Vec<_>>());
             }
-            if !ap.diagnostics.is_empty() { out["plugin_diagnostics"] = serde_json::to_value(&ap.diagnostics)?; }
-            out
+            attach_diagnostics(out, &ap)
         }
         "selection.required" => {
             // Required-coverage set (§123: never-omit entries): engine
             // required_ids + plugin coverage providers, unioned. Same
             // inputs symbols_with_hooks blends criticality from.
             let goal = input.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-            let mut ap = crate::plugins::active(root, &config);
-            crate::plugins::order_extensions(&crate::plugins::collect_extensions(&ap))?;
-            let hooks = ranking_hooks_from_plugins(&mut ap, goal);
+            let mut ap = crate::plugins::active(root, config);
+            let hooks = ranking_hooks_from_plugins(&mut ap, goal)?;
             let base: usize = engine.ranking().required_with("", &crate::ranking::RankHooks::default())?.len();
             let mut ids: Vec<String> = engine.ranking().required_with(goal, &hooks)?.into_iter().collect();
+            finish_hooks(&mut ap, &hooks)?;
             ids.sort();
             let contributed = ids.len().saturating_sub(base);
-            serde_json::json!({"required": ids, "plugin_contributed": contributed})
+            let v = serde_json::json!({"required": ids, "plugin_contributed": contributed});
+            attach_diagnostics(v, &ap)
         }
         "selection.preview" => {
             // Selection-effects introspection (§123.14): per-stage
@@ -685,7 +723,7 @@ pub fn invoke(
                 .map(|e| (e.id.clone(), e.kind.clone(), e.value, e.token_cost)).collect();
             let quotas: Vec<(String, f64)> = req.quotas.unwrap_or_default().iter()
                 .map(|q| (q.kind.clone(), q.fraction)).collect();
-            let budget: usize = req.ranked.iter().map(|e| e.token_cost).sum();
+            let budget: usize = req.budget;
             let after_quotas = crate::ranking::apply_quotas(&rows, &quotas, budget);
             let qset: std::collections::BTreeSet<&str> =
                 after_quotas.iter().map(|x| x.as_str()).collect();
@@ -703,29 +741,26 @@ pub fn invoke(
         "selection.budget" | "selection.optimize" | "surface.select" => {
             let req: scc_api::SelectionRequest = serde_json::from_value(input)?;
             let items: Vec<scc_core::ContextItem> = req.ranked.iter().map(|e| scc_core::ContextItem { id: e.id.clone(), value: e.value, token_cost: e.token_cost, required: false, group: e.group.clone() }).collect();
-            let budget: usize = items.iter().map(|i| i.token_cost).sum();
+            let budget: usize = req.budget;
             // Budget-optimizer extension (§124 item 27): at most one
             // declarer; the plugin returns the full selected id list.
-            let ap = crate::plugins::active(root, &config);
-            match crate::plugins::budget_selection(&ap, &req, &items, budget)? {
-                Some(sel) => {
-                    let mut out = serde_json::json!({"selected": sel});
-                    if !ap.diagnostics.is_empty() { out["plugin_diagnostics"] = serde_json::to_value(&ap.diagnostics)?; }
-                    out
-                }
+            let mut ap = crate::plugins::active(root, config);
+            let selected: Vec<String> = match crate::plugins::budget_selection(&mut ap, &req, &items, budget)? {
+                Some(sel) => sel,
                 None => {
                     let keep = crate::ranking::select_with_budget(&items, budget, budget);
-                    let ids: Vec<&str> = keep.into_iter().map(|i| items[i].id.as_str()).collect();
-                    serde_json::json!({"selected": ids})
+                    keep.into_iter().map(|i| items[i].id.clone()).collect()
                 }
-            }
+            };
+            let out = serde_json::json!({"selected": selected});
+            attach_diagnostics(out, &ap)
         }
         "plugins.list" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             serde_json::json!({"plugins": scc_plugin_host::discover(root).iter().map(|p| &p.manifest.id).collect::<Vec<_>>(), "lock": crate::plugins::lock_entries(&ap)})
         }
         "plugins.describe" | "plugins.inspect" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
             match ap.plugins.iter().find(|p| p.manifest.id == id) {
                 Some(p) => serde_json::json!({"manifest": {"id": p.manifest.id, "name": p.manifest.name, "version": p.manifest.version, "api": p.manifest.api, "operations": p.manifest.operations, "timeout_ms": p.manifest.timeout_ms, "failure_policy": p.manifest.failure_policy, "deterministic": p.manifest.deterministic, "runtime": format!("{:?}", p.manifest.runtime).to_lowercase(), "extensions": p.manifest.extensions}, "lock": scc_plugin_host::lock_entry(p)}),
@@ -733,7 +768,7 @@ pub fn invoke(
             }
         }
         "plugins.doctor" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             serde_json::json!({"plugins": ap.plugins.iter().map(|p| serde_json::json!({"id": p.manifest.id, "operations": p.manifest.operations})).collect::<Vec<_>>(), "diagnostics": ap.diagnostics})
         }
         "plugins.contribute" => {
@@ -742,7 +777,7 @@ pub fn invoke(
             if plugin.is_empty() {
                 return Err(crate::EngineError::Other("plugins.contribute requires a `plugin` id".into()));
             }
-            crate::plugins::commit_contribution(&store, plugin, &batch)?
+            crate::plugins::commit_contribution(store, plugin, &batch)?
         }
         "plugins.promote" => {
             // Sidecar promotion (§124 item 36): selected sidecar findings
@@ -753,15 +788,15 @@ pub fn invoke(
                 return Err(crate::EngineError::Other("plugins.promote requires a `plugin` id".into()));
             }
             let assertions = input.get("assertions").cloned().unwrap_or(serde_json::json!([]));
-            crate::plugins::promote_sidecar(&store, plugin, &assertions)?
+            crate::plugins::promote_sidecar(store, plugin, &assertions)?
         }
         "plugins.lock" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             let path = scc_plugin_host::write_lockfile(root, &ap.plugins).map_err(crate::EngineError::Other)?;
             serde_json::json!({"ok": true, "path": path.to_string_lossy(), "plugins": crate::plugins::lock_entries(&ap)})
         }
         "plugins.graph" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             let exts = crate::plugins::collect_extensions(&ap);
             let order = crate::plugins::order_extensions(&exts)?;
             // Group by type in deterministic key order, listing
@@ -776,7 +811,7 @@ pub fn invoke(
             serde_json::json!({"groups": by_type})
         }
         "plugins.check" => {
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             match scc_plugin_host::check_lockfile(root, &ap.plugins) {
                 Ok(()) => serde_json::json!({"ok": true}),
                 Err(drift) => serde_json::json!({"ok": false, "drift": drift}),
@@ -828,28 +863,28 @@ pub fn invoke(
         }
         "plugin_state.get" | "plugin_state.put" | "plugin_state.delete" | "plugin_state.scan" => {
             let pid = input.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             let plug = ap.plugins.iter().find(|p| p.manifest.id == pid).ok_or_else(|| {
                 crate::EngineError::Other(format!("unknown plugin '{pid}' (not active)"))
             })?;
             match operation {
                 "plugin_state.get" => {
                     let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    crate::state::plugin_state_get(&store, pid, &plug.grants, key)?
+                    crate::state::plugin_state_get(store, pid, &plug.grants, key)?
                 }
                 "plugin_state.put" => {
                     let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
                     let value = input.get("value").map(|v| v.to_string()).unwrap_or_default();
-                    crate::state::plugin_state_put(&store, pid, &plug.grants, key, &value)?
+                    crate::state::plugin_state_put(store, pid, &plug.grants, key, &value)?
                 }
                 "plugin_state.delete" => {
                     let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    crate::state::plugin_state_delete(&store, pid, &plug.grants, key)?
+                    crate::state::plugin_state_delete(store, pid, &plug.grants, key)?
                 }
                 _ => {
                     let prefix = input.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
                     let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                    crate::state::plugin_state_scan(&store, pid, &plug.grants, prefix, limit)?
+                    crate::state::plugin_state_scan(store, pid, &plug.grants, prefix, limit)?
                 }
             }
         }
@@ -858,7 +893,7 @@ pub fn invoke(
             // namespaced analyzer facts. Grant-gated like plugin state;
             // never consumed by ranking/context — promotion only.
             let pid = input.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
-            let ap = crate::plugins::active(root, &config);
+            let ap = crate::plugins::active(root, config);
             let plug = ap.plugins.iter().find(|p| p.manifest.id == pid).ok_or_else(|| {
                 crate::EngineError::Other(format!("unknown plugin '{pid}' (not active)"))
             })?;
@@ -867,30 +902,30 @@ pub fn invoke(
                     let graph = input.get("graph").and_then(|v| v.as_str()).unwrap_or("default");
                     let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
                     let value = input.get("value").map(|v| v.to_string()).unwrap_or_default();
-                    crate::state::sidecar_put(&store, pid, &plug.grants, graph, key, &value)?
+                    crate::state::sidecar_put(store, pid, &plug.grants, graph, key, &value)?
                 }
                 "sidecar.get" => {
                     let graph = input.get("graph").and_then(|v| v.as_str()).unwrap_or("default");
                     let key = input.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    crate::state::sidecar_get(&store, pid, &plug.grants, graph, key)?
+                    crate::state::sidecar_get(store, pid, &plug.grants, graph, key)?
                 }
                 _ => {
                     let graph = input.get("graph").and_then(|v| v.as_str()).unwrap_or("default");
                     let prefix = input.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
                     let limit = input.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                    crate::state::sidecar_scan(&store, pid, &plug.grants, graph, prefix, limit)?
+                    crate::state::sidecar_scan(store, pid, &plug.grants, graph, prefix, limit)?
                 }
             }
         }
         "plugins.invoke" => {
             let op = input.get("operation").and_then(|v| v.as_str()).unwrap_or(operation);
             let inner = input.get("input").cloned().unwrap_or(serde_json::json!({}));
-            let mut ap = crate::plugins::active(root, &config);
+            let mut ap = crate::plugins::active(root, config);
             crate::plugins::call_operation(&mut ap, op, inner)?
         }
         _ => {
             // Custom plugin operations: no per-transport code needed (spec 31).
-            let mut ap = crate::plugins::active(root, &config);
+            let mut ap = crate::plugins::active(root, config);
             match scc_plugin_host::provider_for(&ap.plugins, operation) {
                 Ok(_) => crate::plugins::call_operation(&mut ap, operation, input)?,
                 Err(_) => return Err(crate::EngineError::Other(format!("unknown operation '{operation}' (see operations.list)"))),
@@ -901,265 +936,459 @@ pub fn invoke(
 }
 
 // trace:exempt reason=internal-detail
+fn record_hook_failure(
+    events: &crate::ranking::HookEventsRef,
+    plugin: &str,
+    operation: &str,
+    policy: &str,
+    err: &dyn std::fmt::Display,
+) {
+    let mut ev = events.lock();
+    let error = err.to_string();
+    let action = if policy == "required" { "failed" } else { "skipped" };
+    if !ev.diagnostics.iter().any(|d| {
+        d.plugin.as_str() == plugin
+            && d.operation.as_str() == operation
+            && d.error.as_str() == error
+    }) {
+        ev.diagnostics.push(scc_plugin_host::PluginDiagnostic {
+            plugin: plugin.to_string(),
+            operation: operation.to_string(),
+            error: error.clone(),
+            action: action.to_string(),
+        });
+    }
+    if policy == "required" && ev.required_error.is_none() {
+        ev.required_error = Some(format!("plugin {plugin} {operation} failed: {error}"));
+    }
+}
+
+// trace:exempt reason=internal-detail
+fn finish_hooks(
+    ap: &mut crate::plugins::ActivePlugins,
+    hooks: &crate::ranking::RankHooks,
+) -> crate::Result<()> {
+    let ev = hooks.take_events();
+    if let Some(err) = ev.required_error {
+        return Err(crate::EngineError::Other(err));
+    }
+    ap.diagnostics.extend(ev.diagnostics);
+    Ok(())
+}
+
+// trace:exempt reason=internal-detail
+fn attach_diagnostics(mut value: Value, ap: &crate::plugins::ActivePlugins) -> Value {
+    if !ap.diagnostics.is_empty() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "plugin_diagnostics".into(),
+                serde_json::to_value(&ap.diagnostics).unwrap_or(Value::Null),
+            );
+        }
+    }
+    value
+}
+
+// trace:exempt reason=internal-detail
+pub(crate) fn ranking_symbols_with_plugins(
+    root: &std::path::Path,
+    config: &scc_indexer::Config,
+    ranker: &crate::ranking::Ranker<'_>,
+    req: &scc_api::RankRequest,
+) -> crate::Result<(scc_api::RankResult, Vec<scc_plugin_host::PluginDiagnostic>)> {
+    let mut ap = crate::plugins::active(root, config);
+    let hooks = ranking_hooks_from_plugins(&mut ap, req.goal.as_deref().unwrap_or(""))?;
+    let out = ranker.symbols_with_hooks(req, &hooks)?;
+    finish_hooks(&mut ap, &hooks)?;
+    Ok((out, ap.diagnostics))
+}
+
+// trace:exempt reason=internal-detail
 fn ranking_hooks_from_plugins(
     ap: &mut crate::plugins::ActivePlugins,
     goal: &str,
-) -> crate::ranking::RankHooks {
+) -> crate::Result<crate::ranking::RankHooks> {
     use std::sync::Arc;
-    let mut hooks = crate::ranking::RankHooks::default();
-    // Snapshot what each plugin provides (borrow ends before mutation).
-    // Extension registrations (§17) select hook wiring; legacy bare
-    // operation names (ranking.seed/feature/rerank) keep working.
-    // trace:exempt reason=internal-detail
-    struct PlugSpec { id: String, ops: Vec<String>, exts: Vec<(String, String)> }
-    let specs: Vec<PlugSpec> = ap.plugins.iter()
-        .map(|p| PlugSpec { id: p.manifest.id.clone(), ops: p.manifest.operations.clone(),
-            exts: p.manifest.extensions.iter().map(|e| (e.extension_type.clone(), e.id.clone())).collect() })
-        .collect();
-    for spec in specs {
-        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.id).cloned() {
+    let (mut hooks, events) = crate::ranking::RankHooks::with_events();
+
+    // ---- candidate providers ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "candidate-provider",
+        Some("ranking.candidates"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
             Some(p) => Arc::new(p),
             None => continue,
         };
-        let pid = spec.id.clone();
-        let wants = |t: &str, op: &str| {
-            spec.exts.iter().any(|(ty, _)| ty == t) || spec.ops.iter().any(|o| o == op)
-        };
-        if wants("candidate-provider", "ranking.candidates") {
-            let plug = Arc::clone(&plug);
-            let pid2 = pid.clone();
-            hooks.candidates.push(Box::new(move |goal: &str| {
-                let input = serde_json::json!({"goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.candidates", input, None) {
-                    Ok(v) => v.get("candidates").and_then(|s| s.as_array()).map(|a| {
-                        a.iter().filter_map(|e| {
-                            let id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            if id.is_empty() { return None; }
-                            Some(scc_context::rank::ScoredEntity {
-                                id,
-                                kind: e.get("kind").and_then(|x| x.as_str()).unwrap_or("symbol").into(),
-                                name: e.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
-                                score: e.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                                reason: format!("plugin:{}", pid2),
-                            })
-                        }).collect()
-                    }).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
-            }));
-        }
-        if wants("seed-provider", "ranking.seed") {
-            let plug = Arc::clone(&plug);
-            let g = goal.to_string();
-            hooks.seed_providers.push(Box::new(move |_goal| {
-                let input = serde_json::json!({"goal": g});
-                match scc_plugin_host::call(&plug, "ranking.seed", input, None) {
-                    Ok(v) => v.get("seeds").and_then(|s| s.as_array()).map(|a| {
-                        a.iter().map(|e| scc_core::TaskSeed {
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        let pid2 = pid.clone();
+        hooks.candidates.push(Box::new(move |goal: &str| {
+            let input = serde_json::json!({"goal": goal});
+            match scc_plugin_host::call(&plug, "ranking.candidates", input, None) {
+                Ok(v) => v.get("candidates").and_then(|s| s.as_array()).map(|a| {
+                    a.iter().filter_map(|e| {
+                        let id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if id.is_empty() { return None; }
+                        Some(scc_context::rank::ScoredEntity {
+                            id,
                             kind: e.get("kind").and_then(|x| x.as_str()).unwrap_or("symbol").into(),
-                            id: e.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
-                            weight: e.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                        }).filter(|s| !s.id.is_empty()).collect()
-                    }).unwrap_or_default(),
-                    Err(_) => Vec::new(),
+                            name: e.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
+                            score: e.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                            reason: format!("plugin:{}", pid2),
+                        })
+                    }).collect()
+                }).unwrap_or_default(),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.candidates", &policy, &e);
+                    Vec::new()
                 }
-            }));
-        }
-        if wants("rank-feature", "ranking.feature") {
-            let plug = Arc::clone(&plug);
-            hooks.features.push(Box::new(move |sym, goal| {
-                let input = serde_json::json!({"symbol": sym, "goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.feature", input, None) {
-                    Ok(v) => crate::ranking::RankFeatureValue {
+            }
+        }));
+    }
+
+    // ---- seed providers ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "seed-provider",
+        Some("ranking.seed"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        let g = goal.to_string();
+        hooks.seed_providers.push(Box::new(move |_goal| {
+            let input = serde_json::json!({"goal": g});
+            match scc_plugin_host::call(&plug, "ranking.seed", input, None) {
+                Ok(v) => v.get("seeds").and_then(|s| s.as_array()).map(|a| {
+                    a.iter().map(|e| scc_core::TaskSeed {
+                        kind: e.get("kind").and_then(|x| x.as_str()).unwrap_or("symbol").into(),
+                        id: e.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+                        weight: e.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    }).filter(|s| !s.id.is_empty()).collect()
+                }).unwrap_or_default(),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.seed", &policy, &e);
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    // ---- rank features ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "rank-feature",
+        Some("ranking.feature"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        hooks.features.push(Box::new(move |sym, goal| {
+            let input = serde_json::json!({"symbol": sym, "goal": goal});
+            match scc_plugin_host::call(&plug, "ranking.feature", input, None) {
+                Ok(v) => crate::ranking::RankFeatureValue {
+                    name: format!("{pid}.feature"),
+                    score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    weight: v.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    reason: v.get("reason").and_then(|x| x.as_str()).unwrap_or("").into(),
+                },
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.feature", &policy, &e);
+                    crate::ranking::RankFeatureValue {
                         name: format!("{pid}.feature"),
-                        score: v.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                        weight: v.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                        reason: v.get("reason").and_then(|x| x.as_str()).unwrap_or("").into(),
-                    },
-                    Err(_) => crate::ranking::RankFeatureValue { name: format!("{pid}.feature"), score: 0.0, weight: 0.0, reason: String::new() },
-                }
-            }));
-        }
-        if wants("rank-node", "ranking.rank_nodes") {
-            // §124 item 17: rank-universe nodes without canonical facts.
-            // One call per request (input: goal); the plugin answers
-            // `{"nodes": [{id, kind}]}`. Empty ids, unknown kinds, and
-            // duplicates of view nodes degrade inside the ranker.
-            let plug = Arc::clone(&plug);
-            let g = goal.to_string();
-            hooks.rank_nodes.push(Box::new(move |_goal| {
-                let input = serde_json::json!({"goal": g});
-                match scc_plugin_host::call(&plug, "ranking.rank_nodes", input, None) {
-                    Ok(v) => v.get("nodes").and_then(|s| s.as_array()).map(|a| {
-                        a.iter().filter_map(|e| {
-                            let id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            let kind = e.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            if id.is_empty() || kind.is_empty() { return None; }
-                            Some((id, kind))
-                        }).collect()
-                    }).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
-            }));
-        }
-        if wants("rank-edge", "ranking.rank_edges") {
-            // §48: rank-time edges without canonical facts. One call per
-            // request (input: goal); the plugin answers
-            // `{"edges": [{subject, predicate, object, weight}]}`. Unknown
-            // ids and bad weights degrade inside the ranker, never fail.
-            let plug = Arc::clone(&plug);
-            let g = goal.to_string();
-            hooks.rank_edges.push(Box::new(move |_goal| {
-                let input = serde_json::json!({"goal": g});
-                match scc_plugin_host::call(&plug, "ranking.rank_edges", input, None) {
-                    Ok(v) => v.get("edges").and_then(|s| s.as_array()).map(|a| {
-                        a.iter().filter_map(|e| {
-                            let (sub, pred, obj) = (
-                                e.get("subject").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                                e.get("predicate").and_then(|x| x.as_str()).unwrap_or("calls").to_string(),
-                                e.get("object").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                            );
-                            let w = e.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            if sub.is_empty() || obj.is_empty() { return None; }
-                            Some((sub, pred, obj, w))
-                        }).collect()
-                    }).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
-            }));
-        }
-        if wants("criticality-provider", "ranking.criticality") {
-            // §53: per-symbol criticality override in [0,1]; None abstains.
-            // One call per (symbol, goal) pair at blend time; failures and
-            // out-of-range values abstain (resolve_override degrades).
-            let plug = Arc::clone(&plug);
-            hooks.criticality.push(Box::new(move |sym: &str, goal: &str| {
-                let input = serde_json::json!({"symbol": sym, "goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.criticality", input, None) {
-                    Ok(v) => v.get("criticality").and_then(|x| x.as_f64()),
-                    Err(_) => None,
-                }
-            }));
-        }
-        if wants("novelty-provider", "ranking.novelty") {
-            // §53: per-symbol novelty override in [0,1]; None abstains.
-            let plug = Arc::clone(&plug);
-            hooks.novelty.push(Box::new(move |sym: &str, goal: &str| {
-                let input = serde_json::json!({"symbol": sym, "goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.novelty", input, None) {
-                    Ok(v) => v.get("novelty").and_then(|x| x.as_f64()),
-                    Err(_) => None,
-                }
-            }));
-        }
-        if wants("risk-provider", "ranking.risk") {
-            // §53: per-symbol change-risk override in [0,1]; None abstains.
-            let plug = Arc::clone(&plug);
-            hooks.risk.push(Box::new(move |sym: &str, goal: &str| {
-                let input = serde_json::json!({"symbol": sym, "goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.risk", input, None) {
-                    Ok(v) => v.get("risk").and_then(|x| x.as_f64()),
-                    Err(_) => None,
-                }
-            }));
-        }
-        if wants("semantic-provider", "ranking.semantic") {
-            // §53: per-symbol semantic relevance in [0,1]; None abstains.
-            let plug = Arc::clone(&plug);
-            hooks.semantic.push(Box::new(move |sym: &str, goal: &str| {
-                let input = serde_json::json!({"symbol": sym, "goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.semantic", input, None) {
-                    Ok(v) => v.get("semantic").and_then(|x| x.as_f64()),
-                    Err(_) => None,
-                }
-            }));
-        }
-        if wants("edge-weight", "ranking.edge_weight") {
-            let plug = Arc::clone(&plug);
-            hooks.edge_weights.push(std::sync::Arc::new(move |subject, predicate, object, base| {
-                let input = serde_json::json!({
-                    "subject": subject, "predicate": predicate,
-                    "object": object, "base": base,
-                });
-                match scc_plugin_host::call(&plug, "ranking.edge_weight", input, None) {
-                    Ok(v) => {
-                        let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let value = v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        match mode.as_str() {
-                            "add" | "multiply" | "replace" | "veto" => Some((mode, value)),
-                            _ => None,
-                        }
-                    }
-                    Err(_) => None,
-                }
-            }));
-        }
-        // Named blend profiles (spec 12 + DoD 25): a
-        // `blend-profile:<name>` extension registers profile `<name>` via
-        // the plugin's `ranking.profile` op returning weight overrides.
-        for eid in spec.exts.iter().filter(|(ty, _)| ty == "blend-profile").map(|(_, id)| id) {
-            let name = eid.strip_prefix("blend-profile:").unwrap_or(eid).to_string();
-            let plug = Arc::clone(&plug);
-            if let Ok(v) = scc_plugin_host::call(&plug, "ranking.profile", serde_json::json!({"profile": name}), None) {
-                let w = v.get("weights").cloned().unwrap_or(serde_json::Value::Null);
-                let mut bw = crate::ranking::BlendWeights::default();
-                let mut bad: Vec<String> = Vec::new();
-                if let Some(obj) = w.as_object() {
-                    for (k, val) in obj {
-                        let num = val.as_f64();
-                        match (k.as_str(), num) {
-                            ("task_ppr", Some(x)) => bw.task_ppr = Some(x),
-                            ("global_ppr", Some(x)) => bw.global_ppr = Some(x),
-                            ("lexical", Some(x)) => bw.lexical = Some(x),
-                            ("semantic", Some(x)) => bw.semantic = Some(x),
-                            ("confidence", Some(x)) => bw.confidence = Some(x),
-                            ("criticality", Some(x)) => bw.criticality = Some(x),
-                            ("change_risk", Some(x)) => bw.change_risk = Some(x),
-                            ("novelty", Some(x)) => bw.novelty = Some(x),
-                            _ => bad.push(k.clone()),
-                        }
+                        score: 0.0,
+                        weight: 0.0,
+                        reason: String::new(),
                     }
                 }
-                // Unknown feature keys fail loudly at registration, not
-                // silently ignored (would lie about the blend).
-                if !bad.is_empty() {
-                    ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
-                        plugin: spec.id.clone(), operation: "ranking.profile".into(),
-                        error: format!("unknown blend features for profile '{name}': {}", bad.join(", ")),
-                        action: "skipped".into(),
-                    });
-                    continue;
+            }
+        }));
+    }
+
+    // ---- rank-universe nodes ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "rank-node",
+        Some("ranking.rank_nodes"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        let g = goal.to_string();
+        hooks.rank_nodes.push(Box::new(move |_goal| {
+            let input = serde_json::json!({"goal": g});
+            match scc_plugin_host::call(&plug, "ranking.rank_nodes", input, None) {
+                Ok(v) => v.get("nodes").and_then(|s| s.as_array()).map(|a| {
+                    a.iter().filter_map(|e| {
+                        let id = e.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let kind = e.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if id.is_empty() || kind.is_empty() { return None; }
+                        Some((id, kind))
+                    }).collect()
+                }).unwrap_or_default(),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.rank_nodes", &policy, &e);
+                    Vec::new()
                 }
-                hooks.profiles.insert(name, bw);
+            }
+        }));
+    }
+
+    // ---- rank-time edges ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "rank-edge",
+        Some("ranking.rank_edges"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        let g = goal.to_string();
+        hooks.rank_edges.push(Box::new(move |_goal| {
+            let input = serde_json::json!({"goal": g});
+            match scc_plugin_host::call(&plug, "ranking.rank_edges", input, None) {
+                Ok(v) => v.get("edges").and_then(|s| s.as_array()).map(|a| {
+                    a.iter().filter_map(|e| {
+                        let (sub, pred, obj) = (
+                            e.get("subject").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            e.get("predicate").and_then(|x| x.as_str()).unwrap_or("calls").to_string(),
+                            e.get("object").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        );
+                        let w = e.get("weight").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        if sub.is_empty() || obj.is_empty() { return None; }
+                        Some((sub, pred, obj, w))
+                    }).collect()
+                }).unwrap_or_default(),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.rank_edges", &policy, &e);
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    // ---- scalar per-symbol overrides ----
+    macro_rules! scalar_provider {
+        ($ext:expr, $legacy:expr, $op:expr, $field:expr, $sink:ident) => {
+            for spec in crate::plugins::ordered_extension_specs(
+                ap,
+                $ext,
+                Some($legacy),
+                true,
+            )? {
+                let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+                    Some(p) => Arc::new(p),
+                    None => continue,
+                };
+                let pid = spec.plugin_id.clone();
+                let policy = spec.policy.clone();
+                let events = events.clone();
+                hooks.$sink.push(Box::new(move |sym: &str, goal: &str| {
+                    let input = serde_json::json!({"symbol": sym, "goal": goal});
+                    match scc_plugin_host::call(&plug, $op, input, None) {
+                        Ok(v) => v.get($field).and_then(|x| x.as_f64()),
+                        Err(e) => {
+                            record_hook_failure(&events, &pid, $op, &policy, &e);
+                            None
+                        }
+                    }
+                }));
+            }
+        };
+    }
+    scalar_provider!("criticality-provider", "ranking.criticality", "ranking.criticality", "criticality", criticality);
+    scalar_provider!("novelty-provider", "ranking.novelty", "ranking.novelty", "novelty", novelty);
+    scalar_provider!("risk-provider", "ranking.risk", "ranking.risk", "risk", risk);
+    scalar_provider!("semantic-provider", "ranking.semantic", "ranking.semantic", "semantic", semantic);
+
+    // ---- edge-weight contributors ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "edge-weight",
+        Some("ranking.edge_weight"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        hooks.edge_weights.push(Arc::new(move |subject, predicate, object, base| {
+            let input = serde_json::json!({
+                "subject": subject, "predicate": predicate,
+                "object": object, "base": base,
+            });
+            match scc_plugin_host::call(&plug, "ranking.edge_weight", input, None) {
+                Ok(v) => {
+                    let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let value = v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    match mode.as_str() {
+                        "add" | "multiply" | "replace" | "veto" => Some((mode, value)),
+                        _ => None,
+                    }
+                }
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.edge_weight", &policy, &e);
+                    None
+                }
+            }
+        }));
+    }
+
+    // ---- named blend profiles ----
+    for spec in crate::plugins::ordered_extension_specs(ap, "blend-profile", None, false)? {
+        let name = spec
+            .ext_id
+            .strip_prefix("blend-profile:")
+            .unwrap_or(&spec.ext_id)
+            .to_string();
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let v = match scc_plugin_host::call(
+            &plug,
+            "ranking.profile",
+            serde_json::json!({"profile": name}),
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                record_hook_failure(&events, &spec.plugin_id, "ranking.profile", &spec.policy, &e);
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "plugin {} ranking.profile failed: {e}",
+                        spec.plugin_id
+                    )));
+                }
+                continue;
+            }
+        };
+        let w = v.get("weights").cloned().unwrap_or(serde_json::Value::Null);
+        let mut bw = crate::ranking::BlendWeights::default();
+        let mut bad: Vec<String> = Vec::new();
+        if let Some(obj) = w.as_object() {
+            for (k, val) in obj {
+                let num = val.as_f64();
+                match (k.as_str(), num) {
+                    ("task_ppr", Some(x)) => bw.task_ppr = Some(x),
+                    ("global_ppr", Some(x)) => bw.global_ppr = Some(x),
+                    ("lexical", Some(x)) => bw.lexical = Some(x),
+                    ("semantic", Some(x)) => bw.semantic = Some(x),
+                    ("confidence", Some(x)) => bw.confidence = Some(x),
+                    ("criticality", Some(x)) => bw.criticality = Some(x),
+                    ("change_risk", Some(x)) => bw.change_risk = Some(x),
+                    ("novelty", Some(x)) => bw.novelty = Some(x),
+                    _ => bad.push(k.clone()),
+                }
             }
         }
-        if wants("coverage", "ranking.coverage") {
-            let plug = Arc::clone(&plug);
-            hooks.coverage.push(Box::new(move |goal: &str| {
-                let input = serde_json::json!({"goal": goal});
-                match scc_plugin_host::call(&plug, "ranking.coverage", input, None) {
-                    Ok(v) => v.get("required").and_then(|a| a.as_array()).map(|a| {
-                        a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
-                    }).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
-            }));
+        if !bad.is_empty() {
+            let err = format!("unknown blend features for profile '{name}': {}", bad.join(", "));
+            record_hook_failure(&events, &spec.plugin_id, "ranking.profile", "warn", &err);
+            continue;
         }
-        if wants("similarity", "ranking.similarity") {
-            let plug = Arc::clone(&plug);
-            hooks.similarities.push(std::sync::Arc::new(move |a, b, ga, gb| {
-                let input = serde_json::json!({"a": a, "b": b, "group_a": ga, "group_b": gb});
-                match scc_plugin_host::call(&plug, "ranking.similarity", input, None) {
-                    Ok(v) => v.get("similarity").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                    Err(_) => 0.0,
+        hooks.profiles.insert(name, bw);
+    }
+
+    // ---- coverage rules ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "coverage",
+        Some("ranking.coverage"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        hooks.coverage.push(Box::new(move |goal: &str| {
+            let input = serde_json::json!({"goal": goal});
+            match scc_plugin_host::call(&plug, "ranking.coverage", input, None) {
+                Ok(v) => v.get("required").and_then(|a| a.as_array()).map(|a| {
+                    a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+                }).unwrap_or_default(),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.coverage", &policy, &e);
+                    Vec::new()
                 }
-            }));
-        }
-        if wants("reranker", "ranking.rerank") {
-            let plug = Arc::clone(&plug);
-            hooks.rerankers.push(Box::new(move |items, goal| {
-                let input = serde_json::json!({"goal": goal, "items": items.iter().map(|i: &scc_api::RankItem| i.id.clone()).collect::<Vec<_>>()});
-                if let Ok(v) = scc_plugin_host::call(&plug, "ranking.rerank", input, None) {
+            }
+        }));
+    }
+
+    // ---- MMR similarity ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "similarity",
+        Some("ranking.similarity"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        hooks.similarities.push(Arc::new(move |a, b, ga, gb| {
+            let input = serde_json::json!({"a": a, "b": b, "group_a": ga, "group_b": gb});
+            match scc_plugin_host::call(&plug, "ranking.similarity", input, None) {
+                Ok(v) => v.get("similarity").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.similarity", &policy, &e);
+                    0.0
+                }
+            }
+        }));
+    }
+
+    // ---- rerankers ----
+    for spec in crate::plugins::ordered_extension_specs(
+        ap,
+        "reranker",
+        Some("ranking.rerank"),
+        true,
+    )? {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => Arc::new(p),
+            None => continue,
+        };
+        let pid = spec.plugin_id.clone();
+        let policy = spec.policy.clone();
+        let events = events.clone();
+        hooks.rerankers.push(Box::new(move |items, goal| {
+            let input = serde_json::json!({"goal": goal, "items": items.iter().map(|i: &scc_api::RankItem| i.id.clone()).collect::<Vec<_>>()});
+            match scc_plugin_host::call(&plug, "ranking.rerank", input, None) {
+                Ok(v) => {
                     if let Some(order) = v.get("order").and_then(|o| o.as_array()) {
                         let pos: std::collections::HashMap<&str, usize> =
                             order.iter().enumerate().filter_map(|(i, x)| x.as_str().map(|s| (s, i))).collect();
@@ -1167,10 +1396,13 @@ fn ranking_hooks_from_plugins(
                         for (k, it) in items.iter_mut().enumerate() { it.position = k + 1; }
                     }
                 }
-            }));
-        }
+                Err(e) => {
+                    record_hook_failure(&events, &pid, "ranking.rerank", &policy, &e);
+                }
+            }
+        }));
     }
-    hooks
+    Ok(hooks)
 }
 
 // trace:exempt reason=internal-detail
@@ -1200,7 +1432,7 @@ fn invoke_context(
             // Plugin verify diagnostics (§124 item 30): appended by the
             // engine so every transport delivers them. Notes inline (the
             // verify pack surfaces warnings as content).
-            let (sections, notes) = crate::plugins::verify_diagnostics(&store.root, config);
+            let (sections, notes) = crate::plugins::verify_diagnostics(&store.root, config)?;
             pack.content.push_str(&sections);
             for n in notes {
                 pack.content.push_str(&format!("\n(verify diagnostic skipped: {n})\n"));
@@ -1268,30 +1500,23 @@ fn status_value(store: &scc_store::Store) -> crate::Result<Value> {
     }))
 }
 
-// trace:exempt reason=internal-detail
-// trace:exempt reason=internal-detail
-// trace:exempt reason=internal-detail
 // trace:v1 id=impl.scc-engine-invoke.exporter-plugins work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn plugin_export(
     root: &std::path::Path,
     config: &scc_indexer::Config,
     format: &str,
-) -> Option<Value> {
+) -> crate::Result<Option<Value>> {
     // `exporter:<format>` extensions render a format the engine does not
     // know (e.g. SARIF, GraphML). Input carries the requested format;
     // output is verbatim `{"format-available": true, "text"|"json"}`.
     let ap = crate::plugins::active(root, config);
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|pl| {
-            pl.manifest.extensions.iter()
-                .filter(|e| e.extension_type == "exporter" && e.id.strip_prefix("exporter:").unwrap_or(&e.id) == format)
-                .map(|e| (pl.manifest.id.clone(), e.id.clone(), pl.manifest.failure_policy.clone()))
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == pid).cloned() {
+    let specs = crate::plugins::ordered_extension_specs(&ap, "exporter", None, false)?;
+    for spec in specs {
+        let ext_format = spec.ext_id.strip_prefix("exporter:").unwrap_or(&spec.ext_id);
+        if ext_format != format {
+            continue;
+        }
+        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == spec.plugin_id).cloned() {
             Some(pl) => pl,
             None => continue,
         };
@@ -1302,19 +1527,22 @@ fn plugin_export(
                 if has && body.is_some() {
                     // Provenance tags the output so consumers know a plugin
                     // rendered it — never a native export masquerading.
-                    let mut out = serde_json::json!({"format": format, "plugin": pid, "extension": ext_id});
+                    let mut out = serde_json::json!({"format": format, "plugin": spec.plugin_id, "extension": spec.ext_id});
                     out["output"] = body.cloned().unwrap();
-                    return Some(out);
+                    return Ok(Some(out));
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    return Some(serde_json::json!({"error": format!("exporter {ext_id} from {pid} FAILED: {e}")}));
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "exporter {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 // trace:exempt reason=internal-detail
@@ -1323,11 +1551,7 @@ fn export_value(store: &scc_store::Store, root: &std::path::Path, format: &str) 
     // engine falls back to built-ins. `config` loads here (not threaded
     // through every caller) so the seam stays one line at each site.
     if let Ok(config) = crate::workspace::load_config(root) {
-        if let Some(v) = plugin_export(root, &config, format) {
-            if v.get("error").is_some() {
-                let msg = v["error"].as_str().unwrap_or("exporter failed");
-                return Err(crate::EngineError::Other(msg.into()));
-            }
+        if let Some(v) = plugin_export(root, &config, format)? {
             return Ok(v);
         }
     }

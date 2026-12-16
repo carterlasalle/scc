@@ -92,7 +92,7 @@ fn esc(s: &str) -> String {
 // trace:v1 id=impl.crates-scc-cli-src-viewer.page-shell work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
 pub fn page(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:sans-serif;max-width:1100px;margin:2em auto;padding:0 1em}}nav a{{margin-right:1em}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:.3em .6em;text-align:left}}</style></head><body><nav><a href=\"/\">overview</a><a href=\"/components\">components</a><a href=\"/flows\">flows</a><a href=\"/diagram\">diagram</a><form style=\"display:inline\" action=\"/search\"><input name=\"q\" placeholder=\"search\"></form></nav><h1>{}</h1>{}<hr><p><small>served by scc view (loopback only)</small></p></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:sans-serif;max-width:1100px;margin:2em auto;padding:0 1em}}nav a{{margin-right:1em}}pre{{background:#f4f4f4;padding:1em;overflow:auto}}table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:.3em .6em;text-align:left}}</style></head><body><nav><a href=\"/\">overview</a><a href=\"/components\">components</a><a href=\"/flows\">flows</a><a href=\"/diagram\">diagram</a><a href=\"/panels\">panels</a><form style=\"display:inline\" action=\"/search\"><input name=\"q\" placeholder=\"search\"></form></nav><h1>{}</h1>{}<hr><p><small>served by scc view (loopback only)</small></p></body></html>",
         esc(title),
         esc(title),
         body
@@ -117,11 +117,52 @@ pub fn overview_page(store: &scc_store::Store) -> crate::Result<String> {
         format!("<p>freshness: STALE - {} file(s) changed</p>", stale.len())
     };
     let body = format!(
-        "<p>repo {} ({})</p>{fresh}<table>{rows}</table>",
+        "<p>repo {} ({})</p>{fresh}<table>{rows}</table>{}",
         esc(&repo.name),
-        esc(&repo.id)
+        esc(&repo.id),
+        plugin_panels_html(store)?
     );
     Ok(page(&format!("SCC: {}", repo.name), &body))
+}
+
+// trace:exempt reason=internal-detail
+fn plugin_panels_html(store: &scc_store::Store) -> crate::Result<String> {
+    let config = crate::load_config(&store.root)?;
+    let (panels, notes) = scc_engine::plugins::viewer_panels(&store.root, &config)
+        .map_err(|e| crate::CliError::Other(e.to_string()))?;
+    if panels.is_empty() && notes.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::from("<section id=\"plugin-panels\"><h2>Plugin panels</h2>");
+    for panel in panels {
+        let id = panel.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let plugin = panel.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
+        let title = panel.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+        let html = panel.get("html").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str(&format!(
+            "<article class=\"plugin-panel\" data-plugin=\"{}\" data-panel=\"{}\"><h3>{}</h3>{}</article>",
+            esc(plugin),
+            esc(id),
+            esc(title),
+            html
+        ));
+    }
+    for note in notes {
+        out.push_str(&format!("<p><small>plugin panel: {}</small></p>", esc(&note)));
+    }
+    out.push_str("</section>");
+    Ok(out)
+}
+
+// trace:exempt reason=internal-detail
+fn panels_page(store: &scc_store::Store) -> crate::Result<String> {
+    let body = plugin_panels_html(store)?;
+    let body_str: &str = if body.is_empty() {
+        "<p>no plugin panels</p>"
+    } else {
+        body.as_str()
+    };
+    Ok(page("Plugin panels", body_str))
 }
 
 /// Component list page.
@@ -244,6 +285,7 @@ pub fn is_viewer_path(url: &str) -> bool {
         || path == "/flows"
         || path == "/diagram"
         || path == "/search"
+        || path == "/panels"
         || path.starts_with("/components/")
         || path.starts_with("/flows/")
 }
@@ -261,24 +303,43 @@ pub fn serve_viewer(store: &scc_store::Store, url: &str) -> (u16, String) {
         .find_map(|kv| kv.strip_prefix("q="))
         .map(percent_decode)
         .unwrap_or_default();
+    let render = |result: crate::Result<String>| match result {
+        Ok(body) => (200, body),
+        Err(e) => (
+            500,
+            page(
+                "Error",
+                &format!("<p>{}</p>", esc(&e.to_string())),
+            ),
+        ),
+    };
     match path {
-        "/" => (200, overview_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/components" => (200, components_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/flows" => (200, flows_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/diagram" => (200, diagram_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/search" => (200, search_page(store, &q).unwrap_or_else(|e| format!("error: {e}"))),
+        "/" => render(overview_page(store)),
+        "/components" => render(components_page(store)),
+        "/flows" => render(flows_page(store)),
+        "/diagram" => render(diagram_page(store)),
+        "/search" => render(search_page(store, &q)),
+        "/panels" => render(panels_page(store)),
         p if p.starts_with("/components/") => {
             let id = percent_decode(p.trim_start_matches("/components/"));
             match component_detail_page(store, &id) {
                 Ok(Some(html)) => (200, html),
-                _ => (404, page("Not found", "<p>unknown component</p>")),
+                Ok(None) => (404, page("Not found", "<p>unknown component</p>")),
+                Err(e) => (
+                    500,
+                    page("Error", &format!("<p>{}</p>", esc(&e.to_string()))),
+                ),
             }
         }
         p if p.starts_with("/flows/") => {
             let id = percent_decode(p.trim_start_matches("/flows/"));
             match flow_detail_page(store, &id) {
                 Ok(Some(html)) => (200, html),
-                _ => (404, page("Not found", "<p>unknown flow</p>")),
+                Ok(None) => (404, page("Not found", "<p>unknown flow</p>")),
+                Err(e) => (
+                    500,
+                    page("Error", &format!("<p>{}</p>", esc(&e.to_string()))),
+                ),
             }
         }
         _ => (404, page("Not found", "<p>no such viewer route</p>")),
@@ -324,5 +385,37 @@ mod tests {
         assert_eq!(scc_engine::diagram::truncate_label("abc", 10), "abc");
         assert!(scc_engine::diagram::truncate_label("abcdefghij", 5).ends_with("..."));
         assert_eq!(esc("<a>&"), "&lt;a&gt;&amp;");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn overview_page_renders_plugin_panels() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+        let plugdir = root.join(".scc").join("plugins").join("acme.panel");
+        std::fs::create_dir_all(&plugdir).unwrap();
+        std::fs::write(
+            plugdir.join("scc-plugin.toml"),
+            "[plugin]\nid = \"acme.panel\"\nname = \"P\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"viewer.panel\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"viewer-panel:acme.panel\" = {priority=1}\n\n[permissions]\nrepo_read = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugdir.join("plugin.py"),
+            "import json\nprint(json.dumps({'output': {'title': 'Taint', 'html': '<p>panel-body</p>'}}))\n",
+        )
+        .unwrap();
+        scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+        let store = scc_engine::workspace::open_store(&root).unwrap();
+        let html = overview_page(&store).unwrap();
+        assert!(html.contains("panel-body"), "overview must render plugin panels: {html}");
+        assert!(html.contains("Taint"), "panel title rendered: {html}");
+        let (status, body) = serve_viewer(&store, "/");
+        assert_eq!(status, 200);
+        assert!(body.contains("panel-body"), "{body}");
+        let (status, body) = serve_viewer(&store, "/panels");
+        assert_eq!(status, 200);
+        assert!(body.contains("panel-body"), "{body}");
     }
 }

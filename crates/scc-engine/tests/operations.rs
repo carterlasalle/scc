@@ -363,6 +363,12 @@ fn spec_section_81_aliases_resolve() {
         let v = scc_engine::invoke(&root, op, input.clone());
         assert!(v.is_ok(), "{op} must resolve: {v:?}");
     }
+    let comps = scc_engine::invoke(&root, "model.components", json!({})).unwrap();
+    assert!(comps.is_array() && comps.get("repository").is_none(), "model.components must be graph.entities list: {comps}");
+    let flows = scc_engine::invoke(&root, "model.flows", json!({})).unwrap();
+    assert!(flows.is_array() && flows.get("repository").is_none(), "model.flows must be graph.flows list: {flows}");
+    let invs = scc_engine::invoke(&root, "model.invariants", json!({})).unwrap();
+    assert!(invs.is_array() && invs.get("repository").is_none(), "model.invariants must be architecture.invariants list: {invs}");
     // context.docs without Context7 configured fails LOUDLY (never fake docs).
     let e = scc_engine::invoke(&root, "context.docs", json!({"dependency": "serde"}));
     assert!(e.is_err() && e.unwrap_err().to_string().contains("Context7"), "docs must fail loudly unconfigured");
@@ -537,6 +543,12 @@ fn operations_schema_comes_from_request_types() {
     // Unknown ops fail loudly.
     let e = scc_engine::invoke(&root, "operations.schema", serde_json::json!({"id": "nope.nope"}));
     assert!(e.is_err(), "{e:?}");
+    let sel = scc_engine::invoke(&root, "operations.schema", serde_json::json!({"id": "selection.budget"})).unwrap();
+    assert!(sel.to_string().contains("budget"), "selection schema names budget: {sel}");
+    let contrib = scc_engine::invoke(&root, "operations.schema", serde_json::json!({"id": "plugins.contribute"})).unwrap();
+    assert!(contrib.to_string().contains("plugin"), "contribution schema names plugin: {contrib}");
+    let imp = scc_engine::invoke(&root, "operations.schema", serde_json::json!({"id": "import.plugin"})).unwrap();
+    assert!(imp.to_string().contains("plugin"), "import.plugin schema names plugin: {imp}");
 }
 
 #[test]

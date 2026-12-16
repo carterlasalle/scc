@@ -117,94 +117,280 @@ fn with_provenance(plugin_id: &str, version: &str, operation: &str, mut output: 
 pub fn startup_sections(
     root: &std::path::Path,
     config: &scc_indexer::Config,
-) -> (String, Vec<String>) {
+) -> crate::Result<(String, Vec<String>)> {
     let ap = active(root, config);
     let mut out = String::new();
     let mut notes: Vec<String> = Vec::new();
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|p| {
-            p.manifest.extensions.iter().filter(|e| e.extension_type == "startup-section").map(|e| {
-                (p.manifest.id.clone(), e.id.clone(), p.manifest.failure_policy.clone())
-            })
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|p| p.manifest.id == pid).cloned() {
+    let specs = ordered_extension_specs(&ap, "startup-section", None, false)?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
             Some(p) => p,
             None => continue,
         };
-        let input = serde_json::json!({"section": ext_id});
+        let input = serde_json::json!({"section": spec.ext_id});
         match scc_plugin_host::call(&plug, "startup.section", input, None) {
             Ok(v) => {
                 let text = v.get("section").and_then(|s| s.as_str()).unwrap_or("");
                 if !text.trim().is_empty() {
-                    out.push_str(&format!("\n# PLUGIN STARTUP SECTION {ext_id} (from {pid} — plugin content, not verified facts)\n"));
+                    out.push_str(&format!("\n# PLUGIN STARTUP SECTION {} (from {} — plugin content, not verified facts)\n", spec.ext_id, spec.plugin_id));
                     out.push_str(text.trim());
                     out.push('\n');
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    out.push_str(&format!("\nPLUGIN STARTUP SECTION {ext_id} from {pid} FAILED: {e}\n"));
-                } else {
-                    notes.push(format!("startup section {ext_id} from {pid} skipped ({e})"));
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "startup section {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
+                notes.push(format!("startup section {} from {} skipped ({e})", spec.ext_id, spec.plugin_id));
             }
         }
     }
-    (out, notes)
+    notes.extend(ap.diagnostics.iter().map(diagnostic_note));
+    Ok((out, notes))
 }
 
 /// Verify-diagnostic contributions (§124 item 30): every
 /// `verify-diagnostic:*` extension renders one findings section into the
 /// verify pack via the plugin's `verify.diagnostic` op (no input).
 /// Output `diagnostic` markdown is spliced verbatim under a provenance
-/// header. Failures follow policy: required = hard error text inline,
-/// else skipped with a diagnostic note.
+/// header (`PLUGIN VERIFY DIAGNOSTIC <id> from <plugin>`).
+/// Failures follow policy: required = hard error, else skipped with a
+/// diagnostic note.
 // trace:v1 id=impl.scc-engine-plugins.verify-diagnostics work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn verify_diagnostics(
     root: &std::path::Path,
     config: &scc_indexer::Config,
-) -> (String, Vec<String>) {
+) -> crate::Result<(String, Vec<String>)> {
     let ap = active(root, config);
     let mut out = String::new();
     let mut notes: Vec<String> = Vec::new();
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|p| {
-            p.manifest.extensions.iter().filter(|e| e.extension_type == "verify-diagnostic").map(|e| {
-                (p.manifest.id.clone(), e.id.clone(), p.manifest.failure_policy.clone())
-            })
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|p| p.manifest.id == pid).cloned() {
+    let specs = ordered_extension_specs(&ap, "verify-diagnostic", None, false)?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
             Some(p) => p,
             None => continue,
         };
-        let input = serde_json::json!({"diagnostic": ext_id});
+        let input = serde_json::json!({"diagnostic": spec.ext_id});
         match scc_plugin_host::call(&plug, "verify.diagnostic", input, None) {
             Ok(v) => {
                 let text = v.get("diagnostic").and_then(|s| s.as_str()).unwrap_or("");
                 if !text.trim().is_empty() {
-                    out.push_str(&format!("\n# PLUGIN VERIFY DIAGNOSTIC {ext_id} (from {pid} — plugin content, not verified facts)\n"));
+                    out.push_str(&format!("\n# PLUGIN VERIFY DIAGNOSTIC {} (from {} — plugin content, not verified facts)\n", spec.ext_id, spec.plugin_id));
                     out.push_str(text.trim());
                     out.push('\n');
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    out.push_str(&format!("\n# PLUGIN VERIFY DIAGNOSTIC {ext_id} from {pid} FAILED: {e}\n"));
-                } else {
-                    notes.push(format!("verify diagnostic {ext_id} from {pid} skipped ({e})"));
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "verify diagnostic {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
+                notes.push(format!("verify diagnostic {} from {} skipped ({e})", spec.ext_id, spec.plugin_id));
             }
         }
     }
-    (out, notes)
+    notes.extend(ap.diagnostics.iter().map(diagnostic_note));
+    Ok((out, notes))
+}
+
+/// Normalize URL-bearing text for scheme checks: lowercase, decode common
+/// numeric/named HTML character references, and strip whitespace/control
+/// characters (browsers ignore those inside URL schemes).
+// trace:exempt reason=internal-detail
+fn normalize_url_scan(s: &str) -> String {
+    fn entity(s: &str) -> Option<(char, usize)> {
+        let rest = s.strip_prefix('&')?;
+        let (body, _) = rest.split_once(';')?;
+        let ch = if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)?
+        } else if let Some(dec) = body.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32)?
+        } else {
+            match body.to_ascii_lowercase().as_str() {
+                "colon" => ':',
+                "tab" => '\t',
+                "newline" => '\n',
+                "cr" => '\r',
+                "sol" => '/',
+                "period" => '.',
+                "lpar" => '(',
+                "rpar" => ')',
+                "amp" => '&',
+                _ => return None,
+            }
+        };
+        Some((ch, body.len() + 2))
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        if rest.starts_with('&') {
+            if let Some((ch, consumed)) = entity(rest) {
+                if !ch.is_ascii_whitespace() && !ch.is_ascii_control() {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                rest = &rest[consumed..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        if !ch.is_ascii_whitespace() && !ch.is_ascii_control() {
+            out.push(ch.to_ascii_lowercase());
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+// trace:exempt reason=internal-detail
+fn dangerous_url_text(s: &str) -> bool {
+    let normalized = normalize_url_scan(s);
+    normalized.contains("javascript:") || normalized.contains("vbscript:") || normalized.contains("data:text/html")
+}
+
+// trace:exempt reason=internal-detail
+fn attrs_are_unsafe(attrs: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+        {
+            i += 1;
+        }
+        if name_start == i {
+            i += 1;
+            continue;
+        }
+        let name = attrs[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value: Option<&str> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = Some(&attrs[start..i]);
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                {
+                    i += 1;
+                }
+                value = Some(&attrs[start..i]);
+            }
+        }
+        if name.starts_with("on") && name.len() > 2 && value.is_some() {
+            return true;
+        }
+        if value.is_some_and(dangerous_url_text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when plugin HTML contains script execution vectors: forbidden
+/// script-capable elements, inline event-handler attributes, or dangerous
+/// URL schemes (including entity/whitespace-obfuscated forms).
+// trace:exempt reason=internal-detail
+fn panel_html_is_safe(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    for tag in [
+        "script", "iframe", "object", "embed", "applet", "base", "link", "meta", "style",
+        "form", "template",
+    ] {
+        if lower.contains(&format!("<{tag}")) || lower.contains(&format!("</{tag}")) {
+            return false;
+        }
+    }
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            let mut j = start;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                match quote {
+                    Some(q) => {
+                        if c == q {
+                            quote = None;
+                        }
+                    }
+                    None => {
+                        if c == b'"' || c == b'\'' {
+                            quote = Some(c);
+                        } else if c == b'>' {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                if html[start..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!')
+                {
+                    return false;
+                }
+                break;
+            }
+            let tag = &html[start..j];
+            let lower_tag = tag.to_ascii_lowercase();
+            let trimmed = lower_tag.trim_start_matches(|c: char| c == '/' || c.is_whitespace());
+            let name_end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_')))
+                .unwrap_or(trimmed.len());
+            let name = &trimmed[..name_end];
+            if matches!(
+                name,
+                "script" | "iframe" | "object" | "embed" | "applet" | "base" | "link"
+                    | "meta" | "style" | "form" | "template"
+            ) {
+                return false;
+            }
+            if attrs_are_unsafe(&trimmed[name_end..]) {
+                return false;
+            }
+            if dangerous_url_text(&lower_tag) {
+                return false;
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    !dangerous_url_text(html)
 }
 
 /// Viewer-panel contributions (§124 item 32): every `viewer-panel:*`
@@ -212,56 +398,49 @@ pub fn verify_diagnostics(
 /// plugin's `viewer.panel` op (input: panel id). Output is data the CLI
 /// renders into the viewer nav/pages — never arbitrary JS (spec §104).
 /// Each panel carries provenance (plugin id + extension); required-panel
-/// failure is an inline error panel, else the panel is skipped with a note.
+/// failure is a hard error, else the panel is skipped with a note.
 // trace:v1 id=impl.scc-engine-plugins.viewer-panels work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn viewer_panels(
     root: &std::path::Path,
     config: &scc_indexer::Config,
-) -> (Vec<serde_json::Value>, Vec<String>) {
+) -> crate::Result<(Vec<serde_json::Value>, Vec<String>)> {
     let ap = active(root, config);
     let mut panels = Vec::new();
     let mut notes = Vec::new();
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|pl| {
-            pl.manifest.extensions.iter()
-                .filter(|e| e.extension_type == "viewer-panel")
-                .map(|e| (pl.manifest.id.clone(), e.id.clone(), pl.manifest.failure_policy.clone()))
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == pid).cloned() {
+    let specs = ordered_extension_specs(&ap, "viewer-panel", None, false)?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == spec.plugin_id).cloned() {
             Some(pl) => pl,
             None => continue,
         };
-        match scc_plugin_host::call(&plug, "viewer.panel", serde_json::json!({"panel": ext_id}), None) {
+        match scc_plugin_host::call(&plug, "viewer.panel", serde_json::json!({"panel": spec.ext_id}), None) {
             Ok(v) => {
-                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or(&ext_id).to_string();
+                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or(&spec.ext_id).to_string();
                 let html = v.get("html").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                // Spec §104: no arbitrary plugin JS in the viewer by
-                // default. Script-bearing panels are dropped loudly.
-                if html.to_lowercase().contains("<script") {
-                    notes.push(format!("viewer panel {ext_id} from {pid} skipped (inline <script> not allowed)"));
+                if !panel_html_is_safe(&html) {
+                    notes.push(format!(
+                        "viewer panel {} from {} skipped (unsafe script/event/URL HTML not allowed)",
+                        spec.ext_id, spec.plugin_id
+                    ));
                 } else if !html.trim().is_empty() {
                     panels.push(serde_json::json!({
-                        "id": ext_id, "plugin": pid, "title": title, "html": html,
+                        "id": spec.ext_id, "plugin": spec.plugin_id, "title": title, "html": html,
                     }));
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    panels.push(serde_json::json!({
-                        "id": ext_id, "plugin": pid, "title": ext_id,
-                        "html": format!("panel failed: {e}"),
-                    }));
-                } else {
-                    notes.push(format!("viewer panel {ext_id} from {pid} skipped ({e})"));
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "viewer panel {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
+                notes.push(format!("viewer panel {} from {} skipped ({e})", spec.ext_id, spec.plugin_id));
             }
         }
     }
-    (panels, notes)
+    notes.extend(ap.diagnostics.iter().map(diagnostic_note));
+    Ok((panels, notes))
 }
 
 /// Quota-policy overrides (§124 item 25): every `quota-policy:*`
@@ -273,22 +452,13 @@ pub fn viewer_panels(
 /// [0,1] at apply time (apply_quotas already clamps).
 // trace:v1 id=impl.scc-engine-plugins.quota-overrides work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn quota_overrides(
-    ap: &ActivePlugins,
+    ap: &mut ActivePlugins,
     req: &scc_api::SelectionRequest,
-) -> (Vec<(String, f64)>, Vec<scc_plugin_host::PluginDiagnostic>) {
+) -> crate::Result<Vec<(String, f64)>> {
     let mut out = Vec::new();
-    let mut notes = Vec::new();
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|pl| {
-            pl.manifest.extensions.iter()
-                .filter(|e| e.extension_type == "quota-policy")
-                .map(|e| (pl.manifest.id.clone(), e.id.clone(), pl.manifest.failure_policy.clone()))
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == pid).cloned() {
+    let specs = ordered_extension_specs(ap, "quota-policy", None, false)?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|pl| pl.manifest.id == spec.plugin_id).cloned() {
             Some(pl) => pl,
             None => continue,
         };
@@ -298,7 +468,7 @@ pub fn quota_overrides(
         let quotas: Vec<serde_json::Value> = req.quotas.clone().unwrap_or_default().into_iter().map(|q| {
             serde_json::json!({"kind": q.kind, "fraction": q.fraction})
         }).collect();
-        let input = serde_json::json!({"policy": ext_id, "ranked": ranked, "quotas": quotas});
+        let input = serde_json::json!({"policy": spec.ext_id, "ranked": ranked, "quotas": quotas});
         match scc_plugin_host::call(&plug, "selection.quotas", input, None) {
             Ok(v) => {
                 if let Some(arr) = v.get("quotas").and_then(|x| x.as_array()) {
@@ -312,16 +482,22 @@ pub fn quota_overrides(
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    notes.push(scc_plugin_host::PluginDiagnostic {
-                        plugin: pid, operation: "selection.quotas".into(),
-                        error: format!("quota policy {ext_id} failed: {e}"), action: "failed".into(),
-                    });
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "quota policy {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
+                ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
+                    plugin: spec.plugin_id.clone(),
+                    operation: "selection.quotas".into(),
+                    error: format!("quota policy {} failed: {e}", spec.ext_id),
+                    action: "skipped".into(),
+                });
             }
         }
     }
-    (out, notes)
+    Ok(out)
 }
 
 /// Budget-optimizer selection (§124 item 27): the single declaring
@@ -333,31 +509,26 @@ pub fn quota_overrides(
 /// loudly; an empty answer is honored (select nothing).
 // trace:v1 id=impl.scc-engine-plugins.budget-selection work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn budget_selection(
-    ap: &ActivePlugins,
+    ap: &mut ActivePlugins,
     req: &scc_api::SelectionRequest,
     items: &[scc_core::ContextItem],
     budget: usize,
 ) -> crate::Result<Option<Vec<String>>> {
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|pl| {
-            pl.manifest.extensions.iter()
-                .filter(|e| e.extension_type == "budget-optimizer")
-                .map(|e| (pl.manifest.id.clone(), e.id.clone(), pl.manifest.failure_policy.clone()))
-        })
-        .collect();
+    let specs = ordered_extension_specs(ap, "budget-optimizer", None, false)?;
     if specs.is_empty() {
         return Ok(None);
     }
     if specs.len() > 1 {
-        let who: Vec<String> = specs.iter().map(|(pid, eid, _)| format!("{eid} from {pid}")).collect();
+        let who: Vec<String> = specs.iter().map(|s| format!("{} from {}", s.ext_id, s.plugin_id)).collect();
         return Err(crate::EngineError::Other(format!(
             "multiple budget-optimizer extensions compete ({}) — exclusive policy slot needs explicit configuration (spec §32)",
             who.join(", ")
         )));
     }
-    let (pid, ext_id, policy) = &specs[0];
+    let spec = &specs[0];
+    let pid = &spec.plugin_id;
+    let ext_id = &spec.ext_id;
+    let policy = &spec.policy;
     let plug = ap.plugins.iter().find(|pl| &pl.manifest.id == pid).cloned()
         .ok_or_else(|| crate::EngineError::Other(format!("budget optimizer plugin {pid} vanished")))?;
     let ranked: Vec<serde_json::Value> = req.ranked.iter().map(|e| {
@@ -388,6 +559,12 @@ pub fn budget_selection(
                     "budget optimizer {ext_id} from {pid} failed: {e}"
                 )))
             } else {
+                ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
+                    plugin: pid.clone(),
+                    operation: "selection.optimize".into(),
+                    error: format!("budget optimizer {ext_id} failed: {e}"),
+                    action: "skipped".into(),
+                });
                 Ok(None)
             }
         }
@@ -403,29 +580,24 @@ pub fn budget_selection(
 /// empty answer is honored (select nothing).
 // trace:v1 id=impl.scc-engine-plugins.diversity-selection work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn diversity_selection(
-    ap: &ActivePlugins,
+    ap: &mut ActivePlugins,
     req: &scc_api::SelectionRequest,
 ) -> crate::Result<Option<Vec<String>>> {
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|pl| {
-            pl.manifest.extensions.iter()
-                .filter(|e| e.extension_type == "diversity-policy")
-                .map(|e| (pl.manifest.id.clone(), e.id.clone(), pl.manifest.failure_policy.clone()))
-        })
-        .collect();
+    let specs = ordered_extension_specs(ap, "diversity-policy", None, false)?;
     if specs.is_empty() {
         return Ok(None);
     }
     if specs.len() > 1 {
-        let who: Vec<String> = specs.iter().map(|(pid, eid, _)| format!("{eid} from {pid}")).collect();
+        let who: Vec<String> = specs.iter().map(|s| format!("{} from {}", s.ext_id, s.plugin_id)).collect();
         return Err(crate::EngineError::Other(format!(
             "multiple diversity-policy extensions compete ({}) — exclusive policy slot needs explicit configuration (spec §32)",
             who.join(", ")
         )));
     }
-    let (pid, ext_id, policy) = &specs[0];
+    let spec = &specs[0];
+    let pid = &spec.plugin_id;
+    let ext_id = &spec.ext_id;
+    let policy = &spec.policy;
     let plug = ap.plugins.iter().find(|pl| &pl.manifest.id == pid).cloned()
         .ok_or_else(|| crate::EngineError::Other(format!("diversity plugin {pid} vanished")))?;
     let ranked: Vec<serde_json::Value> = req.ranked.iter().map(|e| {
@@ -459,6 +631,12 @@ pub fn diversity_selection(
                     "diversity policy {ext_id} from {pid} failed: {e}"
                 )))
             } else {
+                ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
+                    plugin: pid.clone(),
+                    operation: "selection.diversify".into(),
+                    error: format!("diversity policy {ext_id} failed: {e}"),
+                    action: "skipped".into(),
+                });
                 Ok(None)
             }
         }
@@ -506,8 +684,16 @@ pub fn promote_sidecar(
         let exact = a.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
         let prov = if exact { "RESOLVED" } else { "INFERRED" };
         let ev: Vec<serde_json::Value> = a.get("evidence").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let digest = blake3::hash(
+            format!(
+                "{sub}\0{pred}\0{obj}\0{prov}\0{}\0{i}\0{}",
+                conf.to_bits(),
+                serde_json::Value::Array(ev.clone())
+            )
+            .as_bytes(),
+        );
         rels.push(serde_json::json!({
-            "id": format!("plugin:{plugin_id}/promoted/{i}"),
+            "id": format!("plugin:{plugin_id}/promoted/{}", &digest.to_hex()[..16]),
             "subject": sub, "predicate": pred, "object": obj,
             "provenance": prov, "confidence": conf, "evidence": ev,
         }));
@@ -522,80 +708,11 @@ pub fn promote_sidecar(
 /// Deterministic extension order (§19): priority ascending, plugin id
 /// ascending, then before/after DAG edges. Unknown references and cycles
 /// are startup errors — never silent misordering.
-// trace:exempt reason=internal-detail
-pub struct ExtensionOrder {
-    pub extension_type: String,
-    pub id: String,
-    pub priority: i32,
-    pub after: Vec<String>,
-    pub before: Vec<String>,
-}
-
-// trace:exempt reason=internal-detail
-impl ExtensionOrder {
-    // trace:exempt reason=internal-detail
-    pub fn key(&self) -> String { format!("{}:{}", self.extension_type, self.id) }
-}
+pub use scc_plugin_host::ExtensionOrder;
 
 // trace:v1 id=impl.scc-engine-plugins.order-extensions work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn order_extensions(extensions: &[ExtensionOrder]) -> crate::Result<Vec<usize>> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let n = extensions.len();
-    // Node key: canonical `type:id`.
-    let key_of = |i: usize| -> String { extensions[i].key() };
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    for i in 0..n {
-        let k = key_of(i);
-        if index.insert(k.clone(), i).is_some() {
-            return Err(crate::EngineError::Other(format!("duplicate extension registration '{k}'")));
-        }
-    }
-    // Edges: after(X) means X -> self; before(Y) means self -> Y.
-    let mut preds: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut succs: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    for i in 0..n {
-        for a in &extensions[i].after {
-            let j = *index.get(a).ok_or_else(|| {
-                crate::EngineError::Other(format!("extension '{}' orders after unknown '{}'", key_of(i), a))
-            })?;
-            if j != i {
-                preds[i].insert(j);
-                succs[j].insert(i);
-            }
-        }
-        for b in &extensions[i].before {
-            let j = *index.get(b).ok_or_else(|| {
-                crate::EngineError::Other(format!("extension '{}' orders before unknown '{}'", key_of(i), b))
-            })?;
-            if j != i {
-                succs[i].insert(j);
-                preds[j].insert(i);
-            }
-        }
-    }
-    // Kahn with (priority, plugin-id, index) tie-break — deterministic.
-    let mut ready: Vec<usize> = (0..n).filter(|&i| preds[i].is_empty()).collect();
-    let sort_key = |i: &usize| (extensions[*i].priority, extensions[*i].id.clone(), *i);
-    ready.sort_by_key(sort_key);
-    let mut out = Vec::with_capacity(n);
-    while let Some(i) = ready.first().cloned() {
-        ready.remove(0);
-        out.push(i);
-        let mut newly: Vec<usize> = Vec::new();
-        for &j in &succs[i] {
-            preds[j].remove(&i);
-            if preds[j].is_empty() {
-                newly.push(j);
-            }
-        }
-        ready.extend(newly);
-        ready.sort_by_key(sort_key);
-    }
-    if out.len() != n {
-        let stuck: Vec<String> = (0..n).filter(|i| !out.contains(i)).map(key_of).collect();
-        return Err(crate::EngineError::Other(format!("extension ordering cycle: {}", stuck.join(", "))));
-    }
-    Ok(out)
+    scc_plugin_host::order_extensions(extensions).map_err(crate::EngineError::Other)
 }
 
 /// Manifest extensions flattened to ordering entries, in plugin order.
@@ -608,6 +725,74 @@ pub(crate) fn collect_extensions(ap: &ActivePlugins) -> Vec<ExtensionOrder> {
         }
     }
     out
+}
+
+/// One extension/plugin hook participant in deterministic DAG order.
+// trace:exempt reason=internal-detail
+#[derive(Debug, Clone)]
+pub(crate) struct ExtensionSpec {
+    pub plugin_id: String,
+    pub ext_id: String,
+    pub policy: String,
+}
+
+/// Extensions of `extension_type` in DAG execution order, optionally
+/// including plugins that only declare the legacy operation. When
+/// `dedup_plugin` is true a plugin contributes at most once for the hook.
+// trace:exempt reason=internal-detail
+pub(crate) fn ordered_extension_specs(
+    ap: &ActivePlugins,
+    extension_type: &str,
+    legacy_operation: Option<&str>,
+    dedup_plugin: bool,
+) -> crate::Result<Vec<ExtensionSpec>> {
+    let refs = scc_plugin_host::ordered_extension_refs(&ap.plugins)
+        .map_err(crate::EngineError::Other)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (pi, ei) in refs {
+        let p = &ap.plugins[pi];
+        let e = &p.manifest.extensions[ei];
+        if e.extension_type != extension_type {
+            continue;
+        }
+        if dedup_plugin && !seen.insert(pi) {
+            continue;
+        }
+        out.push(ExtensionSpec {
+            plugin_id: p.manifest.id.clone(),
+            ext_id: e.id.clone(),
+            policy: p.manifest.failure_policy.clone(),
+        });
+    }
+    if let Some(op) = legacy_operation {
+        for (pi, p) in ap.plugins.iter().enumerate() {
+            if !p.manifest.operations.iter().any(|o| o == op) {
+                continue;
+            }
+            if p.manifest
+                .extensions
+                .iter()
+                .any(|e| e.extension_type == extension_type)
+            {
+                continue;
+            }
+            if dedup_plugin && !seen.insert(pi) {
+                continue;
+            }
+            out.push(ExtensionSpec {
+                plugin_id: p.manifest.id.clone(),
+                ext_id: String::new(),
+                policy: p.manifest.failure_policy.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+// trace:exempt reason=internal-detail
+fn diagnostic_note(d: &scc_plugin_host::PluginDiagnostic) -> String {
+    format!("plugin {} {} {}: {}", d.plugin, d.operation, d.action, d.error)
 }
 
 /// Validate a plugin contribution batch (§24): entity ids and kinds present,
@@ -639,6 +824,7 @@ pub fn validate_contribution(
     let entities = batch.get("entities").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let relationships = batch.get("relationships").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let evidence = batch.get("evidence").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let namespace = format!("plugin:{plugin_id}/");
     let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for e in store.all_entities()? {
         ids.insert(e.id);
@@ -649,12 +835,17 @@ pub fn validate_contribution(
         if id.is_empty() {
             return Err(crate::EngineError::Other(format!("contribution entity #{i}: missing id")));
         }
+        if id.starts_with("plugin:") && !id.starts_with(&namespace) {
+            return Err(crate::EngineError::Other(format!(
+                "contribution entity '{id}': id must be namespaced '{namespace}...'"
+            )));
+        }
         if kind.is_empty() {
             return Err(crate::EngineError::Other(format!("contribution entity '{id}': missing kind")));
         }
-        if kind.contains('/') && !kind.starts_with("plugin:") {
+        if (kind.contains('/') || kind.starts_with("plugin:")) && !kind.starts_with(&namespace) {
             return Err(crate::EngineError::Other(format!(
-                "contribution entity '{id}': custom kind '{kind}' must be namespaced 'plugin:<id>/...'"
+                "contribution entity '{id}': custom kind '{kind}' must be namespaced '{namespace}...'"
             )));
         }
         ids.insert(id.to_string());
@@ -665,12 +856,18 @@ pub fn validate_contribution(
             r.get("predicate").and_then(|v| v.as_str()).unwrap_or(""),
             r.get("object").and_then(|v| v.as_str()).unwrap_or(""),
         );
+        let rid = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if rid.starts_with("plugin:") && !rid.starts_with(&namespace) {
+            return Err(crate::EngineError::Other(format!(
+                "contribution relationship '{rid}': id must be namespaced '{namespace}...'"
+            )));
+        }
         if sub.is_empty() || pred.is_empty() || obj.is_empty() {
             return Err(crate::EngineError::Other(format!("contribution relationship #{i}: subject/predicate/object required")));
         }
-        if pred.contains('/') && !pred.starts_with("plugin:") {
+        if (pred.contains('/') || pred.starts_with("plugin:")) && !pred.starts_with(&namespace) {
             return Err(crate::EngineError::Other(format!(
-                "contribution relationship #{i}: custom predicate '{pred}' must be namespaced 'plugin:<id>/...'"
+                "contribution relationship #{i}: custom predicate '{pred}' must be namespaced '{namespace}...'"
             )));
         }
         for end in [sub, obj] {
@@ -682,8 +879,14 @@ pub fn validate_contribution(
         }
     }
     for (i, e) in evidence.iter().enumerate() {
-        if e.get("id").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+        let eid = e.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if eid.is_empty() {
             return Err(crate::EngineError::Other(format!("contribution evidence #{i}: missing id")));
+        }
+        if eid.starts_with("plugin:") && !eid.starts_with(&namespace) {
+            return Err(crate::EngineError::Other(format!(
+                "contribution evidence '{eid}': id must be namespaced '{namespace}...'"
+            )));
         }
     }
     // Provenance-stamp every record (§25) before commit.
@@ -759,6 +962,9 @@ pub fn commit_contribution(
         counts.2 += 1;
     }
     store.batch_end().map_err(crate::EngineError::Store)?;
+    store
+        .bump_epoch(scc_store::ModelEpochKind::Evidence)
+        .map_err(crate::EngineError::Store)?;
     let n_diag = checked.get("diagnostics").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     Ok(serde_json::json!({"entities": counts.0, "relationships": counts.1, "evidence": counts.2, "diagnostics": n_diag}))
 }
@@ -777,48 +983,38 @@ pub fn context_sections(
     goal: &str,
     files: &[String],
     symbols: &[String],
-) -> String {
-    let mut ap = active(root, config);
-    // Deterministic order: registration order (plugin discovery is sorted).
+) -> crate::Result<(String, Vec<String>)> {
+    let ap = active(root, config);
     let mut out = String::new();
-    let specs: Vec<(String, String, String)> = ap
-        .plugins
-        .iter()
-        .flat_map(|p| {
-            p.manifest.extensions.iter().filter(|e| e.extension_type == "context-section").map(|e| {
-                (p.manifest.id.clone(), e.id.clone(), p.manifest.failure_policy.clone())
-            })
-        })
-        .collect();
-    for (pid, ext_id, policy) in specs {
-        let plug = match ap.plugins.iter().find(|p| p.manifest.id == pid).cloned() {
+    let mut notes = Vec::new();
+    let specs = ordered_extension_specs(&ap, "context-section", None, false)?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
             Some(p) => p,
             None => continue,
         };
-        let input = serde_json::json!({"goal": goal, "files": files, "symbols": symbols, "section": ext_id});
+        let input = serde_json::json!({"goal": goal, "files": files, "symbols": symbols, "section": spec.ext_id});
         match scc_plugin_host::call(&plug, "context.section", input, None) {
             Ok(v) => {
                 if let Some(section) = v.get("section").and_then(|s| s.as_str()) {
                     if !section.trim().is_empty() {
-                        out.push_str(&format!("\n# PLUGIN SECTION {ext_id} (from {pid} — plugin content, not verified facts)\n"));
+                        out.push_str(&format!("\n# PLUGIN SECTION {} (from {} — plugin content, not verified facts)\n", spec.ext_id, spec.plugin_id));
                         out.push_str(section.trim());
                         out.push('\n');
                     }
                 }
             }
             Err(e) => {
-                if policy == "required" {
-                    out.push_str(&format!("\n# PLUGIN SECTION {ext_id} FAILED (from {pid}): {e}\n"));
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "context section {} from {} failed: {e}",
+                        spec.ext_id, spec.plugin_id
+                    )));
                 }
-                ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
-                    plugin: pid, operation: "context.section".into(), error: e.to_string(),
-                    action: if policy == "required" { "failed".into() } else { "skipped".into() },
-                });
+                notes.push(format!("context section {} from {} skipped ({e})", spec.ext_id, spec.plugin_id));
             }
         }
     }
-    // Diagnostics outlive the call: stash count in a trailing marker the
-    // pack warnings channel can surface (no silent skips).
-    let _ = ap;
-    out
+    notes.extend(ap.diagnostics.iter().map(diagnostic_note));
+    Ok((out, notes))
 }

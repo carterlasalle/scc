@@ -166,25 +166,45 @@ impl<'a> Ranker<'a> {
         object: &str,
         base: f64,
     ) -> (Option<(String, f64)>, Vec<String>) {
-        let mut acc: Option<(String, f64)> = None;
+        let mut running = base;
+        let mut changed = false;
+        let mut vetoed = false;
         let mut applied = Vec::new();
         for c in contributors {
-            // Chain over the running value: re-resolve base through acc.
-            let current = match &acc {
-                None => base,
-                Some((m, v)) => apply_edge_weight(base, m, *v),
-            };
-            if let Some((mode, value)) = c(subject, predicate, object, current) {
+            if let Some((mode, value)) = c(subject, predicate, object, running) {
                 match mode.as_str() {
-                    "add" | "multiply" | "replace" | "veto" => {
-                        applied.push(mode.clone());
-                        acc = Some((mode, value));
+                    "add" => {
+                        running += value;
+                        changed = true;
+                        applied.push(mode);
+                    }
+                    "multiply" => {
+                        running *= value;
+                        changed = true;
+                        applied.push(mode);
+                    }
+                    "replace" => {
+                        running = value;
+                        changed = true;
+                        applied.push(mode);
+                    }
+                    "veto" => {
+                        running = 0.0;
+                        changed = true;
+                        vetoed = true;
+                        applied.push(mode);
                     }
                     _ => {}
                 }
             }
         }
-        (acc, applied)
+        if vetoed {
+            (Some(("veto".into(), 0.0)), applied)
+        } else if changed {
+            (Some(("replace".into(), running)), applied)
+        } else {
+            (None, applied)
+        }
     }
 
     /// Engine required-coverage base set (entry ids `build_surface`
@@ -382,7 +402,11 @@ impl<'a> Ranker<'a> {
                         + w.novelty.unwrap_or(pr::NOVELTY_WEIGHT) * 0.0
                 }
             };
-            let scale = 1.0 / (1.0 - scc_context::pagerank::SEMANTIC_WEIGHT);
+            let scale = if profile_w.is_some() || semantic_src.is_some() {
+                1.0
+            } else {
+                1.0 / (1.0 - scc_context::pagerank::SEMANTIC_WEIGHT)
+            };
             let novelty_w = profile_w.as_ref().and_then(|w| w.novelty).unwrap_or(scc_context::pagerank::NOVELTY_WEIGHT);
             let total = blend * scale + novelty_w * novelty;
             let mut plugin_features = std::collections::BTreeMap::new();
@@ -429,8 +453,8 @@ impl<'a> Ranker<'a> {
                 it.reasons.push(format!("rank-nodes({node_count})"));
             }
         }
-        for r in &hooks.rerankers { r(&mut items, goal); }
         items.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.id.cmp(&b.id)));
+        for r in &hooks.rerankers { r(&mut items, goal); }
         items.truncate(req.limit.max(1));
         for (i, it) in items.iter_mut().enumerate() { it.position = i + 1; }
         let mut warnings = Vec::new();
@@ -594,6 +618,16 @@ pub type ScalarOverrideProvider =
 // trace:exempt reason=internal-detail
 pub type SimilarityFn = std::sync::Arc<dyn Fn(&str, &str, Option<&str>, Option<&str>) -> f64 + Send + Sync>;
 
+// trace:exempt reason=internal-detail
+#[derive(Default)]
+pub struct HookEvents {
+    pub diagnostics: Vec<scc_plugin_host::PluginDiagnostic>,
+    pub required_error: Option<String>,
+}
+
+// trace:exempt reason=internal-detail
+pub type HookEventsRef = std::sync::Arc<parking_lot::Mutex<HookEvents>>;
+
 #[derive(Default)]
 // trace:exempt reason=internal-detail
 pub struct RankHooks {
@@ -601,6 +635,7 @@ pub struct RankHooks {
     pub features: Vec<RankFeatureFn>,
     pub rerankers: Vec<RerankerFn>,
     pub edge_weights: Vec<EdgeWeightFn>,
+    pub(crate) events: Option<HookEventsRef>,
     /// Pairwise item similarity for MMR diversification. First provider
     /// returning a nonzero value wins (deterministic chain order);
     /// the built-in default (same-group => 1.0) runs last.
@@ -633,6 +668,28 @@ pub struct RankHooks {
     /// change_risk, novelty). Missing keys keep default weights.
     /// Applied inside the same linear math; recorded in reasons.
     pub profiles: std::collections::BTreeMap<String, BlendWeights>,
+}
+
+// trace:exempt reason=internal-detail
+impl RankHooks {
+    /// Build hooks carrying a shared sink for hook failures/diagnostics.
+    pub(crate) fn with_events() -> (Self, HookEventsRef) {
+        let events: HookEventsRef =
+            std::sync::Arc::new(parking_lot::Mutex::new(HookEvents::default()));
+        let hooks = RankHooks {
+            events: Some(events.clone()),
+            ..RankHooks::default()
+        };
+        (hooks, events)
+    }
+
+    /// Drain failures/diagnostics recorded by hooks since the last call.
+    pub(crate) fn take_events(&self) -> HookEvents {
+        match &self.events {
+            Some(events) => std::mem::take(&mut *events.lock()),
+            None => HookEvents::default(),
+        }
+    }
 }
 
 /// First-`Some`-wins override resolution: providers abstain with

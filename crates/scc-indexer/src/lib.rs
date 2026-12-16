@@ -58,6 +58,8 @@ pub enum IndexError {
     ConfigRefs(String),
     #[error("failures: {0}")]
     Failures(String),
+    #[error("plugins: {0}")]
+    Plugins(String),
     #[error("no source files matched; nothing to index")]
     Empty,
 }
@@ -186,28 +188,51 @@ fn merge_plugin_extraction(
     f: &ScannedFile,
     content: &str,
     ef: &mut ExtractedFile,
-) {
+) -> Result<(), String> {
     let plugins = scc_plugin_host::discover(root);
-    let extractors: Vec<_> = plugins
-        .into_iter()
-        .filter(|p| {
-            p.manifest.extensions.iter().any(|e| e.extension_type == "extractor")
-                || p.manifest.operations.iter().any(|o| o == "extraction.extract")
-        })
-        .collect();
-    if extractors.is_empty() {
-        return;
+    let refs = scc_plugin_host::ordered_extension_refs(&plugins)?;
+    let mut ordered: Vec<usize> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (pi, ei) in refs {
+        if plugins[pi].manifest.extensions[ei].extension_type != "extractor" {
+            continue;
+        }
+        if seen.insert(pi) {
+            ordered.push(pi);
+        }
     }
-    for plug in &extractors {
+    for (pi, p) in plugins.iter().enumerate() {
+        if seen.contains(&pi) {
+            continue;
+        }
+        if p.manifest
+            .operations
+            .iter()
+            .any(|o| o == "extraction.extract")
+        {
+            ordered.push(pi);
+        }
+    }
+    for pi in ordered {
+        let plug = &plugins[pi];
         let input = serde_json::json!({
             "path": f.path, "language": f.language.as_str(), "content": content,
         });
         let out = match scc_plugin_host::call(plug, "extraction.extract", input, None) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                if plug.manifest.failure_policy == "required" {
+                    return Err(format!(
+                        "extractor plugin {} failed: {e}",
+                        plug.manifest.id
+                    ));
+                }
+                continue;
+            }
         };
         merge_extracted_rows(ef, &out);
     }
+    Ok(())
 }
 
 pub fn semantic_config_hash(config: &Config) -> String {
@@ -503,7 +528,8 @@ impl Indexer {
                 }
             };
             let mut ef = self.extract(f, &content);
-            merge_plugin_extraction(&self.store.root, f, &content, &mut ef);
+            merge_plugin_extraction(&self.store.root, f, &content, &mut ef)
+                .map_err(IndexError::Plugins)?;
             let cfg_hits = configrefs::scan_config_refs(&content, f.language.as_str());
             let fail_hits = failures::scan_failures(&content, f.language.as_str());
             index.add_file(path, &ef.symbols);
@@ -989,7 +1015,8 @@ impl Indexer {
             };
             self.store.purge_path(p)?;
             let mut ef = self.extract(f, &content);
-            merge_plugin_extraction(&self.store.root, f, &content, &mut ef);
+            merge_plugin_extraction(&self.store.root, f, &content, &mut ef)
+                .map_err(IndexError::Plugins)?;
             let cfg_hits = configrefs::scan_config_refs(&content, f.language.as_str());
             let fail_hits = failures::scan_failures(&content, f.language.as_str());
             index.add_file(p, &ef.symbols);

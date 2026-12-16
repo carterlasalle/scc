@@ -7,7 +7,7 @@
 //! executes code it was not granted (spec 21).
 
 use scc_plugin_api::{Permission, PluginManifest, PluginRequest, PluginResponse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 // trace:exempt reason=internal-detail
@@ -88,6 +88,107 @@ pub fn apply_grants(plugins: &mut [LoadedPlugin], grants: &BTreeMap<String, Vec<
         if let Some(g) = grants.get(&p.manifest.id) { p.grants = g.clone(); }
         else { p.grants = p.manifest.permissions.clone(); }
     }
+}
+
+/// Deterministic extension order (§19): priority ascending, plugin id
+/// ascending, then before/after DAG edges. Unknown references and cycles
+/// are startup errors — never silent misordering.
+// trace:exempt reason=internal-detail
+#[derive(Debug, Clone)]
+pub struct ExtensionOrder {
+    pub extension_type: String,
+    pub id: String,
+    pub priority: i32,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+}
+
+// trace:exempt reason=internal-detail
+impl ExtensionOrder {
+    // trace:exempt reason=internal-detail
+    pub fn key(&self) -> String { format!("{}:{}", self.extension_type, self.id) }
+}
+
+// trace:exempt reason=internal-detail
+pub fn order_extensions(extensions: &[ExtensionOrder]) -> Result<Vec<usize>, String> {
+    let n = extensions.len();
+    // Node key: canonical `type:id`.
+    let key_of = |i: usize| -> String { extensions[i].key() };
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..n {
+        let k = key_of(i);
+        if index.insert(k.clone(), i).is_some() {
+            return Err(format!("duplicate extension registration '{k}'"));
+        }
+    }
+    // Edges: after(X) means X -> self; before(Y) means self -> Y.
+    let mut preds: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut succs: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for i in 0..n {
+        for a in &extensions[i].after {
+            let j = *index.get(a).ok_or_else(|| {
+                format!("extension '{}' orders after unknown '{}'", key_of(i), a)
+            })?;
+            if j != i {
+                preds[i].insert(j);
+                succs[j].insert(i);
+            }
+        }
+        for b in &extensions[i].before {
+            let j = *index.get(b).ok_or_else(|| {
+                format!("extension '{}' orders before unknown '{}'", key_of(i), b)
+            })?;
+            if j != i {
+                succs[i].insert(j);
+                preds[j].insert(i);
+            }
+        }
+    }
+    // Kahn with (priority, plugin-id, index) tie-break — deterministic.
+    let mut ready: Vec<usize> = (0..n).filter(|&i| preds[i].is_empty()).collect();
+    let sort_key = |i: &usize| (extensions[*i].priority, extensions[*i].id.clone(), *i);
+    ready.sort_by_key(sort_key);
+    let mut out = Vec::with_capacity(n);
+    while let Some(i) = ready.first().cloned() {
+        ready.remove(0);
+        out.push(i);
+        let mut newly: Vec<usize> = Vec::new();
+        for &j in &succs[i] {
+            preds[j].remove(&i);
+            if preds[j].is_empty() {
+                newly.push(j);
+            }
+        }
+        ready.extend(newly);
+        ready.sort_by_key(sort_key);
+    }
+    if out.len() != n {
+        let stuck: Vec<String> = (0..n).filter(|i| !out.contains(i)).map(key_of).collect();
+        return Err(format!("extension ordering cycle: {}", stuck.join(", ")));
+    }
+    Ok(out)
+}
+
+/// Flattened manifest extensions in deterministic DAG execution order as
+/// `(plugin_index, extension_index)` pairs into the supplied plugin slice.
+// trace:exempt reason=internal-detail
+pub fn ordered_extension_refs(plugins: &[LoadedPlugin]) -> Result<Vec<(usize, usize)>, String> {
+    let mut orders = Vec::new();
+    let mut refs = Vec::new();
+    for (pi, p) in plugins.iter().enumerate() {
+        for (ei, e) in p.manifest.extensions.iter().enumerate() {
+            orders.push(ExtensionOrder {
+                extension_type: e.extension_type.clone(),
+                id: e.id.clone(),
+                priority: e.priority,
+                after: e.after.clone(),
+                before: e.before.clone(),
+            });
+            refs.push((pi, ei));
+        }
+    }
+    let order = order_extensions(&orders)?;
+    Ok(order.into_iter().map(|i| refs[i]).collect())
 }
 
 // trace:exempt reason=internal-detail
