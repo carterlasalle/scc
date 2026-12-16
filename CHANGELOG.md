@@ -5,6 +5,13 @@
 Benchmark-recovery items from #21. Availability, retrieval placement, and
 noise-model fixes — no new features.
 
+- **`scc diagram` is a component graph by default.** The default output
+  drops per-symbol flow subgraphs (opt back in with `--flows` /
+  `export.diagram {"flows":true}`), edges collapse per
+  (from, to, predicate) and carry the composite's `depends_on` call count
+  (`depends_on x12`) instead of one unweighted line per duplicate, the
+  per-source cap keeps the strongest edges, and the SVG lays boxes out in
+  dependency layers with arrowed edges instead of a 4-column strip.
 - **Component clustering scaling.** The greedy merge (`scc-graph`) no longer
   recomputes each cluster pair's linkage from the full `n x n` region matrix
   on every iteration (O(n^5)); each cluster pair keeps its `(max, sum, count)`
