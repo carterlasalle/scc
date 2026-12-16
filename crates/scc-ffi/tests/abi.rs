@@ -42,7 +42,8 @@ fn null_inputs_yield_error_json_never_null() {
     assert!(!p.is_null());
     let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
     unsafe { scc_ffi::scc_string_free(p); }
-    assert!(s.contains("error"), "{s}");
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert!(v.get("error").is_some(), "{v}");
     let p = unsafe {
         scc_ffi::scc_invoke_json(
             CString::new(".").unwrap().as_ptr(),
@@ -51,7 +52,10 @@ fn null_inputs_yield_error_json_never_null() {
         )
     };
     assert!(!p.is_null());
+    let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
     unsafe { scc_ffi::scc_string_free(p); }
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert!(v.get("error").is_some(), "{v}");
 }
 
 // trace:exempt reason=test-helper
@@ -96,6 +100,14 @@ fn invalid_options_return_null_handle() {
         let h = unsafe { scc_ffi::scc_engine_open(o.as_ptr()) };
         assert!(h.is_null(), "invalid options {bad:?} must not open a handle");
     }
+}
+
+#[test]
+// trace:exempt reason=unit-test
+fn invalid_utf8_options_return_null_handle() {
+    let bytes = [0x80u8, 0];
+    let h = unsafe { scc_ffi::scc_engine_open(bytes.as_ptr() as *const c_char) };
+    assert!(h.is_null(), "invalid UTF-8 options must not open the default root");
 }
 
 #[test]

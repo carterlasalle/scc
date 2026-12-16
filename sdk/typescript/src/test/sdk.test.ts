@@ -6,9 +6,9 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative as relativePath } from "node:path";
 import { SCC } from "../index";
 
 function resolveSccBin(): string | null {
@@ -479,7 +479,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
-test("RPC preserves trailing bytes after a response newline", async () => {
+test("RPC buffers trailing frames delivered after the first response", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-trail-"));
   const fake = join(dir, "fake-node-scc");
   writeFileSync(fake, `#!/usr/bin/env node
@@ -495,7 +495,10 @@ process.stdin.on("data", (chunk) => {
     const msg = JSON.parse(line);
     count += 1;
     if (count === 1) {
-      process.stdout.write(JSON.stringify({ id: msg.id, output: { n: 1 } }) + "\\n" + JSON.stringify({ id: msg.id + 1, output: { n: 2 } }) + "\\n");
+      process.stdout.write(JSON.stringify({ id: msg.id, output: { n: 1 } }) + "\\n");
+      setImmediate(() => {
+        process.stdout.write(JSON.stringify({ id: msg.id + 1, output: { n: 2 } }) + "\\n");
+      });
     }
   }
 });
@@ -504,6 +507,7 @@ process.stdin.on("data", (chunk) => {
   const client = new SCC({ bin: fake, cwd: dir });
   try {
     const first = await client.invoke<{ n: number }>("acme.echo", {});
+    await new Promise<void>((resolve) => setImmediate(resolve));
     const second = await client.invoke<{ n: number }>("acme.echo", {});
     assert.equal(first.n, 1);
     assert.equal(second.n, 2);
@@ -516,12 +520,15 @@ process.stdin.on("data", (chunk) => {
 test("RPC rejects EPIPE without crashing and replaces the child", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-epipe-"));
   const fake = join(dir, "fake-node-scc");
-  writeFileSync(fake, "#!/bin/sh\nexit 1\n");
+  const starts = join(dir, "starts.txt");
+  writeFileSync(fake, `#!/bin/sh\necho "$$" >> "${starts}"\nexit 1\n`);
   chmodSync(fake, 0o755);
   const client = new SCC({ bin: fake, cwd: dir });
   try {
     await assert.rejects(() => client.invoke("acme.echo", { data: "x".repeat(200000) }));
     await assert.rejects(() => client.invoke("acme.echo", { data: "y".repeat(200000) }));
+    const spawned = readFileSync(starts, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(spawned.length, 2, `expected two child spawns, got ${spawned.length}`);
   } finally {
     client.close();
     rmSync(dir, { recursive: true, force: true });
@@ -531,7 +538,7 @@ test("RPC rejects EPIPE without crashing and replaces the child", async () => {
 test("RPC bounds buffered stderr on child exit", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-err-"));
   const fake = join(dir, "fake-node-scc");
-  writeFileSync(fake, "#!/usr/bin/env node\nprocess.stderr.write('e'.repeat(200000));\nprocess.exit(2);\n");
+  writeFileSync(fake, "#!/usr/bin/env node\nrequire('node:fs').writeSync(2, 'e'.repeat(200000) + 'STDERR_MARKER_');\nprocess.exit(2);\n");
   chmodSync(fake, 0o755);
   const client = new SCC({ bin: fake, cwd: dir });
   try {
@@ -543,8 +550,64 @@ test("RPC bounds buffered stderr on child exit", async () => {
         return true;
       },
     );
-    assert.ok(message.includes("e"));
+    assert.ok(message.includes("STDERR_MARKER_"));
     assert.ok(message.length <= 70_000, `stderr was unbounded: ${message.length}`);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC times out a stalled child and replaces it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-timeout-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, "#!/usr/bin/env node\nprocess.stdin.resume();\n");
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir, timeoutMs: 50 });
+  try {
+    await assert.rejects(() => client.invoke("acme.echo", {}), /timed out/);
+    await assert.rejects(() => client.invoke("acme.echo", {}), /timed out/);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC rejects oversized response frames", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-huge-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, "#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdout.write('x'.repeat(5000));\n");
+  chmodSync(fake, 0o755);
+  const client = new SCC({ bin: fake, cwd: dir, maxResponseBytes: 1024 });
+  try {
+    await assert.rejects(() => client.invoke("acme.echo", {}), /exceeds 1024 bytes/);
+  } finally {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RPC resolves relative cwd for --root and child cwd", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scc-sdk-ts-rel-"));
+  const fake = join(dir, "fake-node-scc");
+  writeFileSync(fake, `#!/usr/bin/env node
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  const nl = buf.indexOf("\\n");
+  if (nl < 0) return;
+  const msg = JSON.parse(buf.slice(0, nl));
+  process.stdout.write(JSON.stringify({ id: msg.id, output: { argv: process.argv.slice(2), cwd: process.cwd() } }) + "\\n");
+});
+`);
+  chmodSync(fake, 0o755);
+  const relative = relativePath(process.cwd(), dir);
+  const client = new SCC({ bin: fake, cwd: relative });
+  try {
+    const out = await client.invoke<{ argv: string[]; cwd: string }>("acme.echo", {});
+    assert.deepEqual(out.argv, ["--root", dir, "rpc", "--stdio"]);
+    assert.equal(out.cwd, dir);
   } finally {
     client.close();
     rmSync(dir, { recursive: true, force: true });

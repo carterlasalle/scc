@@ -8,17 +8,36 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { resolve as resolvePath } from "node:path";
 
 // trace:v1 id=impl.scc.sdk.typescript work=WORK-SCC-014 satisfies=REQ-SCC-IR
 
 // trace:exempt reason=internal-detail
 const MAX_RPC_STDERR_BYTES = 64 * 1024;
+// trace:exempt reason=internal-detail
+const DEFAULT_RPC_TIMEOUT_MS = 60_000;
+// trace:exempt reason=internal-detail
+const DEFAULT_RPC_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+// trace:exempt reason=internal-detail
+const MAX_BUFFERED_RPC_FRAMES = 1024;
+
+// trace:exempt reason=internal-detail
+interface RpcWaiter {
+  resolve: (line: string) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
 
 // trace:exempt reason=internal-detail
 interface RpcProcState {
   stdout: Buffer;
+  lines: string[];
   stderr: Buffer;
   exited: boolean;
+  waiting: RpcWaiter | null;
+  writeError: Error | null;
+  spawnError: Error | null;
+  exitError: Error | null;
 }
 
 // trace:exempt reason=internal-detail
@@ -51,6 +70,10 @@ export interface SCCOptions {
   bin?: string;
   /** Repository root passed as `--root` (default: process.cwd()). */
   cwd?: string;
+  /** Per-call RPC timeout in milliseconds (default: 60000). */
+  timeoutMs?: number;
+  /** Maximum response-frame size in bytes (default: 16 MiB). */
+  maxResponseBytes?: number;
 }
 
 // trace:v1 id=impl.sdk-typescript-src-index.task-context-options work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
@@ -119,7 +142,7 @@ export class SCC {
 
   // trace:v1 id=impl.sdk-typescript-src-index-scc.cwd work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
   private get cwd(): string {
-    return this.opts.cwd ?? process.cwd();
+    return resolvePath(this.opts.cwd ?? process.cwd());
   }
 
   private rpcProc: ChildProcess | null = null;
@@ -147,32 +170,113 @@ export class SCC {
     });
     const state: RpcProcState = {
       stdout: Buffer.alloc(0),
+      lines: [],
       stderr: Buffer.alloc(0),
       exited: false,
+      waiting: null,
+      writeError: null,
+      spawnError: null,
+      exitError: null,
     };
     rpcStates.set(proc, state);
-    // Keep a bounded tail of stderr for failure messages (the fake-bin
-    // test asserts the child's stderr surfaces on early exit).
+    const maxBytes = Math.max(
+      1,
+      this.opts.maxResponseBytes ?? DEFAULT_RPC_MAX_RESPONSE_BYTES,
+    );
+    // trace:exempt reason=internal-detail
+    const failWaiting = (err: Error) => {
+      const waiter = state.waiting;
+      if (!waiter) return;
+      state.waiting = null;
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    };
+    // trace:exempt reason=internal-detail
+    const abortProcess = (err: Error) => {
+      state.exitError = state.exitError ?? err;
+      state.exited = true;
+      if (this.rpcProc === proc) this.rpcProc = null;
+      failWaiting(err);
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
+    };
+    // Persistent stdout reader: frames delivered between invocations stay
+    // buffered instead of being dropped with a per-call listener.
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      if (state.exited) return;
+      state.stdout =
+        state.stdout.length === 0 ? chunk : Buffer.concat([state.stdout, chunk]);
+      for (;;) {
+        const nl = state.stdout.indexOf(0x0a);
+        if (nl < 0) break;
+        const lineBuf = state.stdout.subarray(0, nl);
+        state.stdout = state.stdout.subarray(nl + 1);
+        if (lineBuf.length > maxBytes) {
+          abortProcess(
+            new Error(`${this.bin} rpc response exceeds ${maxBytes} bytes`),
+          );
+          return;
+        }
+        const line = lineBuf.toString("utf8");
+        if (state.waiting) {
+          const waiter = state.waiting;
+          state.waiting = null;
+          clearTimeout(waiter.timer);
+          waiter.resolve(line);
+        } else {
+          state.lines.push(line);
+          if (state.lines.length > MAX_BUFFERED_RPC_FRAMES) {
+            abortProcess(new Error(`${this.bin} rpc buffered too many frames`));
+            return;
+          }
+        }
+      }
+      if (state.stdout.length > maxBytes) {
+        abortProcess(
+          new Error(`${this.bin} rpc response exceeds ${maxBytes} bytes`),
+        );
+      }
+    });
+    // Keep a bounded tail of stderr for failure messages.
     proc.stderr?.on("data", (chunk: Buffer) => {
       state.stderr = appendBounded(state.stderr, chunk, MAX_RPC_STDERR_BYTES);
     });
-    // An EPIPE on stdin must never crash the host process; the pending
-    // write callback reports the error and the child is replaced.
-    proc.stdin?.on("error", () => {});
+    // EPIPE on stdin must never crash the host process; the pending call
+    // rejects and the exited child is replaced on the next invoke.
+    proc.stdin?.on("error", (err: Error) => {
+      state.writeError = state.writeError ?? err;
+      state.exited = true;
+      if (this.rpcProc === proc) this.rpcProc = null;
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
+    });
     // Don't hold the event loop: one-shot callers (and test runners)
     // must exit without an explicit close().
     proc.unref();
-    proc.on("error", () => {
-      state.exited = true;
-      if (this.rpcProc === proc) this.rpcProc = null;
-    });
-    proc.on("exit", () => {
-      state.exited = true;
-      if (this.rpcProc === proc) this.rpcProc = null;
+    proc.on("error", (err: Error) => {
+      state.spawnError = state.spawnError ?? err;
+      abortProcess(new Error(`failed to spawn ${this.bin}: ${err.message}`));
     });
     proc.on("close", () => {
       state.exited = true;
       if (this.rpcProc === proc) this.rpcProc = null;
+      const errText = state.stderr.toString("utf8").trim();
+      const err = state.exitError
+        ?? (errText
+          ? new Error(errText)
+          : state.writeError
+            ? new Error(`${this.bin} rpc write failed: ${state.writeError.message}`)
+            : state.spawnError
+              ? new Error(`failed to spawn ${this.bin}: ${state.spawnError.message}`)
+              : new Error(`${this.bin} rpc exited`));
+      state.exitError = err;
+      failWaiting(err);
     });
     this.rpcProc = proc;
     return proc;
@@ -185,8 +289,20 @@ export class SCC {
     this.rpcProc = null;
     if (proc) {
       const state = rpcStates.get(proc);
-      if (state) state.exited = true;
-      proc.kill();
+      if (state) {
+        state.exited = true;
+        const waiter = state.waiting;
+        if (waiter) {
+          state.waiting = null;
+          clearTimeout(waiter.timer);
+          waiter.reject(new Error(`${this.bin} rpc closed`));
+        }
+      }
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
     }
   }
 
@@ -195,7 +311,11 @@ export class SCC {
    * Resolves with the operation's structured `output` verbatim.
    */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.invoke work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
-  async invoke<T = unknown>(operation: string, input: Record<string, unknown> = {}): Promise<T> {
+  async invoke<T = unknown>(
+    operation: string,
+    input: Record<string, unknown> = {},
+    timeoutOverrideMs?: number,
+  ): Promise<T> {
     // Serialize requests: one in-flight frame per process (line-delimited).
     // trace:exempt reason=internal-detail
     const run = async (): Promise<T> => {
@@ -203,103 +323,59 @@ export class SCC {
       const state = rpcStates.get(proc)!;
       const id = this.rpcId++;
       const frame = JSON.stringify({ id, operation, input }) + "\n";
-      const stdout = proc.stdout!;
-      const { promise, resolve, reject } = Promise.withResolvers<string>();
-      let done = false;
-      // trace:exempt reason=internal-detail
-      const cleanup = () => {
-        stdout.off("data", onData);
-        proc.stdin?.off("error", onStdinError);
-        proc.off("error", onError);
-        proc.off("close", onClose);
-      };
-      // trace:exempt reason=internal-detail
-      const finish = (value: string) => {
-        if (done) return;
-        done = true;
-        cleanup();
-        resolve(value);
-      };
-      // trace:exempt reason=internal-detail
-      const fail = (err: Error) => {
-        if (done) return;
-        done = true;
-        cleanup();
-        reject(err);
-      };
-      // trace:exempt reason=internal-detail
-      const consume = () => {
-        if (done) return false;
-        const nl = state.stdout.indexOf(0x0a);
-        if (nl >= 0) {
-          const lineBuf = state.stdout.subarray(0, nl);
-          state.stdout = state.stdout.subarray(nl + 1);
-          finish(lineBuf.toString("utf8"));
-          return true;
+      const timeoutMs =
+        timeoutOverrideMs ?? this.opts.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+      const linePromise = new Promise<string>((resolve, reject) => {
+        if (state.lines.length > 0) {
+          resolve(state.lines.shift()!);
+          return;
         }
-        return false;
-      };
-      // trace:exempt reason=internal-detail
-      const onData = (chunk: Buffer) => {
-        state.stdout = state.stdout.length === 0 ? chunk : Buffer.concat([state.stdout, chunk]);
-        consume();
-      };
-      let writeError: Error | null = null;
-      // trace:exempt reason=internal-detail
-      const onStdinError = (err: Error) => {
-        writeError = err;
-        if (this.rpcProc === proc) {
+        if (state.exitError) {
+          reject(state.exitError);
+          return;
+        }
+        const waiter: RpcWaiter = {
+          resolve,
+          reject,
+          timer: undefined as unknown as NodeJS.Timeout,
+        };
+        waiter.timer = setTimeout(() => {
+          if (state.waiting === waiter) state.waiting = null;
+          const err = new Error(
+            `${this.bin} rpc timed out after ${timeoutMs}ms`,
+          );
+          state.exitError = state.exitError ?? err;
           state.exited = true;
-          this.rpcProc = null;
-        }
+          if (this.rpcProc === proc) this.rpcProc = null;
+          try {
+            proc.kill();
+          } catch {
+            // already gone
+          }
+          reject(err);
+        }, timeoutMs);
+        state.waiting = waiter;
+      });
+      // trace:exempt reason=internal-detail
+      const recordWriteFailure = (err: unknown) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        state.writeError = state.writeError ?? error;
+        state.exited = true;
+        if (this.rpcProc === proc) this.rpcProc = null;
         try {
           proc.kill();
         } catch {
           // already gone
         }
       };
-      // trace:exempt reason=internal-detail
-      const onError = (err: Error) => {
-        if (this.rpcProc === proc) {
-          state.exited = true;
-          this.rpcProc = null;
-        }
-        fail(new Error(`failed to spawn ${this.bin}: ${err.message}`));
-      };
-      // trace:exempt reason=internal-detail
-      const onClose = () => {
-        state.exited = true;
-        if (this.rpcProc === proc) this.rpcProc = null;
-        const err = state.stderr.toString("utf8").trim();
-        if (err) {
-          fail(new Error(err));
-        } else if (writeError) {
-          fail(new Error(`${this.bin} rpc write failed: ${writeError.message}`));
-        } else {
-          fail(new Error(`${this.bin} rpc exited`));
-        }
-      };
-      stdout.on("data", onData);
-      proc.stdin?.on("error", onStdinError);
-      proc.once("error", onError);
-      proc.once("close", onClose);
-      proc.stdin!.write(frame, (err) => {
-        if (err) {
-          writeError = err;
-          if (this.rpcProc === proc) {
-            state.exited = true;
-            this.rpcProc = null;
-          }
-          try {
-            proc.kill();
-          } catch {
-            // already gone
-          }
-          return;
-        }
-        consume();
-      });
-      const line = await promise;
+      try {
+        proc.stdin!.write(frame, (err) => {
+          if (err) recordWriteFailure(err);
+        });
+      } catch (err) {
+        recordWriteFailure(err);
+      }
+      const line = await linePromise;
       let msg: { id: number; output?: T; error?: string };
       try {
         msg = JSON.parse(line) as typeof msg;

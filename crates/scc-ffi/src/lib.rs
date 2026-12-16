@@ -108,18 +108,19 @@ pub struct SccEngineHandle {
 
 // trace:exempt reason=internal-detail
 unsafe fn options_root(ptr: *const c_char) -> Option<String> {
-    match unsafe { c_str(ptr) } {
-        None => Some(".".to_string()),
-        Some(s) if s.trim().is_empty() => Some(".".to_string()),
-        Some(s) => {
-            let value: serde_json::Value = serde_json::from_str(&s).ok()?;
-            let root = value.get("root")?.as_str()?;
-            if root.trim().is_empty() {
-                return None;
-            }
-            Some(root.to_string())
-        }
+    if ptr.is_null() {
+        return Some(".".to_string());
     }
+    let s = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?.to_string();
+    if s.trim().is_empty() {
+        return Some(".".to_string());
+    }
+    let value: serde_json::Value = serde_json::from_str(&s).ok()?;
+    let root = value.get("root")?.as_str()?;
+    if root.trim().is_empty() {
+        return None;
+    }
+    Some(root.to_string())
 }
 
 /// Open an owned engine handle from a JSON options object.
@@ -186,9 +187,11 @@ pub unsafe extern "C" fn scc_engine_invoke(
             },
         };
         let handle = unsafe { &*engine };
+        // Poison policy: recover the engine after a caught panic so a live
+        // handle remains usable instead of permanently dead.
         let guard = match handle.engine.lock() {
             Ok(g) => g,
-            Err(_) => return to_json_string(&serde_json::json!({"error": "engine handle lock poisoned"})),
+            Err(poisoned) => poisoned.into_inner(),
         };
         match guard.invoke(&operation, input) {
             Ok(output) => to_json_string(&serde_json::json!({"output": output})),
@@ -241,5 +244,36 @@ pub extern "C" fn scc_operations_json() -> *mut c_char {
     })) {
         Ok(p) => p,
         Err(p) => panic_json(p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{CStr, CString};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn poisoned_engine_mutex_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = scc_engine::facade::SccEngine::open(dir.path()).unwrap();
+        let mut handle = super::SccEngineHandle {
+            engine: std::sync::Mutex::new(engine),
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = handle.engine.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(handle.engine.is_poisoned());
+        let op = CString::new("workspace.status").unwrap();
+        let input = CString::new("{}").unwrap();
+        let p = unsafe {
+            super::scc_engine_invoke(&mut handle as *mut _, op.as_ptr(), input.as_ptr())
+        };
+        assert!(!p.is_null());
+        let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+        unsafe { super::scc_string_free(p) };
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert!(v.get("output").is_some(), "{v}");
     }
 }

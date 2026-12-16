@@ -226,6 +226,30 @@ fn manifest_permission(key: &str) -> Option<Permission> {
     }
 }
 
+// trace:v1 id=impl.crates-scc-plugin-api-src-lib.plugin-manifest-extension work=WORK-SI-MMMJA4G6 implements=PLAN-SI-SYKFPBEC
+fn parse_extensions(
+    entries: std::collections::BTreeMap<String, ExtensionValue>,
+) -> Result<Vec<ExtensionRegistration>, String> {
+    let mut extensions = Vec::new();
+    for (key, ext) in entries {
+        let (extension_type, id) = key
+            .split_once(':')
+            .ok_or_else(|| format!("bad extension key {key:?} (want \"type:id\")"))?;
+        let (extension_type, id) = (extension_type.trim(), id.trim());
+        if extension_type.is_empty() || id.is_empty() {
+            return Err(format!("bad extension key {key:?}"));
+        }
+        extensions.push(ExtensionRegistration {
+            extension_type: extension_type.to_string(),
+            id: id.to_string(),
+            priority: ext.priority,
+            after: ext.after,
+            before: ext.before,
+        });
+    }
+    Ok(extensions)
+}
+
 impl PluginManifest {
 // trace:exempt reason=internal-detail
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -259,29 +283,13 @@ impl PluginManifest {
             if !enabled {
                 continue;
             }
-            if let Some(perm) = manifest_permission(&key) {
-                if !permissions.contains(&perm) {
-                    permissions.push(perm);
-                }
+            let perm = manifest_permission(&key)
+                .ok_or_else(|| format!("unknown permission '{key}'"))?;
+            if !permissions.contains(&perm) {
+                permissions.push(perm);
             }
         }
-        let mut extensions = Vec::new();
-        for (key, ext) in doc.extensions {
-            let (extension_type, id) = key
-                .split_once(':')
-                .ok_or_else(|| format!("bad extension key {key:?} (want \"type:id\")"))?;
-            let (extension_type, id) = (extension_type.trim(), id.trim());
-            if extension_type.is_empty() || id.is_empty() {
-                return Err(format!("bad extension key {key:?}"));
-            }
-            extensions.push(ExtensionRegistration {
-                extension_type: extension_type.to_string(),
-                id: id.to_string(),
-                priority: ext.priority,
-                after: ext.after,
-                before: ext.before,
-            });
-        }
+        let extensions = parse_extensions(doc.extensions)?;
         let m = PluginManifest {
             id: p.id,
             name: p.name,
@@ -410,7 +418,18 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", p.as_str()));
             let round: super::Permission = serde_json::from_str(&json).unwrap();
             assert_eq!(round, p);
+            assert_eq!(super::Permission::parse(&json.trim_matches('"')).unwrap(), p);
         }
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn unknown_enabled_permission_is_rejected() {
+        let err = super::PluginManifest::from_toml(
+            "[plugin]\nid = \"x\"\n[runtime]\ncommand = [\"a\"]\n[permissions]\nrepo_rade = true\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown permission"), "{err}");
     }
 
     #[test]

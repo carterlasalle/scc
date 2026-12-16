@@ -5,6 +5,11 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 /// `scc context compress <goal> [--cmd <cmd>] [--budget N] [--json]`
 ///
 /// The pack builder already applies the structural compression ladder
@@ -203,16 +208,54 @@ fn drain_external<R: Read>(
     out
 }
 
+// trace:exempt reason=internal-detail
+fn terminate_tree(child: &mut std::process::Child, pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid > 0 {
+            unsafe {
+                kill(-(pgid as i32), 9);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pgid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // trace:v1 id=impl.crates-scc-cli-src-compress.run-external
 fn run_external(command: &str, input: &str) -> crate::Result<String> {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
+    run_external_with_timeout(command, input, EXTERNAL_TIMEOUT)
+}
+
+// trace:exempt reason=internal-detail
+fn run_external_with_timeout(
+    command: &str,
+    input: &str,
+    timeout: std::time::Duration,
+) -> crate::Result<String> {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| crate::CliError::Other(format!("cannot spawn summarizer: {e}")))?;
+    let pgid = child.id();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -237,32 +280,43 @@ fn run_external(command: &str, input: &str) -> crate::Result<String> {
     });
 
     let start = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if exceeded.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(crate::CliError::Other(format!(
-                        "summarizer produced more than {MAX_EXTERNAL_STDOUT_BYTES} bytes"
-                    )));
+    let mut exited = None;
+    let mut failure = None;
+    loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    terminate_tree(&mut child, pgid);
+                    failure = Some(crate::CliError::Other(format!("summarizer wait: {e}")));
+                    break;
                 }
-                if start.elapsed() > EXTERNAL_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(crate::CliError::Other("summarizer timed out".into()));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(crate::CliError::Other(format!("summarizer wait: {e}")));
             }
         }
-    };
-
+        if exited.is_some() {
+            if stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
+                break;
+            }
+        }
+        if exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+            terminate_tree(&mut child, pgid);
+            failure = Some(crate::CliError::Other(format!(
+                "summarizer produced more than {MAX_EXTERNAL_STDOUT_BYTES} bytes"
+            )));
+            break;
+        }
+        if start.elapsed() >= timeout {
+            terminate_tree(&mut child, pgid);
+            failure = Some(crate::CliError::Other("summarizer timed out".into()));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    let status = exited.expect("summarizer exit status recorded before loop break");
     let out = stdout_reader.join().unwrap_or_default();
     let err = stderr_reader.join().unwrap_or_default();
     let _ = writer.join();
@@ -441,6 +495,21 @@ mod tests {
         assert!(body.contains("showToast"), "plugin notifies via TUI toast");
         assert!(body.contains("start_new_session") || body.contains("refreshInBackground"),
             "plugin refreshes cache off the startup path");
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    #[cfg(unix)]
+    fn external_summarizer_inherited_pipe_times_out_without_hanging() {
+        let start = std::time::Instant::now();
+        let err = run_external_with_timeout(
+            "sleep 5 & echo ok",
+            "",
+            std::time::Duration::from_millis(400),
+        )
+        .expect_err("descendant holding stdout must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{err}");
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]
