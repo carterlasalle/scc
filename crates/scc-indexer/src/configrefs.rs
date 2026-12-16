@@ -194,16 +194,18 @@ fn scan_env_refs(
 
 /// Python reads: `os.environ["K"]` / `os.environ.get("K")` / `os.getenv("K")`
 /// / bare `getenv("K")` / `environ.get("K")`. Tokens are located without
-/// regex; the key is the first quoted literal after the token.
+/// regex; only a quoted subscription key or a quoted first call argument is a
+/// configuration key — later quoted literals are values/defaults, not keys.
 fn python_keys(line: &str, out: &mut Vec<String>) {
     for pos in token_positions(line, "os.environ") {
-        if let Some(key) = next_quoted(line, pos + "os.environ".len()) {
+        let rest = line[pos + "os.environ".len()..].trim_start();
+        if let Some(key) = subscript_quoted(rest) {
             out.push(key);
         }
     }
     for token in ["os.getenv(", "getenv(", "environ.get("] {
         for pos in token_positions(line, token) {
-            if let Some(key) = next_quoted(line, pos + token.len()) {
+            if let Some(key) = first_arg_quoted(&line[pos + token.len()..]) {
                 out.push(key);
             }
         }
@@ -219,10 +221,8 @@ fn ts_keys(line: &str, out: &mut Vec<String>) {
             if !ident.is_empty() {
                 out.push(ident.to_string());
             }
-        } else if rest.starts_with('[') {
-            if let Some(key) = next_quoted(rest, 0) {
-                out.push(key);
-            }
+        } else if let Some(key) = subscript_quoted(rest) {
+            out.push(key);
         }
     }
 }
@@ -239,16 +239,38 @@ fn token_positions(haystack: &str, needle: &str) -> Vec<usize> {
     out
 }
 
-/// First single- or double-quoted literal at or after byte `from`; returns
-/// the contents without quotes. Escapes are not interpreted (kept simple and
-/// deterministic).
-fn next_quoted(s: &str, from: usize) -> Option<String> {
-    let tail = &s[from..];
-    let quote = tail.bytes().position(|b| b == b'\'' || b == b'"')?;
-    let q = tail.as_bytes()[quote];
-    let inner = &tail[quote + 1..];
+/// First single- or double-quoted literal at the start of `s` (leading
+/// whitespace allowed). Returns the contents without quotes and the byte
+/// offset immediately after the closing quote. Escapes are not interpreted
+/// (kept simple and deterministic).
+fn quoted_literal(s: &str) -> Option<(String, usize)> {
+    let trimmed = s.trim_start();
+    let lead = s.len() - trimmed.len();
+    let q = *trimmed.as_bytes().first()?;
+    if q != b'\'' && q != b'"' {
+        return None;
+    }
+    let inner = &trimmed[1..];
     let end = inner.bytes().position(|b| b == q)?;
-    Some(inner[..end].to_string())
+    Some((inner[..end].to_string(), lead + 1 + end + 1))
+}
+
+/// Quoted key literal of a subscript `["K"]` / `['K']`, requiring the
+/// matching `]` immediately after it (whitespace allowed).
+fn subscript_quoted(s: &str) -> Option<String> {
+    let after_open = s.strip_prefix('[')?;
+    let (key, consumed) = quoted_literal(after_open)?;
+    after_open[consumed..]
+        .trim_start()
+        .starts_with(']')
+        .then_some(key)
+}
+
+/// Quoted first call argument, requiring `,` or `)` after the literal.
+fn first_arg_quoted(s: &str) -> Option<String> {
+    let (key, consumed) = quoted_literal(s)?;
+    let rest = s[consumed..].trim_start();
+    rest.starts_with([',', ')']).then_some(key)
 }
 
 /// Leading identifier characters ([A-Za-z0-9_$], never starting with a digit).
@@ -377,6 +399,35 @@ def main():
 
         let js = scan_config_refs(content, "javascript");
         assert_eq!(js.len(), hits.len());
+    }
+
+    #[test]
+    fn security_configrefs_ignore_non_key_literals() {
+        let py = r#"import os
+
+def main():
+    os.environ[key_var] = "sk-live-secret"
+    os.getenv(key_var, "postgres://u:p@host/db")
+    first = os.environ["REAL_KEY"]
+    second = os.getenv("REAL_GETENV", "fallback")
+"#;
+        let hits = scan_config_refs(py, "python");
+        let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["REAL_KEY", "REAL_GETENV"],
+            "only quoted key arguments are config refs"
+        );
+        assert!(hits
+            .iter()
+            .all(|h| !h.key.contains("sk-live-secret") && !h.key.contains("postgres://")));
+
+        let ts = r#"const a = process.env[key_var] = "sk-live-secret";
+const b = process.env["TS_KEY"];
+"#;
+        let hits = scan_config_refs(ts, "typescript");
+        let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, ["TS_KEY"], "only a quoted subscript is a config key");
     }
 
     #[test]

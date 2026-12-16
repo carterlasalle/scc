@@ -52,6 +52,14 @@ noise-model fixes — no new features.
   ids instead of colliding (second file's symbols attached to the first
   file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
   recall scoring strips the digest back to the slug.
+- **Secret leaks and adapter injection fixes (#58).** Config-reference
+  scanning only accepts quoted key arguments (never assignment values or
+  unrelated call arguments), `.env` parsing honors `export ` and keeps `#`
+  inside quotes, remote identity strips userinfo at the last `@` before the
+  first `/`, CBM SQLite snapshots open read-only with quoted identifiers,
+  `git check-ignore` receives `--`, and Context7 commands split into argv
+  without a shell while secret-looking `SCC_*` variables stay out of the
+  child environment.
 
 ## [0.2.11] — 2026-10-06
 

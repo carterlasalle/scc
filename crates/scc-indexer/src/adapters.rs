@@ -357,37 +357,107 @@ pub fn sandbox_violations(m: &AdapterManifest) -> Vec<String> {
     out
 }
 
-/// Sandboxed subprocess spawn (SCC-225 enforcement): start `sh -c command`
-/// with a minimal environment — the parent's PATH, HOME, TMPDIR, LANG,
-/// LC_ALL, and `SCC_*` variables only, in deterministic order. Nothing else
-/// is inherited: API keys and other secrets sitting in the parent
-/// environment never reach the child. `cwd` (the repo root) becomes the
-/// child's working directory.
+/// Sandboxed subprocess spawn (SCC-225 enforcement): split `command` into
+/// argv without a shell and start it with a minimal environment — the
+/// parent's PATH, HOME, TMPDIR, LANG, LC_ALL, and non-secret `SCC_*`
+/// variables only, in deterministic order. Shell operators (`;`, `|`, `$()`,
+/// backticks, redirection) stay literal argv text, never interpreted.
+/// Nothing else is inherited: API keys and other secrets sitting in the
+/// parent environment never reach the child. `cwd` (the repo root) becomes
+/// the child's working directory.
 ///
 /// HOME is kept because npx (the Context7 MCP launcher) caches packages
 /// under ~/.npm; without it every spawn would re-fetch from the network.
 // trace:v1 id=impl.scc.indexer.adapters.sandboxed-command work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
 pub fn sandboxed_command(command: &str, cwd: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(command).current_dir(cwd).env_clear();
+    let mut argv = split_command(command);
+    let program = if argv.is_empty() {
+        String::new()
+    } else {
+        argv.remove(0)
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(argv).current_dir(cwd).env_clear();
     for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
     }
     // SCC_*: scc-controlled knobs (SCC_CONTEXT7_*, SCC_STATE_DIR, ...) are
-    // safe to propagate; sorted so the child environment is deterministic.
-    let mut scc_keys: Vec<String> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("SCC_"))
-        .map(|(k, _)| k)
+    // safe to propagate unless the name or value looks like a secret
+    // (SCC_API_KEY, SCC_TOKEN, …). Sorted so the child environment is
+    // deterministic.
+    let mut scc_vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, v)| k.starts_with("SCC_") && !crate::redact::classify_secret(k, v))
         .collect();
-    scc_keys.sort();
-    for key in scc_keys {
-        if let Ok(v) = std::env::var(&key) {
-            cmd.env(key, v);
-        }
+    scc_vars.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, value) in scc_vars {
+        cmd.env(key, value);
     }
     cmd
+}
+
+/// Split a configured command line into argv without shell expansion.
+/// Supports single/double quotes and backslash escapes; operators and
+/// expansions stay literal argv tokens.
+fn split_command(command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_progress = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_progress {
+                    args.push(std::mem::take(&mut cur));
+                    in_progress = false;
+                }
+            }
+            '\'' => {
+                in_progress = true;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        break;
+                    }
+                    cur.push(ch);
+                }
+            }
+            '"' => {
+                in_progress = true;
+                let mut escaped = false;
+                for ch in chars.by_ref() {
+                    if escaped {
+                        cur.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if escaped {
+                    cur.push('\\');
+                }
+            }
+            '\\' => {
+                in_progress = true;
+                match chars.next() {
+                    Some(ch) => cur.push(ch),
+                    None => cur.push('\\'),
+                }
+            }
+            _ => {
+                in_progress = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_progress {
+        args.push(cur);
+    }
+    args
 }
 
 /// Aggregate result of one import run.

@@ -25,12 +25,13 @@ pub fn sanitize_remote_url(url: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // scp-like syntax: git@host:org/repo(.git)
-    if let Some(at) = s.find('@') {
-        if !s[..at].contains("://") {
-            if let Some(colon) = s[at..].find(':') {
-                let host = s[at + 1..at + colon].to_ascii_lowercase();
-                let mut path = s[at + colon + 1..].to_string();
+    // scp-like syntax: [userinfo@]host:org/repo(.git); userinfo may contain @
+    if !s.contains("://") {
+        if let Some(colon) = s.find(':') {
+            let authority = &s[..colon];
+            if let Some(at) = authority.rfind('@') {
+                let host = authority[at + 1..].to_ascii_lowercase();
+                let mut path = s[colon + 1..].to_string();
                 if let Some(stripped) = path.strip_suffix(".git") {
                     path = stripped.to_string();
                 }
@@ -42,13 +43,11 @@ pub fn sanitize_remote_url(url: &str) -> Option<String> {
     // scheme://[userinfo@]host/path
     if let Some(scheme_end) = s.find("://") {
         s = s[scheme_end + 3..].to_string();
-        if let Some(at) = s.find('@') {
+        let slash = s.find('/').unwrap_or(s.len());
+        if let Some(at) = s[..slash].rfind('@') {
             // userinfo ends at the LAST @ before the first / (passwords may
-            // contain @ only percent-encoded, so the last @ is the split).
-            let slash = s.find('/').unwrap_or(s.len());
-            if at < slash {
-                s = s[at + 1..].to_string();
-            }
+            // contain @, so the last @ is the split).
+            s = s[at + 1..].to_string();
         }
         // drop port (:443/…) — identity, not dialing
         if let Some(slash) = s.find('/') {
@@ -134,6 +133,21 @@ mod tests {
         assert_eq!(got, "github.com/acme/billing");
         assert!(!got.contains("s3cret"), "secret leaked into identity");
         assert!(!got.contains("user"), "userinfo leaked into identity");
+    }
+
+    #[test]
+    fn security_strips_password_containing_at() {
+        let got = sanitize_remote_url("https://u:p@ss@github.com/org/repo.git").unwrap();
+        assert_eq!(got, "github.com/org/repo");
+        assert!(!got.contains("p@ss"), "password suffix leaked into identity");
+        assert_eq!(
+            stable_repo_id(
+                None,
+                Some("https://u:p@ss@github.com/org/repo.git"),
+                "checkout"
+            ),
+            "github.com/org/repo"
+        );
     }
 
     #[test]

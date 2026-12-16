@@ -44,9 +44,23 @@ enum Col {
     Other,
 }
 
+/// Quote one SQLite identifier (doubling embedded double quotes).
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// Open the untrusted CBM snapshot read-only: import must never mutate it.
+fn open_cbm_db(path: &Path) -> Result<scc_store::rusqlite::Connection, String> {
+    scc_store::rusqlite::Connection::open_with_flags(
+        path,
+        scc_store::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("cbm sqlite: {e}"))
+}
+
 fn table_columns(conn: &scc_store::rusqlite::Connection, table: &str) -> Result<Vec<String>, String> {
     let mut s = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
+        .prepare(&format!("PRAGMA table_info({})", quote_ident(table)))
         .map_err(|e| format!("pragma {table}: {e}"))?;
     let rows = s
         .query_map([], |r| r.get::<_, String>(1))
@@ -86,7 +100,7 @@ pub fn import_cbm(store: &Store, path: &Path) -> Result<CbmReport, String> {
 
     let tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     std::fs::write(tmp.path(), &sqlite_bytes).map_err(|e| e.to_string())?;
-    let conn = scc_store::rusqlite::Connection::open(tmp.path()).map_err(|e| format!("cbm sqlite: {e}"))?;
+    let conn = open_cbm_db(tmp.path())?;
     let mut report = CbmReport::default();
 
     let mut stmt = conn
@@ -122,11 +136,21 @@ pub fn import_cbm(store: &Store, path: &Path) -> Result<CbmReport, String> {
                 .iter()
                 .find(|(_, c)| matches!(c, Col::RelKind))
                 .map(|(n, _)| n.clone());
+            let qtable = quote_ident(&table);
             let sql = match &rel {
                 Some(r) => format!(
-                    "SELECT {subj}, {r}, {obj} FROM {table} LIMIT 100000"
+                    "SELECT {}, {}, {} FROM {} LIMIT 100000",
+                    quote_ident(subj),
+                    quote_ident(r),
+                    quote_ident(obj),
+                    qtable
                 ),
-                None => format!("SELECT {subj}, {obj} FROM {table} LIMIT 100000"),
+                None => format!(
+                    "SELECT {}, {} FROM {} LIMIT 100000",
+                    quote_ident(subj),
+                    quote_ident(obj),
+                    qtable
+                ),
             };
             if let Ok(mut s) = conn.prepare(&sql) {
                 let rows = s
@@ -171,12 +195,26 @@ pub fn import_cbm(store: &Store, path: &Path) -> Result<CbmReport, String> {
                 .iter()
                 .find(|(_, c)| matches!(c, Col::File))
                 .map(|(n, _)| n.clone());
+            let qtable = quote_ident(&table);
             let sql = match (&kind, &file) {
-                (Some(k), Some(f)) => {
-                    format!("SELECT {name}, {k}, {f} FROM {table} LIMIT 100000")
-                }
-                (Some(k), None) => format!("SELECT {name}, {k} FROM {table} LIMIT 100000"),
-                _ => format!("SELECT {name} FROM {table} LIMIT 100000"),
+                (Some(k), Some(f)) => format!(
+                    "SELECT {}, {}, {} FROM {} LIMIT 100000",
+                    quote_ident(name),
+                    quote_ident(k),
+                    quote_ident(f),
+                    qtable
+                ),
+                (Some(k), None) => format!(
+                    "SELECT {}, {} FROM {} LIMIT 100000",
+                    quote_ident(name),
+                    quote_ident(k),
+                    qtable
+                ),
+                _ => format!(
+                    "SELECT {} FROM {} LIMIT 100000",
+                    quote_ident(name),
+                    qtable
+                ),
             };
             if let Ok(mut s) = conn.prepare(&sql) {
                 let rows = s
@@ -304,6 +342,41 @@ mod tests {
         }
         let report = import_cbm(&store, &zst).unwrap();
         assert!(report.symbols >= 2, "{report:?}");
+    }
+
+    #[test]
+    fn security_quotes_cbm_identifiers() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("graph.db");
+        let conn = scc_store::rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE "weird""table" ("col name" TEXT, "col kind" TEXT, "col file" TEXT);
+               INSERT INTO "weird""table" VALUES ('helper', 'function', 'a.py');"#,
+        )
+        .unwrap();
+        drop(conn);
+        let (store, _d) = tmp_store();
+        let report = import_cbm(&store, &db).unwrap();
+        assert_eq!(report.symbols, 1, "{report:?}");
+        assert!(store
+            .entities_by_kind("symbol")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "helper"));
+    }
+
+    #[test]
+    fn security_open_cbm_db_is_read_only() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("graph.db");
+        let conn = scc_store::rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE symbols(name TEXT);").unwrap();
+        drop(conn);
+        let ro = open_cbm_db(&db).unwrap();
+        assert!(
+            ro.execute("CREATE TABLE blocked(x TEXT)", []).is_err(),
+            "CBM snapshots must open read-only"
+        );
     }
 
     #[test]

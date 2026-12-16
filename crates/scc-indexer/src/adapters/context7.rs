@@ -69,10 +69,11 @@ pub struct Context7Client {
     next_id: u64,
 }
 
-/// Spawn the Context7 MCP server. `command` is the full shell command;
-/// `cwd` is the repository root the server runs in. The child runs under
-/// the sandboxed environment (SCC-225): only PATH/HOME/TMPDIR/LANG/LC_ALL
-/// and SCC_* are inherited — never arbitrary parent env (no API keys).
+/// Spawn the Context7 MCP server. `command` is split into argv without a
+/// shell (operators/expansions never execute); `cwd` is the repository root
+/// the server runs in. The child runs under the sandboxed environment
+/// (SCC-225): only PATH/HOME/TMPDIR/LANG/LC_ALL and non-secret SCC_* are
+/// inherited — never arbitrary parent env (no API keys).
 pub fn start(command: &str, cwd: &Path) -> Result<Context7Client, String> {
     let mut cmd = super::sandboxed_command(command, cwd);
     // stderr stays /dev/null on purpose: the MCP protocol is stdout-only and
@@ -387,6 +388,66 @@ for line in sys.stdin:
             leaked.is_empty(),
             "non-allowlisted variable reached the child: {leaked:?}"
         );
+    }
+
+    #[test]
+    fn security_sandboxed_command_filters_scc_secrets() {
+        std::env::set_var("SCC_TEST_API_KEY", "sk-scc-test-secret");
+        std::env::set_var("SCC_CONTEXT7_TEST_KNOB", "safe");
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake = dir.path().join("dump_env.py");
+        std::fs::write(
+            &fake,
+            "import json, os, sys\nsys.stdout.write(json.dumps(sorted(os.environ.keys())) + \"\\n\")\n",
+        )
+        .unwrap();
+        let cmd = format!("python3 {}", fake.display());
+        let output = super::super::sandboxed_command(&cmd, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        std::env::remove_var("SCC_TEST_API_KEY");
+        std::env::remove_var("SCC_CONTEXT7_TEST_KNOB");
+        assert!(
+            output.status.success(),
+            "fake env dump failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keys: Vec<String> =
+            serde_json::from_str(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
+        assert!(
+            !keys.iter().any(|k| k == "SCC_TEST_API_KEY"),
+            "SCC secret leaked into the child environment: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "SCC_CONTEXT7_TEST_KNOB"),
+            "non-secret SCC_* knob must be preserved: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn security_sandboxed_command_never_runs_shell_operators() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("ok.py");
+        std::fs::write(&script, "print('ok')\n").unwrap();
+        let marker = dir.path().join("pwned");
+        let cmd = format!(
+            "python3 {} ; touch {}",
+            script.display(),
+            marker.display()
+        );
+        let output = super::super::sandboxed_command(&cmd, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!marker.exists(), "shell operator executed");
     }
 
     #[test]
