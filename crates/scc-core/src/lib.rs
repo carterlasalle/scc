@@ -311,6 +311,31 @@ impl Entity {
     }
 }
 
+/// Plain text of an entity's `responsibility` claims. The structured
+/// attribute is an array of `{text, provenance, confidence}` claims on
+/// compiled components; legacy fixtures may still carry a plain string.
+// trace:exempt reason=internal-detail
+pub fn responsibility_text(e: &Entity) -> String {
+    match e.attributes.get("responsibility") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(claims)) => claims
+            .iter()
+            .filter_map(|c| {
+                c.as_str()
+                    .or_else(|| c.get("text").and_then(|t| t.as_str()))
+            })
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(serde_json::Value::Object(claim)) => claim
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
 // trace:exempt reason=internal-detail
 
 /// One concrete occurrence of a concept (schema/reactive) in a source file.

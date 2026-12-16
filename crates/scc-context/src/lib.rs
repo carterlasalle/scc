@@ -225,6 +225,32 @@ impl<'a> ContextCompiler<'a> {
         self.stale_paths.iter().any(|p| p == path)
     }
 
+    /// Provenance accounting for a set of evidence ids (for callers such as
+    /// flow steps whose evidence ids are not attached to an entity).
+    // trace:exempt reason=internal-detail
+    pub fn evidence_ids_summary(&self, evidence_ids: &[String]) -> BTreeMap<String, usize> {
+        let mut m: BTreeMap<String, usize> = BTreeMap::new();
+        let evmap = self.evidence_map();
+        for id in evidence_ids {
+            if let Some(ev) = evmap.get(id) {
+                if ev.path.as_deref().is_some_and(|p| self.is_stale_path(p)) {
+                    *m.entry("STALE".into()).or_insert(0) += 1;
+                    continue;
+                }
+                let et = match ev.r#type {
+                    scc_core::EvidenceType::Source => "SOURCE",
+                    scc_core::EvidenceType::Config => "CONFIG",
+                    scc_core::EvidenceType::Runtime => "RUNTIME",
+                    scc_core::EvidenceType::Test => "TEST",
+                    scc_core::EvidenceType::Intent => "INTENT",
+                    scc_core::EvidenceType::History => "HISTORY",
+                };
+                *m.entry(et.to_string()).or_insert(0) += 1;
+            }
+        }
+        m
+    }
+
     /// Provenance accounting for a set of entity ids.
     pub fn evidence_summary(&self, entity_ids: &[String]) -> BTreeMap<String, usize> {
         let mut m: BTreeMap<String, usize> = BTreeMap::new();

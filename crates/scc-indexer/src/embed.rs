@@ -176,22 +176,30 @@ pub const EMBED_KINDS: &[&str] = &[
     scc_core::kinds::TEST,
 ];
 
+/// Entity text sent to the embeddings model: name + docstring +
+/// structured responsibility claims (array slots with `{text}`).
+// trace:exempt reason=internal-detail
+fn embed_text_for_entity(e: &scc_core::Entity) -> String {
+    let mut text = e.name.clone();
+    if let Some(doc) = e.attributes.get("docstring").and_then(|v| v.as_str()) {
+        text.push(' ');
+        text.push_str(doc);
+    }
+    let resp = scc_core::responsibility_text(e);
+    if !resp.is_empty() {
+        text.push(' ');
+        text.push_str(&resp);
+    }
+    text
+}
+
 /// Compute and store embeddings for every embeddable entity. Returns the
 /// number of vectors stored.
 pub fn embed_repository(store: &Store, cfg: &EmbedConfig) -> Result<usize, String> {
     let mut texts: Vec<(String, String)> = Vec::new(); // (entity_id, text)
     for kind in EMBED_KINDS {
         for e in store.entities_by_kind(kind).map_err(|e| e.to_string())? {
-            let mut text = e.name.clone();
-            if let Some(doc) = e.attributes.get("docstring").and_then(|v| v.as_str()) {
-                text.push(' ');
-                text.push_str(doc);
-            }
-            if let Some(resp) = e.attributes.get("responsibility").and_then(|v| v.as_str()) {
-                text.push(' ');
-                text.push_str(resp);
-            }
-            texts.push((e.id.clone(), text));
+            texts.push((e.id.clone(), embed_text_for_entity(&e)));
         }
     }
     // batch in chunks of 32
@@ -350,6 +358,22 @@ mod tests {
         assert!((cosine(&a, &b) - 1.0).abs() < 1e-6);
         assert!(cosine(&a, &c).abs() < 1e-6);
         assert_eq!(cosine(&[], &[]), 0.0);
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn embedding_text_keeps_structured_responsibility_claims() {
+        let mut e = scc_core::Entity::new("comp:orders", "component", "orders");
+        e.attr(
+            "responsibility",
+            serde_json::json!([
+                {"text": "persist orders", "provenance": "DECLARED", "confidence": 1.0},
+                {"text": "publish receipts", "provenance": "RESOLVED", "confidence": 0.9}
+            ]),
+        );
+        let text = embed_text_for_entity(&e);
+        assert!(text.contains("persist orders"), "{text}");
+        assert!(text.contains("publish receipts"), "{text}");
     }
 
     #[test]

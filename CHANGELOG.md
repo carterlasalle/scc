@@ -52,6 +52,16 @@ noise-model fixes — no new features.
   ids instead of colliding (second file's symbols attached to the first
   file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
   recall scoring strips the digest back to the slug.
+- **Context compiler defects (#66).** Startup keeps `SYSTEM-CRITICAL
+  SYMBOLS` on the normal under-budget path and refreshes the rendered
+  surface on the overflow rebalance; rank stems only doubled consonants
+  and filters stale lexical hits; component `OWNS`, flow evidence, and
+  state-test matching use structured claims/real symbol-file edges; Atlas
+  matches uppercase provenance, treats production paths as production,
+  and filters stale flow graphs/invocation surfaces; structural source
+  keeps non-logging lookalikes and detects class constructors; stack loci
+  strip parenthesized wrappers; responsibility arrays feed embeddings,
+  BM25, and relevance.
 
 ## [0.2.11] — 2026-10-06
 

@@ -647,6 +647,11 @@ fn path_line_from(t: &str) -> Option<QueryLocus> {
         .split_whitespace()
         .rev()
         .find(|s| s.contains('.') && s.contains(':'))?;
+    // JS/TS `at foo (src/app.ts:10:5)` and Java `at pkg.Main.main
+    // (Main.java:12)` wrap the path in a call/paren suffix; take the
+    // parenthesized span itself before trimming the closing delimiter.
+    let token = token.rsplit_once('(').map_or(token, |(_, inner)| inner);
+    let token = token.trim_start_matches(['(', '[', ' ']);
     let token = token.trim_end_matches([')', ',', ']']);
     if token.contains("://") {
         return None;
@@ -1247,5 +1252,29 @@ mod tests {
         assert!(path_matches_locus("src/app.py", "src/app.py"));
         assert!(!path_matches_locus("src/extra.py", "a.py"));
         assert!(!path_matches_locus("src/ba.py", "a.py"));
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn stack_frames_strip_parenthesized_path_wrappers() {
+        let js = "TypeError: boom\n    at Object.foo (src/app.ts:10:5)\n    at src/runner.js:22:1";
+        let loci = extract_loci(js);
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "src/app.ts" && l.line == 10),
+            "{loci:?}"
+        );
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "src/runner.js" && l.line == 22),
+            "{loci:?}"
+        );
+        let java = "java.lang.NullPointerException\n\tat com.acme.Main.main(Main.java:12)";
+        let loci = extract_loci(java);
+        assert!(
+            loci.iter()
+                .any(|l| l.path == "Main.java" && l.line == 12),
+            "{loci:?}"
+        );
     }
 }

@@ -1502,7 +1502,12 @@ pub fn component(ctx: &ContextCompiler, id_or_name: &str, budget: usize, full: b
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(|s| entity_name(&ctx.view, s)))
+                .filter_map(|x| {
+                    let target = x
+                        .as_str()
+                        .or_else(|| x.get("target").and_then(|t| t.as_str()))?;
+                    Some(entity_name(&ctx.view, target))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1653,7 +1658,9 @@ fn render_flow(ctx: &ContextCompiler, fid: &str, compact: bool) -> String {
         for s in &f.steps {
             ev_ids.extend(s.evidence.clone());
         }
-        let ev_tags = ctx.evidence_summary(&ev_ids);
+        ev_ids.sort();
+        ev_ids.dedup();
+        let ev_tags = ctx.evidence_ids_summary(&ev_ids);
         if ev_tags.is_empty() {
             body.push_str("(none)");
         } else {
@@ -2359,18 +2366,34 @@ fn collect_tests_to_run(
         }
     }
     if !state_ids.is_empty() {
-        for (id, _name, _file, _kind, _sym) in ctx.store.tests().unwrap_or_default() {
-            let reads = ctx
-                .view
-                .out_pred(&id, scc_core::predicates::READS)
-                .iter()
-                .any(|r| state_ids.contains(&r.object));
-            let writes = ctx
-                .view
-                .out_pred(&id, scc_core::predicates::WRITES)
-                .iter()
-                .any(|r| state_ids.contains(&r.object));
-            if reads || writes {
+        for (id, _name, file, _kind, symbol) in ctx.store.tests().unwrap_or_default() {
+            // Store refs are emitted on the accessing symbol (or the file
+            // when no enclosing symbol is known), never on the TEST entity.
+            let mut subjects: Vec<String> = Vec::with_capacity(2);
+            if let Some(sym) = symbol.as_deref() {
+                subjects.push(scc_core::symbol_id(
+                    ctx.store.repo_id.as_str(),
+                    &file,
+                    sym,
+                ));
+            }
+            subjects.push(scc_core::entity_id(
+                ctx.store.repo_id.as_str(),
+                kinds::FILE,
+                &file,
+            ));
+            let touches_state = subjects.iter().any(|subject| {
+                ctx.view
+                    .out_pred(subject, scc_core::predicates::READS)
+                    .iter()
+                    .any(|r| state_ids.contains(&r.object))
+                    || ctx
+                        .view
+                        .out_pred(subject, scc_core::predicates::WRITES)
+                        .iter()
+                        .any(|r| state_ids.contains(&r.object))
+            });
+            if touches_state {
                 tests.entry(id).or_default().insert("state");
             }
         }
@@ -2415,26 +2438,38 @@ fn format_test_to_run(
 /// Resolve a module specifier (relative or dotted) to a repo-relative path
 /// prefix, mirroring the indexer's import normalization.
 fn resolve_module_ref(from_file: &str, module: &str) -> String {
-    if !module.starts_with('.') {
-        return module.replace('.', "/");
-    }
     let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let joined = if dir.is_empty() {
-        module.to_string()
-    } else {
-        format!("{dir}/{module}")
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in joined.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                parts.pop();
+    if module.starts_with("./") || module.starts_with("../") {
+        let joined = if dir.is_empty() {
+            module.to_string()
+        } else {
+            format!("{dir}/{module}")
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in joined.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
             }
-            s => parts.push(s),
         }
+        return parts.join("/");
     }
-    parts.join("/")
+    if module.starts_with('.') {
+        // Python relative import (`.models`, `..pkg.mod`): leading dots
+        // select the package depth; the remainder is dotted.
+        let dots = module.bytes().take_while(|&b| b == b'.').count();
+        let tail = module[dots..].replace('.', "/");
+        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+        for _ in 1..dots {
+            parts.pop();
+        }
+        parts.extend(tail.split('/').filter(|s| !s.is_empty()));
+        return parts.join("/");
+    }
+    module.replace('.', "/")
 }
 
 fn flow_kind_str(k: scc_core::FlowKind) -> &'static str {
@@ -2671,13 +2706,23 @@ mod tests {
         store
             .insert_entity(&te, &["tests/test_state.py".into()])
             .unwrap();
+        let test_sym = scc_core::symbol_id(
+            store.repo_id.as_str(),
+            "tests/test_state.py",
+            "test_orders_state",
+        );
+        let mut ts = Entity::new(&test_sym, kinds::SYMBOL, "test_orders_state");
+        ts.attr("file", serde_json::json!("tests/test_state.py"));
+        store
+            .insert_entity(&ts, &["tests/test_state.py".into()])
+            .unwrap();
         store
             .insert_test(
                 &tid,
                 "test_orders_state",
                 "tests/test_state.py",
                 "unit",
-                None,
+                Some("test_orders_state"),
             )
             .unwrap();
         store
@@ -2696,7 +2741,7 @@ mod tests {
             .insert_relationship(
                 &Relationship::new(
                     "rel:rd",
-                    tid.clone(),
+                    test_sym.clone(),
                     scc_core::predicates::READS,
                     st.clone(),
                     Provenance::Extracted,
@@ -2744,13 +2789,23 @@ mod tests {
         store
             .insert_entity(&te, &["tests/test_store.py".into()])
             .unwrap();
+        let test_sym = scc_core::symbol_id(
+            store.repo_id.as_str(),
+            "tests/test_store.py",
+            "test_orders_store",
+        );
+        let mut ts = Entity::new(&test_sym, kinds::SYMBOL, "test_orders_store");
+        ts.attr("file", serde_json::json!("tests/test_store.py"));
+        store
+            .insert_entity(&ts, &["tests/test_store.py".into()])
+            .unwrap();
         store
             .insert_test(
                 &tid,
                 "test_orders_store",
                 "tests/test_store.py",
                 "unit",
-                None,
+                Some("test_orders_store"),
             )
             .unwrap();
         store
@@ -2769,7 +2824,7 @@ mod tests {
             .insert_relationship(
                 &Relationship::new(
                     "rel:rd-store",
-                    tid.clone(),
+                    test_sym.clone(),
                     scc_core::predicates::READS,
                     st.clone(),
                     Provenance::Extracted,
@@ -3180,6 +3235,134 @@ mod tests {
         assert!(outcome.hard_truncated, "hard path must engage");
         assert!(!outcome.dropped_sections.is_empty(), "drops must be recorded");
         assert!(!outcome.exceeded_soft_budget, "fit must hold");
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn component_owns_renders_structured_claim_targets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let target_id = scc_core::entity_id(
+            store.repo_id.as_str(),
+            kinds::DATA_STORE,
+            "orders_db",
+        );
+        store
+            .insert_entity(
+                &Entity::new(&target_id, kinds::DATA_STORE, "orders_db"),
+                &["src/orders.py".into()],
+            )
+            .unwrap();
+        let mut comp = Entity::new(
+            scc_core::entity_id(store.repo_id.as_str(), kinds::COMPONENT, "orders"),
+            kinds::COMPONENT,
+            "orders",
+        );
+        comp.attr(
+            "owns",
+            serde_json::json!([{
+                "target": target_id,
+                "provenance": "EXTRACTED",
+                "confidence": 1.0,
+                "evidence": []
+            }]),
+        );
+        comp.attr(
+            "implementation",
+            serde_json::json!({"paths": ["src/orders.py"], "symbols": []}),
+        );
+        store.replace_components(&[comp]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let pack = component(&ctx, "orders", 50_000, false);
+        assert!(
+            pack.content.contains("orders_db"),
+            "structured owns claim must render target: {}",
+            pack.content
+        );
+        assert!(
+            !pack.content.contains("# OWNS\n(none)"),
+            "structured owns claim rendered as empty: {}",
+            pack.content
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn flow_evidence_summary_counts_step_evidence_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        store
+            .insert_evidence(&scc_core::Evidence::source(
+                "evidence:flow-step",
+                "src/app.py",
+            ))
+            .unwrap();
+        let flow_entity = scc_core::Flow {
+            id: "flow:demo".into(),
+            kind: scc_core::FlowKind::Sequence,
+            name: "demo".into(),
+            trigger: Some("GET /demo".into()),
+            steps: vec![scc_core::FlowStep {
+                id: "step:1".into(),
+                order: 1,
+                actor: "component:svc".into(),
+                operation: "handle".into(),
+                condition: None,
+                r#async: None,
+                timeout_ms: None,
+                retry_policy: None,
+                failure_outcome: None,
+                provenance: Some(Provenance::Extracted),
+                evidence: vec!["evidence:flow-step".into()],
+            }],
+            attributes: Default::default(),
+        };
+        store.replace_flows(&[flow_entity]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let pack = flow(&ctx, "flow:demo", 50_000, false);
+        assert!(
+            pack.content.contains("Evidence: 1 SOURCE"),
+            "{}",
+            pack.content
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn resolve_module_ref_mirrors_relative_and_dotted_imports() {
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", ".models"),
+            "tests/models"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/sub/test_a.py", "..models"),
+            "tests/models"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", "./helpers"),
+            "tests/helpers"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", "../src/a"),
+            "src/a"
+        );
+        assert_eq!(resolve_module_ref("tests/test_a.py", "src.a"), "src/a");
     }
 
     #[test]

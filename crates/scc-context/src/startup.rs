@@ -495,6 +495,7 @@ pub fn build_startup(
                     },
                     &mut rank_cache,
                 );
+                surface = render.text.clone();
                 coverage = coverage_lines(
                     compiler,
                     render.rendered_ids.len(),
@@ -525,10 +526,10 @@ pub fn build_startup(
                 if BLOCK_HEADER_OVERHEAD + estimate_tokens(&fused2) > startup_hard_max {
                     important = "## SYSTEM-CRITICAL SYMBOLS\n(omitted over hard max)\n".to_string();
                 }
+            } else {
+                // No room to fund the section: floor it to one line.
+                important = "## SYSTEM-CRITICAL SYMBOLS\n(omitted over hard max)\n".to_string();
             }
-        } else {
-            // No room to fund the section: floor it to one line.
-            important = "## SYSTEM-CRITICAL SYMBOLS\n(omitted over hard max)\n".to_string();
         }
     }
 
@@ -1052,6 +1053,44 @@ mod tests {
         );
         assert!(ia < ik && ik < is, "skeleton grounds before architecture");
         assert!(out.contains("stale: a.py"));
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn under_budget_startup_keeps_system_critical_symbols() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let mut file = scc_core::Entity::new("repo://repo/file/src/app.py", scc_core::kinds::FILE, "src/app.py");
+        file.attr("file", serde_json::json!("src/app.py"));
+        store.insert_entity(&file, &["src/app.py".into()]).unwrap();
+        let mut sym = scc_core::Entity::new(
+            scc_core::symbol_id(store.repo_id.as_str(), "src/app.py", "critical_symbol"),
+            scc_core::kinds::SYMBOL,
+            "critical_symbol",
+        );
+        sym.attr("file", serde_json::json!("src/app.py"));
+        sym.attr("kind", serde_json::json!("function"));
+        sym.attr("signature", serde_json::json!("def critical_symbol():"));
+        sym.attr("exported", serde_json::json!(true));
+        sym.attr("start_line", serde_json::json!(1u32));
+        sym.attr("end_line", serde_json::json!(2u32));
+        store.insert_entity(&sym, &["src/app.py".into()]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let comp = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let sc = build_startup(&comp, &ContextBudget::default(), "test-renderer");
+        assert!(sc.important.contains("critical_symbol"), "{}", sc.important);
+        assert!(
+            !sc.important.contains("omitted over hard max"),
+            "under-budget startup must keep the section: {}",
+            sc.important
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn entity_to_doc(e: &scc_core::Entity) -> LexDoc {
     let doc = attr_str(e, "docstring");
     let mut body = attr_str(e, "signature");
     if body.is_empty() {
-        body = attr_str(e, "responsibility");
+        body = scc_core::responsibility_text(e);
     }
     LexDoc {
         id: e.id.clone(),
@@ -382,6 +382,25 @@ mod tests {
         e.attr("file", serde_json::json!(file));
         e.attr("docstring", serde_json::json!(doc));
         e
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
+    fn entity_doc_reads_structured_responsibility_claims() {
+        let mut e = Entity::new("comp:orders", scc_core::kinds::COMPONENT, "orders");
+        e.attr(
+            "responsibility",
+            serde_json::json!([{
+                "text": "persist invoices",
+                "provenance": "DECLARED",
+                "confidence": 1.0
+            }]),
+        );
+        let doc = entity_to_doc(&e);
+        assert!(
+            doc.fields.iter().any(|f| f.text.contains("invoices")),
+            "{doc:?}"
+        );
     }
 
     #[test]
