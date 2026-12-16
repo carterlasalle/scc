@@ -97,6 +97,10 @@ impl Drop for LspResolver {
 // wire protocol (testable without a real server)
 // ---------------------------------------------------------------------------
 
+/// Upper bound on one framed message body. A malformed or hostile peer
+/// sending a huge `Content-Length` must not trigger an unbounded allocation.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// Encode a JSON message as a Content-Length framed LSP message.
 pub fn encode_frame(msg: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(msg).expect("message serializes");
@@ -133,6 +137,11 @@ pub fn read_frame_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
         }
     }
     let len = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
+    if len > MAX_FRAME_BYTES {
+        return Err(format!(
+            "Content-Length {len} exceeds cap of {MAX_FRAME_BYTES} bytes"
+        ));
+    }
     let mut body = vec![0u8; len];
     reader
         .read_exact(&mut body)
@@ -669,11 +678,11 @@ struct Target {
 /// Find the smallest symbol in `file` whose [start_line, end_line] contains
 /// `line` (LSP 0-based → store 1-based).
 fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String> {
-    let want = line + 1;
+    let want = line.saturating_add(1);
     let syms = store.symbols_in_file(file).ok()?;
     syms.iter()
         .filter(|(_, _, _, _, start, end, _, _)| *start <= want && want <= *end)
-        .min_by_key(|(_, _, _, _, start, end, _, _)| end - start)
+        .min_by_key(|(_, _, _, _, start, end, _, _)| (*end).saturating_sub(*start))
         .map(|(_, name, _, _, _, _, _, _)| name.clone())
 }
 
@@ -725,6 +734,22 @@ mod tests {
         assert!(read_frame_body(&mut cursor).is_err());
         let mut cursor = std::io::Cursor::new(b"".to_vec());
         assert!(read_frame_body(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn frame_rejects_oversized_content_length_before_allocating() {
+        let huge = MAX_FRAME_BYTES + 1;
+        let frame = format!("Content-Length: {huge}\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(frame.into_bytes());
+        let err = read_frame_body(&mut cursor).unwrap_err();
+        assert!(err.contains("exceeds cap"), "{err}");
+    }
+
+    #[test]
+    fn find_containing_symbol_handles_max_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seed_store(dir.path());
+        assert!(find_containing_symbol(&store, "a.py", u32::MAX).is_none());
     }
 
     #[test]

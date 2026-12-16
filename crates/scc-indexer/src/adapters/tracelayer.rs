@@ -173,8 +173,10 @@ fn parse_kv_pairs(body: &str) -> Vec<(String, String)> {
             while i < bytes.len() {
                 match bytes[i] {
                     b'\\' if i + 1 < bytes.len() => {
-                        value.push(bytes[i + 1] as char);
-                        i += 2;
+                        i += 1;
+                        let ch_len = body[i..].chars().next().map_or(1, char::len_utf8);
+                        value.push_str(&body[i..i + ch_len]);
+                        i += ch_len;
                     }
                     b'"' => {
                         i += 1;
@@ -404,5 +406,17 @@ mod tests {
         assert_eq!(decision.id, "ADR-0042");
         assert!(decision.is_decision());
         assert_eq!(decision.addresses(), vec!["REQ-SCC-001"]);
+    }
+
+    #[test]
+    fn parse_kv_pairs_keeps_multibyte_chars_after_escape() {
+        let pairs = parse_kv_pairs("title=\"caf\\é\" other=\"a\\\"b\"");
+        assert_eq!(
+            pairs,
+            vec![
+                ("title".to_string(), "café".to_string()),
+                ("other".to_string(), "a\"b".to_string()),
+            ]
+        );
     }
 }
