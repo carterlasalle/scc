@@ -239,13 +239,6 @@ pub struct StoreRef {
     pub caller: Option<String>,
     /// Store client variable name (e.g. `db`, `redis`, `kafka`).
     pub store: String,
-    /// Stable binding identity used to key the DATA_STORE entity: resolved
-    /// module + constructor/import, or connection string/env reference for
-    /// shared targets, scope-qualified for local/module bindings. `store`
-    /// remains the call-site label. Empty lets the writer scope by
-    /// path + caller + label (legacy/plugin extractors).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub key: String,
     /// Storage technology hint when identifiable (e.g. `postgres`, `redis`,
     /// `kafka`, `mongo`, `sqlite`, `s3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +249,39 @@ pub struct StoreRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub line: u32,
+}
+
+/// Fingerprint of a `StoreRef`'s legacy fields. Extractors keep the public
+/// `StoreRef` construction contract unchanged and attach binding keys in
+/// `ExtractedFile::store_keys` under this fingerprint.
+pub fn store_ref_fingerprint(sr: &StoreRef) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(sr.caller.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(sr.store.as_bytes());
+    h.update(b"\0");
+    h.update(sr.technology.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(sr.op.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(sr.target.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(sr.line.to_string().as_bytes());
+    h.finalize().to_hex()[..24].to_string()
+}
+
+/// Push a store ref and optionally attach its binding key.
+pub fn push_store_ref(
+    refs: &mut Vec<StoreRef>,
+    keys: &mut BTreeMap<String, String>,
+    sr: StoreRef,
+    key: impl Into<String>,
+) {
+    let key = key.into();
+    if !key.is_empty() {
+        keys.insert(store_ref_fingerprint(&sr), key);
+    }
+    refs.push(sr);
 }
 
 /// Resolved receiver binding for a store client variable. Extractors build
@@ -277,6 +303,10 @@ pub struct StoreBinding {
     /// Defining lexical scope for non-shared keys (function/method, class
     /// field, or empty for module-level bindings).
     pub scope: String,
+    /// Stable receiver slot (variable/field name) originating this binding.
+    /// Aliases preserve the originating slot; scope-qualified keys include it
+    /// so same-scope same-constructor receivers stay distinct.
+    pub slot: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +427,11 @@ pub struct ExtractedFile {
     pub routes: Vec<Route>,
     pub tests: Vec<Test>,
     pub store_refs: Vec<StoreRef>,
+    /// Binding-key identities for `store_refs`, keyed by
+    /// [`store_ref_fingerprint`]. Extract-time only; absent entries fall back
+    /// to the legacy path/caller/label key in the writer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub store_keys: BTreeMap<String, String>,
     pub retries: Vec<Retry>,
     pub entrypoints: Vec<Entrypoint>,
     /// CLI flags owned by a symbol (argparse/click/clap/cobra), keyed by

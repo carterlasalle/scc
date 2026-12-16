@@ -1259,19 +1259,101 @@ impl Store {
             "DELETE FROM entities WHERE id LIKE ?1",
             params![format!("%/symbol/{path}/%")],
         )?;
-        // non-concept entities whose sources include the path (stores,
-        // routes, contracts, ...). SCHEMA/REACTIVE concepts are keyed by
-        // (kind, name) across files and handled below from their live
-        // occurrences — a shared concept must never be deleted because one
-        // of its files was purged.
-        self.conn.execute(
-            "DELETE FROM entities WHERE sources LIKE ?1 AND kind NOT IN (?2, ?3)",
-            params![
-                format!("%\"{path}\"%"),
-                scc_core::kinds::SCHEMA,
-                scc_core::kinds::REACTIVE
-            ],
-        )?;
+        // Non-concept entities whose sources include the path (stores,
+        // routes, contracts, ...). Shared entities keep their surviving
+        // sources/metadata; only the path's contribution is removed and the
+        // entity is deleted once no source path remains. SCHEMA/REACTIVE
+        // concepts are keyed by (kind, name) across files and handled below
+        // from their live occurrences; OCCURRENCE entities are handled below.
+        let ev_set: std::collections::BTreeSet<String> = ev_ids.iter().cloned().collect();
+        let shared_rows: Vec<(String, String, String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, kind, name, attributes, evidence, sources FROM entities
+                 WHERE sources LIKE ?1 AND kind NOT IN (?2, ?3, ?4)",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    format!("%\"{path}\"%"),
+                    scc_core::kinds::SCHEMA,
+                    scc_core::kinds::REACTIVE,
+                    scc_core::kinds::OCCURRENCE
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for (id, kind, mut name, attrs_json, evidence_json, sources_json) in shared_rows {
+            let old_sources: Vec<String> =
+                serde_json::from_str(&sources_json).unwrap_or_default();
+            let remaining: Vec<String> = old_sources
+                .into_iter()
+                .filter(|s| s != path)
+                .collect();
+            if remaining.is_empty() {
+                self.conn.execute(
+                    "DELETE FROM relationships WHERE subject = ?1 OR object = ?1",
+                    params![id],
+                )?;
+                self.conn.execute("DELETE FROM entities_fts WHERE id = ?1", params![id])?;
+                self.conn.execute("DELETE FROM entities WHERE id = ?1", params![id])?;
+                continue;
+            }
+            let mut evidence: Vec<String> =
+                serde_json::from_str(&evidence_json).unwrap_or_default();
+            evidence.retain(|e| !ev_set.contains(e));
+            let mut attrs: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&attrs_json).unwrap_or_default();
+            if let Some(v) = attrs.get_mut("labels_by_path") {
+                if let Ok(mut by_path) = serde_json::from_value::<
+                    std::collections::BTreeMap<String, Vec<String>>,
+                >(v.clone())
+                {
+                    by_path.remove(path);
+                    let mut labels: Vec<String> =
+                        by_path.values().flatten().cloned().collect();
+                    labels.sort();
+                    labels.dedup();
+                    if kind == scc_core::kinds::DATA_STORE {
+                        if let Some(first) = labels.first() {
+                            name = first.clone();
+                        }
+                    }
+                    *v = serde_json::to_value(&by_path).unwrap_or_else(|_| serde_json::json!({}));
+                    attrs.insert(
+                        "labels".to_string(),
+                        serde_json::to_value(&labels).unwrap_or_else(|_| serde_json::json!([])),
+                    );
+                }
+            }
+            let attrs_json = serde_json::to_string(&attrs)?;
+            self.conn.execute(
+                "UPDATE entities SET name = ?1, attributes = ?2, evidence = ?3, sources = ?4 WHERE id = ?5",
+                params![
+                    name,
+                    attrs_json.clone(),
+                    serde_json::to_string(&evidence)?,
+                    serde_json::to_string(&remaining)?,
+                    id,
+                ],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO entities_fts (id, kind, name, attributes) VALUES (?1, ?2, ?3, ?4)",
+                params![id, kind, name, attrs_json],
+            )?;
+        }
         self.conn.execute(
             "DELETE FROM relationships WHERE source_path = ?1",
             params![path],

@@ -45,6 +45,7 @@ impl LanguageExtractor for GoExtractor {
         };
         let mut ctx = Ctx {
             module_name: facts::module_stem(&file.path),
+            path: file.path.clone(),
             ..Default::default()
         };
         // prepass: `var cmd = ...cobra.Command{Use: "x"}` bindings, used to
@@ -467,6 +468,10 @@ struct Ctx {
     module_name: String,
     /// Per-caller call-site counter (source order) — CFG lexical evidence.
     call_seq: BTreeMap<Option<String>, u32>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
+    /// Store binding keys keyed by StoreRef fingerprint.
+    store_keys: std::collections::BTreeMap<String, String>,
     /// Struct-field and method-receiver type binds. Extract-time only.
     type_binds: Vec<TypeBind>,
     /// Function-alias binds (`f := helper`). Extract-time only.
@@ -574,6 +579,7 @@ impl Ctx {
             imports: self.imports,
             calls: self.calls,
             store_refs: self.store_refs,
+            store_keys: self.store_keys,
             entrypoints: self.entrypoints,
             cli_flags,
             facts,
@@ -1281,6 +1287,15 @@ impl GoExtractor {
             return;
         };
         let store = segs[start].clone();
+        let field_key = if start == 1 {
+            let owner = ctx
+                .caller()
+                .and_then(|c| c.split_once('.').map(|(t, _)| t.to_string()))
+                .unwrap_or_else(|| segs[0].clone());
+            format!("go:{}:field:{}:{}", ctx.path, owner, store)
+        } else {
+            String::new()
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(op) = classify_op(&op_name) else {
             return;
@@ -1297,24 +1312,35 @@ impl GoExtractor {
             }
         }
         // SQL sniffing for Exec/Query-family ops overrides op + target
+        let caller = ctx.caller();
         if matches!(op_name.as_str(), "Exec" | "Query" | "QueryRow") {
             if let Some(sql) = first_string_arg(node, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
-                technology: technology_for(&store),
-                store,
-                op: sniff_op,
-                target: sniff_target,
-                line: node.start_position().row as u32 + 1, });
+                crate::model::push_store_ref(
+                    &mut ctx.store_refs,
+                    &mut ctx.store_keys,
+                    StoreRef { caller: caller.clone(),
+                    technology: technology_for(&store),
+                    store,
+                    op: sniff_op,
+                    target: sniff_target,
+                    line: node.start_position().row as u32 + 1, },
+                    field_key,
+                );
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
-        technology: technology_for(&store),
-        store,
-        op,
-        target,
-        line: node.start_position().row as u32 + 1, });
+        crate::model::push_store_ref(
+            &mut ctx.store_refs,
+            &mut ctx.store_keys,
+            StoreRef { caller,
+            technology: technology_for(&store),
+            store,
+            op,
+            target,
+            line: node.start_position().row as u32 + 1, },
+            field_key,
+        );
     }
 
     /// Wave 9 framework facts. Framework verification rules:
@@ -1363,7 +1389,7 @@ impl GoExtractor {
         let nats_sub = has_nats && matches!(method.as_str(), "Subscribe" | "QueueSubscribe");
         if nats_sub || (has_rabbit && method == "Consume") {
             let store = if nats_sub { "nats" } else { "rabbitmq" };
-            ctx.store_refs.push(StoreRef { key: String::new(), caller: Some(owner.clone()),
+            ctx.store_refs.push(StoreRef { caller: Some(owner.clone()),
             store: store.to_string(),
             technology: Some(store.to_string()),
             op: StoreOp::Subscribe,
@@ -2670,6 +2696,23 @@ mod tests {
         assert_eq!(refs[3].op, StoreOp::Write);
         assert_eq!(refs[3].target.as_deref(), Some("accounts"));
 
+        // fields on a receiver share one binding key across methods
+        let field_ef = extract(
+            "package app\n\ntype S struct{}\n\nfunc (s *S) A() { s.db.Exec(\"SELECT 1\") }\nfunc (s *S) B() { s.db.Exec(\"SELECT 2\") }\n",
+        );
+        assert_eq!(field_ef.store_refs.len(), 2, "{:?}", field_ef.store_refs);
+        let fk0 = field_ef
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&field_ef.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = field_ef
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&field_ef.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "receiver field binding must be stable across methods");
+        assert!(!fk0.is_empty());
         // `sql.Open` is a package call, never a store ref
         assert!(
             !refs.iter().any(|r| r.store == "sql"),

@@ -69,7 +69,9 @@ impl LanguageExtractor for TypeScriptExtractor {
         // (caller symbol, enclosing class, describe stack) inherited by its
         // subtree. Children are pushed in reverse so pops happen in document
         // order; state is never mutated across sibling subtrees.
-        let mut frames: Vec<(Node, Ctx)> = vec![(root, Ctx::default())];
+        let mut root_ctx = Ctx::default();
+        root_ctx.path = file.path.clone();
+        let mut frames: Vec<(Node, Ctx)> = vec![(root, root_ctx)];
         // Per-caller call-site counter (source order) — CFG lexical
         // evidence; frames are processed in document order, so the counter
         // advances deterministically per enclosing callable.
@@ -394,8 +396,13 @@ impl LanguageExtractor for TypeScriptExtractor {
                     push_children_excluding(&mut frames, hnode, &hctx, src, &[]);
                 }
                 // Store accesses.
-                if let Some(sr) = store_ref(&function, &node, src, &ctx) {
-                    out.store_refs.push(sr);
+                if let Some((sr, key)) = store_ref(&function, &node, src, &ctx) {
+                    crate::model::push_store_ref(
+                        &mut out.store_refs,
+                        &mut out.store_keys,
+                        sr,
+                        key,
+                    );
                 }
                 // describe/it/test in test files.
                 if is_test_file {
@@ -521,6 +528,8 @@ struct Ctx {
     class: Option<String>,
     /// Stack of enclosing `describe` titles (test suites).
     describes: Vec<String>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
 }
 
 /// Push one frame onto the stack with its inherited context.
@@ -2168,7 +2177,7 @@ fn queue_consumers(root: &Node, src: &[u8], imports: &[Import]) -> Vec<StoreRef>
                     .unwrap_or(false);
                 if is_worker {
                     if let Some(target) = first_string_arg(&node, src) {
-                        out.push(StoreRef { key: String::new(), caller: caller.clone(),
+                        out.push(StoreRef { caller: caller.clone(),
                         store: "bullmq".into(),
                         technology: Some("bullmq".into()),
                         op: StoreOp::Subscribe,
@@ -2186,7 +2195,7 @@ fn queue_consumers(root: &Node, src: &[u8], imports: &[Import]) -> Vec<StoreRef>
                             .unwrap_or("");
                         if method == "consume" {
                             if let Some(target) = first_string_arg(&node, src) {
-                                out.push(StoreRef { key: String::new(), caller: caller.clone(),
+                                out.push(StoreRef { caller: caller.clone(),
                                 store: "amqp".into(),
                                 technology: Some("rabbitmq".into()),
                                 op: StoreOp::Subscribe,
@@ -3466,14 +3475,25 @@ fn chain_parts(function: &Node, src: &[u8]) -> Option<(ChainRoot, Vec<String>)> 
     }
 }
 
-fn store_ref(function: &Node, call: &Node, src: &[u8], ctx: &Ctx) -> Option<StoreRef> {
+fn store_ref(function: &Node, call: &Node, src: &[u8], ctx: &Ctx) -> Option<(StoreRef, String)> {
     let (root, mut segments) = chain_parts(function, src)?;
     // `this.db.query(...)`: unwrap the instance prefix; the store is the
     // segment nearest the root and the method stays outermost.
     if let ChainRoot::Ident(r) = &root {
         if matches!(r.as_str(), "this" | "super") {
             let store = segments.pop()?;
-            return store_ref_impl(&store, &segments, call, src, ctx);
+            let owner = ctx
+                .class
+                .clone()
+                .or_else(|| {
+                    ctx.caller
+                        .as_deref()
+                        .and_then(|c| c.split_once('.').map(|(k, _)| k.to_string()))
+                })
+                .unwrap_or_else(|| r.clone());
+            let key = format!("ts:{}:field:{}:{}", ctx.path, owner, store);
+            let sr = store_ref_impl(&store, &segments, call, src, ctx)?;
+            return Some((sr, key));
         }
     }
     match &root {
@@ -3488,14 +3508,15 @@ fn store_ref(function: &Node, call: &Node, src: &[u8], ctx: &Ctx) -> Option<Stor
             }
             let method = target_segments.remove(0);
             let op = orm_op(&method)?;
-            Some(StoreRef { key: String::new(), caller: ctx.caller.clone(),
+            Some((StoreRef { caller: ctx.caller.clone(),
             store: name.clone(),
             technology: Some("sql".into()),
             op,
             target: first_string_arg.clone(),
-            line: line_of(call), })
+            line: line_of(call), }, String::new()))
         }
-        ChainRoot::Ident(_) => store_ref_impl(&root_text(&root), &segments, call, src, ctx),
+        ChainRoot::Ident(_) => store_ref_impl(&root_text(&root), &segments, call, src, ctx)
+            .map(|sr| (sr, String::new())),
     }
 }
 
@@ -3530,7 +3551,7 @@ fn store_ref_impl(
                     Some(r.to_string())
                 };
                 let technology = if r == "mongoose" || r == "Model" { "mongodb" } else { "sql" };
-                Some(StoreRef { key: String::new(), caller,
+                Some(StoreRef { caller,
                 store: r.to_string(),
                 technology: Some(technology.into()),
                 op,
@@ -3542,7 +3563,7 @@ fn store_ref_impl(
                 // by the inner `db.insert(t)` call, which is recorded on its
                 // own; chain verbs like `values`/`set` map to no op here.
                 let (op, target) = sql_op(method, call, src)?;
-                Some(StoreRef { key: String::new(), caller,
+                Some(StoreRef { caller,
                 store: r.to_string(),
                 technology: Some("sql".into()),
                 op,
@@ -3556,7 +3577,7 @@ fn store_ref_impl(
                 } else {
                     None
                 };
-                Some(StoreRef { key: String::new(), caller,
+                Some(StoreRef { caller,
                 store: r.to_string(),
                 technology: Some("redis".into()),
                 op,
@@ -3565,7 +3586,7 @@ fn store_ref_impl(
             }
             "kafka" | "producer" | "consumer" => {
                 let op = kafka_op(method)?;
-                Some(StoreRef { key: String::new(), caller,
+                Some(StoreRef { caller,
                 store: r.to_string(),
                 technology: Some("kafka".into()),
                 op,
@@ -3574,7 +3595,7 @@ fn store_ref_impl(
             }
             "s3" | "bucket" => {
                 let op = s3_op(method)?;
-                Some(StoreRef { key: String::new(), caller,
+                Some(StoreRef { caller,
                 store: r.to_string(),
                 technology: Some("s3".into()),
                 op,
@@ -4598,6 +4619,26 @@ async function w() {
         assert!(sr("Model", StoreOp::Write, "Model", "w"));
         assert!(sr("Model", StoreOp::Query, "Model", "w"));
         assert_eq!(ef.store_refs.len(), 5);
+    }
+
+    #[test]
+    fn field_store_refs_share_key_across_methods() {
+        let fields = extract(
+            "src/data.ts",
+            "class Service {\n  a() { this.db.query('SELECT 1'); }\n  b() { this.db.query('SELECT 2'); }\n}\n",
+        );
+        assert_eq!(fields.store_refs.len(), 2, "{:?}", fields.store_refs);
+        let fk0 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "this.db shares key across methods");
     }
 
     #[test]

@@ -53,6 +53,7 @@ impl LanguageExtractor for RustExtractor {
         };
         let mut ctx = Ctx {
             module_name: facts::module_stem(&file.path),
+            path: file.path.clone(),
             ..Default::default()
         };
         self.walk(tree.root_node(), &mut ctx, src);
@@ -511,6 +512,10 @@ struct Ctx {
     fn_binds: Vec<crate::model::FnBind>,
     /// `impl Trait for T` → (T, [Trait, ...]) for CHA.
     class_bases: Vec<(String, Vec<String>)>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
+    /// Store binding keys keyed by StoreRef fingerprint.
+    store_keys: std::collections::BTreeMap<String, String>,
 }
 
 // trace:exempt reason=internal-detail
@@ -599,6 +604,7 @@ impl Ctx {
             routes: Vec::new(),
             tests: self.tests,
             store_refs: self.store_refs,
+            store_keys: self.store_keys,
             retries: self.retries,
             entrypoints: self.entrypoints,
             cli_flags,
@@ -1398,13 +1404,23 @@ impl RustExtractor {
             return;
         }
         // `self.conn.execute(...)`: unwrap the instance prefix.
-        if segs[0] == "self" && segs.len() >= 3 {
+        let is_field = segs[0] == "self" && segs.len() >= 3;
+        if is_field {
             segs.remove(0);
         }
         let store = segs[0].clone();
         if !STORE_RECEIVERS.contains(&store.as_str()) {
             return;
         }
+        let field_key = if is_field {
+            let owner = ctx
+                .caller()
+                .and_then(|c| c.split_once('.').map(|(t, _)| t.to_string()))
+                .unwrap_or_else(|| "self".to_string());
+            format!("rust:{}:field:{}:{}", ctx.path, owner, store)
+        } else {
+            String::new()
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(op) = classify_op(&op_name) else {
             return;
@@ -1422,24 +1438,35 @@ impl RustExtractor {
             }
         }
         // SQL sniffing for execute-family ops overrides op + target
+        let caller = ctx.caller();
         if matches!(op_name.as_str(), "execute" | "executemany" | "executescript") {
             if let Some(sql) = first_string_arg(call, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
-                technology: technology_for(&store),
-                store,
-                op: sniff_op,
-                target: sniff_target,
-                line: call.start_position().row as u32 + 1, });
+                crate::model::push_store_ref(
+                    &mut ctx.store_refs,
+                    &mut ctx.store_keys,
+                    StoreRef { caller: caller.clone(),
+                    technology: technology_for(&store),
+                    store,
+                    op: sniff_op,
+                    target: sniff_target,
+                    line: call.start_position().row as u32 + 1, },
+                    field_key,
+                );
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef { key: String::new(), caller: ctx.caller(),
-        technology: technology_for(&store),
-        store,
-        op,
-        target,
-        line: call.start_position().row as u32 + 1, });
+        crate::model::push_store_ref(
+            &mut ctx.store_refs,
+            &mut ctx.store_keys,
+            StoreRef { caller,
+            technology: technology_for(&store),
+            store,
+            op,
+            target,
+            line: call.start_position().row as u32 + 1, },
+            field_key,
+        );
     }
 
     /// axum route/middleware registrations:
@@ -2536,6 +2563,27 @@ impl Svc {
         // unknown receivers are not flagged
         assert!(!refs.iter().any(|r| r.store == "client"));
         assert!(!refs.iter().any(|r| r.store == "svc"));
+
+        let fields = extract(
+            r#"struct S { conn: Conn }
+impl S {
+    fn a(&self) { self.conn.execute("SELECT 1"); }
+    fn b(&self) { self.conn.execute("SELECT 2"); }
+}
+"#,
+        );
+        assert_eq!(fields.store_refs.len(), 2, "{:?}", fields.store_refs);
+        let fk0 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "self.conn shares key across methods");
     }
 
     #[test]
