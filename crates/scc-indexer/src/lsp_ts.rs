@@ -375,45 +375,64 @@ fn language_id(file: &str) -> &'static str {
     }
 }
 
-/// Whether a single TS source line is an import/export binding site rather
-/// than a declaration or an unrelated use of the word.
+/// Whether a single TS source line contains an import/export binding site
+/// rather than a declaration or an unrelated use of the word. Import/export
+/// declarations may follow another statement on the same line, and CommonJS
+/// `export = value` is a binding site too.
 fn is_binding_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("import") {
-        if rest.is_empty()
-            || rest.chars().next().is_some_and(|c| {
-                c.is_whitespace() || matches!(c, '{' | '*' | '\'' | '"')
-            })
-        {
-            return true;
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("export") {
-        if rest.is_empty() {
-            return true;
-        }
-        if !rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || matches!(c, '{' | '*'))
-        {
-            return false;
-        }
-        let after = rest.trim_start();
-        if after.starts_with('{') || after.starts_with('*') || after.starts_with("default") {
-            return true;
-        }
-        if let Some(after_type) = after.strip_prefix("type") {
-            if after_type
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace() || c == '{')
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for keyword in ["import", "export"] {
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find(keyword) {
+            let start = search_from + rel;
+            let end = start + keyword.len();
+            search_from = end;
+            let next = line[end..].chars().next();
+            if next.is_some_and(is_ident_char) {
+                continue;
+            }
+            // The keyword must begin a statement: line start or after a
+            // statement separator (not inside a comment/string/member).
+            let prev_non_ws = line[..start].chars().rev().find(|c| !c.is_whitespace());
+            if !matches!(prev_non_ws, None | Some(';') | Some('}') | Some('{')) {
+                continue;
+            }
+            let after = line[end..].trim_start();
+            if keyword == "import" {
+                if after.is_empty() {
+                    return true;
+                }
+                if after.starts_with('(') || after.starts_with('.') || after.starts_with('=') {
+                    continue;
+                }
+                let first = after.chars().next().unwrap();
+                if matches!(first, '{' | '*' | '\'' | '"') || is_ident_char(first) {
+                    return true;
+                }
+                continue;
+            }
+            // export
+            if after.is_empty()
+                || after.starts_with('=')
+                || after.starts_with('{')
+                || after.starts_with('*')
             {
-                let t = after_type.trim_start();
-                return t.starts_with('{') || t.starts_with('*');
+                return true;
+            }
+            if let Some(rest) = after.strip_prefix("default") {
+                if !rest.chars().next().is_some_and(is_ident_char) {
+                    return true;
+                }
+            }
+            if let Some(rest) = after.strip_prefix("type") {
+                if rest.chars().next().is_some_and(|c| c.is_whitespace() || c == '{') {
+                    let rest = rest.trim_start();
+                    if rest.starts_with('{') || rest.starts_with('*') {
+                        return true;
+                    }
+                }
             }
         }
-        return false;
     }
     false
 }
@@ -1289,13 +1308,22 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-binding-site verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
     fn issue65_binding_site_matches_only_import_export_statements() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
             root.join("src/a.ts"),
-            "// export helper\nconst exported = 1;\nexport { helper } from \"./impl\";\nexportData();\n",
+            concat!(
+                "// export helper\n",
+                "const exported = 1;\n",
+                "export { helper } from \"./impl\";\n",
+                "exportData();\n",
+                "const x = 0; export { helper } from \"./impl\";\n",
+                "export = helper;\n",
+                "const y = 0; import(\"./x\");\n",
+            ),
         )
         .unwrap();
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -1322,9 +1350,24 @@ mod tests {
         assert!(!resolver.is_binding_site(&target(1)), "identifier containing export is not a binding site");
         assert!(resolver.is_binding_site(&target(2)), "re-export statement is a binding site");
         assert!(!resolver.is_binding_site(&target(3)), "call containing export is not a binding site");
+        assert!(
+            resolver.is_binding_site(&target(4)),
+            "same-line re-export is a binding site"
+        );
+        assert!(
+            resolver.is_binding_site(&target(5)),
+            "CommonJS export assignment is a binding site"
+        );
+        assert!(
+            !resolver.is_binding_site(&target(6)),
+            "dynamic import call is not a binding site"
+        );
+        assert!(!is_binding_line("const x = 0; exportData();"));
+        assert!(!is_binding_line("foo(\"export helper\");"));
     }
 
     #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-language-id verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
     fn issue65_language_id_matches_extension() {
         assert_eq!(language_id("src/a.ts"), "typescript");
         assert_eq!(language_id("src/a.mts"), "typescript");
@@ -1336,6 +1379,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-barrel-hop verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
     fn issue65_barrel_hop_queries_target_uri() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1345,11 +1389,7 @@ mod tests {
             "import { helper } from \"./barrel\";\nfunction main() { helper(); }\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("src/barrel.ts"),
-            "export { helper } from \"./impl\";\n",
-        )
-        .unwrap();
+        std::fs::write(root.join("src/barrel.ts"), "export = helper;\n").unwrap();
         std::fs::write(
             root.join("src/impl.ts"),
             "export function helper() {}\n",

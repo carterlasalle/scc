@@ -207,7 +207,8 @@ fn is_test_path(path: &Path, language: Language) -> bool {
     let dirs = dir.split('/').collect::<Vec<_>>();
     match language {
         Language::Python => {
-            name.starts_with("test_")
+            let is_python_name = name.ends_with(".py") || name.ends_with(".pyi");
+            (name.starts_with("test_") && is_python_name)
                 || name.ends_with("_test.py")
                 || name.ends_with("_test.pyi")
                 || dirs.contains(&"tests")
@@ -1084,6 +1085,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.scan.issue65-test-extensions verifies=REQ-SI-NX53P4B7 exercises=impl.crates-scc-indexer-src-scan.scan-repo-with-stats
     fn issue65_scan_classifies_new_test_extensions() {
         for p in [
             "src/app.test.mts",
@@ -1092,6 +1094,7 @@ mod tests {
             "src/app.spec.mjs",
             "src/app.test.cjs",
             "src/test_service.pyi",
+            "src/service_test.pyi",
         ] {
             assert_eq!(
                 classify(Path::new(p)).unwrap().1,

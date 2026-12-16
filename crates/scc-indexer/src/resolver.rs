@@ -101,6 +101,8 @@ pub fn resolve_repository(
             || f.ends_with(".cts")
             || f.ends_with(".js")
             || f.ends_with(".jsx")
+            || f.ends_with(".mjs")
+            || f.ends_with(".cjs")
     };
     let py_files: Vec<&str> = files
         .iter()
@@ -407,6 +409,8 @@ impl SemanticResolver for crate::lsp_ts::TsLspResolver {
             || file.ends_with(".cts")
             || file.ends_with(".js")
             || file.ends_with(".jsx")
+            || file.ends_with(".mjs")
+            || file.ends_with(".cjs")
     }
 
     fn resolve(&mut self, store: &Store, file: &str) -> Result<LspResult, String> {
@@ -441,7 +445,9 @@ mod tests {
         // itself is covered by the CLI integration tests
         assert!(is_ts_helper("src/a.ts"));
         assert!(is_ts_helper("src/b.jsx"));
-        assert!(!is_ts_helper("src/c.py"));
+        assert!(is_ts_helper("src/c.mjs"));
+        assert!(is_ts_helper("src/d.cjs"));
+        assert!(!is_ts_helper("src/e.py"));
     }
 
     fn is_ts_helper(f: &str) -> bool {
@@ -451,5 +457,7 @@ mod tests {
             || f.ends_with(".cts")
             || f.ends_with(".js")
             || f.ends_with(".jsx")
+            || f.ends_with(".mjs")
+            || f.ends_with(".cjs")
     }
 }

@@ -174,13 +174,16 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     'outer: for i in 0..=(h.len() - n.len()) {
-        if i > 0 && ident(h[i - 1]) {
+        let end = i + n.len();
+        if !hay.is_char_boundary(i) || !hay.is_char_boundary(end) {
             continue;
         }
-        let end = i + n.len();
-        if end < h.len() && ident(h[end]) {
+        if i > 0 && hay[..i].chars().next_back().is_some_and(&ident) {
+            continue;
+        }
+        if end < hay.len() && hay[end..].chars().next().is_some_and(&ident) {
             continue;
         }
         for j in 0..n.len() {
@@ -191,6 +194,27 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
         return Some(i);
     }
     None
+}
+
+/// Recognized web-router receivers for decorators in files without a direct
+/// FastAPI/Flask import (e.g. a `router` imported from a submodule).
+fn is_python_router_receiver(dotted: &str) -> bool {
+    let mut parts: Vec<&str> = dotted.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.pop(); // drop the decorated method/path name
+    let recognized = |name: &str| {
+        matches!(
+            name,
+            "app" | "application" | "router" | "api" | "bp" | "blueprint"
+        ) || name.ends_with("_router")
+            || name.ends_with("_app")
+            || name.ends_with("_bp")
+            || name.ends_with("_blueprint")
+            || name.starts_with("router_")
+    };
+    parts.iter().any(|part| recognized(part))
 }
 
 /// First dotted identifier (`foo` or `schema.foo`) at/after byte `from`.
@@ -1418,12 +1442,13 @@ impl PythonExtractor {
         let Some(path) = first_string_arg(expr, src) else {
             return;
         };
-        // Direct framework imports gate routes, except when the file only
-        // mounts a router/blueprint imported from a submodule: a route
-        // decorator with an absolute path on a receiver is still a route.
-        if !ctx.has_framework("fastapi")
-            && !ctx.has_framework("flask")
-            && !path.starts_with('/')
+        // Direct framework imports gate routes. Without one, only an
+        // absolute path on a recognized router/blueprint receiver is a
+        // route (e.g. a router imported from a submodule); arbitrary
+        // decorators with a route verb and path are not HTTP routes.
+        let has_framework = ctx.has_framework("fastapi") || ctx.has_framework("flask");
+        if !has_framework
+            && (!path.starts_with('/') || !is_python_router_receiver(&fname))
         {
             return;
         }
@@ -4019,6 +4044,7 @@ class QueryBuilder:
     }
 
     #[test]
+    // trace:v1 id=test.scc.extract.python.issue65-prefixes-tuple-routes verifies=REQ-SCC-IR exercises=impl.scc.extract.python.process-decorator
     fn issue65_python_prefixes_tuple_all_and_submodule_routes() {
         let ef = extract(
             "from fastapi import FastAPI\napp = FastAPI()\n__all__ = (\"ping\", R\"pong\")\n\n@app.get(R\"/ping\")\ndef ping():\n    pass\n",
@@ -4054,9 +4080,17 @@ class QueryBuilder:
             sub.routes[0].handler.as_deref(),
             Some("sub"),
         );
+
+        let phantom = extract("@cache.get(\"/phantom\")\ndef phantom():\n    pass\n");
+        assert!(
+            phantom.routes.is_empty(),
+            "non-router decorator must not create a route: {:?}",
+            phantom.routes
+        );
     }
 
     #[test]
+    // trace:v1 id=test.scc.extract.python.issue65-uppercase-prefixes verifies=REQ-SCC-IR exercises=impl.scc.extract.python
     fn issue65_python_uppercase_string_prefixes() {
         assert_eq!(strip_quotes("R'raw'").as_deref(), Some("raw"));
         assert_eq!(strip_quotes("F\"fmt\"").as_deref(), Some("fmt"));
@@ -4065,6 +4099,7 @@ class QueryBuilder:
     }
 
     #[test]
+    // trace:v1 id=test.scc.extract.python.issue65-sql-boundaries verifies=REQ-SCC-IR exercises=impl.scc.extract.python
     fn issue65_sql_keyword_word_boundaries() {
         let ef = extract(
             "def run(db):\n    db.execute(\"SELECT from_date FROM users\")\n    db.execute(\"WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows\")\n",
@@ -4087,5 +4122,7 @@ class QueryBuilder:
             Some("events"),
             "CTE extraction must skip updated_rows"
         );
+        assert!(find_ci("fromé", "from").is_none(), "Unicode identifier after keyword");
+        assert!(find_ci("éfrom", "from").is_none(), "Unicode identifier before keyword");
     }
 }

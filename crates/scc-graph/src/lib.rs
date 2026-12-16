@@ -386,10 +386,11 @@ impl<'a> CompilationPipeline<'a> {
         // a miss computes with per-commit caps and persists. Any failure
         // is non-fatal — empty pairs, same as a non-git repo — so the
         // atlas/index never waits on git history.
-        let pairs = cochange::cached_cochange_pairs(self.store).unwrap_or_default();
-        let comps = components::compile_components_with_signals(&graph, self.store, &intent, &pairs, &self.component_signals)?;
+        let history = cochange::cached_cochange_history(self.store).unwrap_or_default();
+        let pairs = &history.pairs;
+        let comps = components::compile_components_with_signals(&graph, self.store, &intent, pairs.as_slice(), &self.component_signals)?;
         self.store.replace_components(&comps)?;
-        cochange::enrich_components(self.store, &pairs).map_err(GraphError::Cochange)?;
+        cochange::enrich_components_with_history(self.store, &history).map_err(GraphError::Cochange)?;
 
         // STAGE 2: reload (components now visible), compile flows.
         let graph = RealityGraph::load(self.store)?;

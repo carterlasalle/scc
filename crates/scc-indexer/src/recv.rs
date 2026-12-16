@@ -321,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.recv.issue65-utf8-path verifies=REQ-receiver-aware-resolution exercises=impl.scc.recv.classify
     fn issue65_split_recv_path_preserves_utf8() {
         assert_eq!(split_recv_path("café.helper"), vec!["café", "helper"]);
         assert_eq!(

@@ -365,11 +365,22 @@ impl SymbolIndex {
     }
 
     fn rust_crate_root_dir(&self, from_file: &str) -> Option<String> {
-        // Nearest ancestor directory containing a crate root file owns this
-        // source file. In a multi-crate workspace each crate has its own
-        // `src/lib.rs`/`src/main.rs`, so a global first-sorted match resolves
-        // `crate::` to the wrong crate.
-        let mut dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let (dir, file) = from_file.rsplit_once('/').unwrap_or(("", from_file));
+        // Cargo auto-discovery crate roots: direct `.rs` children of
+        // `src/bin`, `examples`, `tests`, and `benches` are their own crate
+        // roots even when an enclosing `src/lib.rs` exists.
+        if file.ends_with(".rs")
+            && ["src/bin", "examples", "tests", "benches"]
+                .iter()
+                .any(|suffix| dir == *suffix || dir.ends_with(&format!("/{suffix}")))
+        {
+            return Some(dir.to_string());
+        }
+        // Otherwise the nearest ancestor directory containing a crate root
+        // file owns this source file. In a multi-crate workspace each crate
+        // has its own `src/lib.rs`/`src/main.rs`, so a global first-sorted
+        // match resolves `crate::` to the wrong crate.
+        let mut dir = dir;
         loop {
             if self.all_files.contains(&rust_join(dir, "lib.rs"))
                 || self.all_files.contains(&rust_join(dir, "main.rs"))
@@ -603,6 +614,25 @@ impl SymbolIndex {
             return UniqueHit::None;
         }
         let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        // NodeNext module specifiers use runtime extensions in source
+        // imports (e.g. `./helper.mjs` in a `.mts` file). Probe the matching
+        // TypeScript source extension before falling back to literal probes.
+        let node_next_exts: &[&str] = if target.ends_with(".mjs") {
+            &[".mts", ".d.mts"]
+        } else if target.ends_with(".cjs") {
+            &[".cts", ".d.cts"]
+        } else {
+            &[]
+        };
+        if !node_next_exts.is_empty() {
+            let stem = target.rsplit_once('.').map(|(s, _)| s).unwrap_or(target);
+            for ext in node_next_exts {
+                let cand = normalize_module_path(&rust_join(dir, &format!("{stem}{ext}")));
+                if self.all_files.contains(&cand) {
+                    return UniqueHit::One(cand);
+                }
+            }
+        }
         let mut cands = Vec::with_capacity(1 + TS_FILE_EXTS.len() + TS_INDEX_RELS.len());
         cands.push(rust_join(dir, target));
         for ext in TS_FILE_EXTS {
@@ -5626,6 +5656,7 @@ class Svc {
     }
 
     #[test]
+    // trace:v1 id=test.scc.resolve.issue65-multicrate-root verifies=REQ-implement-phase-27-of-scc-x-ripwire-lessons-absorb-rust-step-a-path-p exercises=impl.scc.resolve.rust-import
     fn issue65_multicrate_crate_root_uses_from_file() {
         let mut idx = SymbolIndex::new("repo");
         for f in [
@@ -5634,6 +5665,9 @@ class Svc {
             "crates/b/src/lib.rs",
             "crates/b/src/beta.rs",
             "crates/b/src/consumer.rs",
+            "crates/binpkg/src/lib.rs",
+            "crates/binpkg/src/bin/tool.rs",
+            "crates/binpkg/src/bin/helper.rs",
         ] {
             idx.add_file(f, &[]);
         }
@@ -5645,14 +5679,23 @@ class Svc {
             ImportTarget::Internal { file, .. } => assert_eq!(file, "crates/a/src/alpha.rs"),
             other => panic!("crate a alpha, got {other:?}"),
         }
+        match idx.resolve_import("crates/binpkg/src/bin/tool.rs", &rust_imp("crate::helper")) {
+            ImportTarget::Internal { file, .. } => {
+                assert_eq!(file, "crates/binpkg/src/bin/helper.rs")
+            }
+            other => panic!("src/bin binary crate:: must resolve in its own root, got {other:?}"),
+        }
     }
 
     #[test]
+    // trace:v1 id=test.scc.resolve.issue65-mts-cts-pyi verifies=REQ-implement-phase-28-of-scc-x-ripwire-lessons-absorb-python-and-type-scr exercises=impl.scc.resolve.ts-import
     fn issue65_mts_cts_and_pyi_imports_resolve() {
         let mut idx = SymbolIndex::new("repo");
         idx.add_file("src/app.mts", &[]);
         idx.add_file("src/helper.mts", &[]);
+        idx.add_file("src/next_mod.mts", &[]);
         idx.add_file("src/legacy.cts", &[]);
+        idx.add_file("src/next_legacy.cts", &[]);
         idx.add_file("app.pyi", &[]);
         idx.add_file("pkg/service.pyi", &[]);
 
@@ -5660,9 +5703,17 @@ class Svc {
             ImportTarget::Internal { file, .. } => assert_eq!(file, "src/helper.mts"),
             other => panic!("mts import expected Internal src/helper.mts, got {other:?}"),
         }
+        match idx.resolve_import("src/app.mts", &file_import("./next_mod.mjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_mod.mts"),
+            other => panic!("NodeNext .mjs expected Internal src/next_mod.mts, got {other:?}"),
+        }
         match idx.resolve_import("src/app.mts", &file_import("./legacy")) {
             ImportTarget::Internal { file, .. } => assert_eq!(file, "src/legacy.cts"),
             other => panic!("cts import expected Internal src/legacy.cts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./next_legacy.cjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_legacy.cts"),
+            other => panic!("NodeNext .cjs expected Internal src/next_legacy.cts, got {other:?}"),
         }
         match idx.resolve_import("app.pyi", &file_import("pkg.service")) {
             ImportTarget::Internal { file, .. } => assert_eq!(file, "pkg/service.pyi"),

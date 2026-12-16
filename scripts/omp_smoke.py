@@ -49,7 +49,8 @@ def try_typecheck(ext_dir: Path) -> None:
             "strict": True,
             "skipLibCheck": True,
             "noEmit": True,
-            "types": [],
+            # The generated extension uses `process` and `node:*` imports.
+            "types": ["node"],
         },
         "include": ["index.ts"],
     }
@@ -64,6 +65,7 @@ def try_typecheck(ext_dir: Path) -> None:
             str(ext_dir),
             "--ignore-scripts",
             "typescript",
+            "@types/node",
             "@oh-my-pi/pi-coding-agent",
         ],
         capture_output=True,

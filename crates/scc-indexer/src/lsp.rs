@@ -187,12 +187,17 @@ fn percent_decode(s: &str) -> String {
 pub(crate) fn workspace_relative(workspace: &Path, uri: &str) -> Option<String> {
     let abs = uri_to_path(uri)?;
     let rel = Path::new(&abs).strip_prefix(workspace).ok()?;
-    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = rel.to_string_lossy();
     if rel.is_empty() {
-        None
-    } else {
-        Some(rel)
+        return None;
     }
+    // On Unix a backslash is a valid filename character; only Windows paths
+    // use it as a separator.
+    #[cfg(windows)]
+    let rel = rel.replace('\\', "/");
+    #[cfg(not(windows))]
+    let rel = rel.into_owned();
+    Some(rel)
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -248,10 +253,16 @@ pub fn start_pyright(workspace_root: &Path) -> Result<LspResolver, String> {
     // analysis worker, leaving binding-dependent features unusable. Each
     // resolver needs its own directory: a fixed /tmp path collides across
     // concurrent runs/processes.
-    let cancel_dir = unique_cancel_dir()?;
+    let mut cancel_guard = CancelDirGuard::new(unique_cancel_dir()?);
 
     let mut cmd = Command::new("pyright-langserver");
-    cmd.args(["--stdio", &format!("--cancellationReceive=file:{}", cancel_dir.display())])
+    cmd.args([
+        "--stdio",
+        &format!(
+            "--cancellationReceive=file:{}",
+            cancel_guard.path().display()
+        ),
+    ])
         .current_dir(&workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -280,22 +291,44 @@ pub fn start_pyright(workspace_root: &Path) -> Result<LspResolver, String> {
         let _ = std::io::copy(&mut stderr, &mut std::io::sink());
     });
 
-    let mut resolver = match LspResolver::with_io(
+    let mut resolver = LspResolver::with_io(
         &workspace,
         version,
         Box::new(stdout),
         Box::new(stdin),
         Some(child),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&cancel_dir);
-            return Err(e);
-        }
-    };
+    )?;
     resolver.stderr_join = Some(stderr_join);
-    resolver.cancel_dir = Some(cancel_dir);
+    resolver.cancel_dir = Some(cancel_guard.disarm());
     Ok(resolver)
+}
+
+/// Removes the per-invocation cancellation directory unless ownership has
+/// been transferred to an active resolver.
+struct CancelDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl CancelDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("disarmed cancel dir guard")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path.take().expect("disarmed cancel dir guard")
+    }
+}
+
+impl Drop for CancelDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 }
 
 /// Create a fresh per-invocation pyright cancellation directory.
@@ -1029,6 +1062,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.lsp.issue65-location-link verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
     fn issue65_parse_location_link_target_uri() {
         let result = json!([{
             "targetUri": "file:///tmp/repo/lib/a.py",
@@ -1048,6 +1082,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.lsp.issue65-repo-relative verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
     fn issue65_repo_relative_respects_path_components() {
         let (_tx, rx) = std::sync::mpsc::channel();
         let resolver = LspResolver {
@@ -1071,9 +1106,20 @@ mod tests {
             resolver.repo_relative("file:///tmp/repo/a.py").as_deref(),
             Some("a.py")
         );
+        #[cfg(not(windows))]
+        assert_eq!(
+            workspace_relative(
+                Path::new("/tmp/repo"),
+                "file:///tmp/repo/a%5Cb.py"
+            )
+            .as_deref(),
+            Some("a\\b.py"),
+            "Unix filenames may contain literal backslashes"
+        );
     }
 
     #[test]
+    // trace:v1 id=test.scc.lsp.issue65-cancel-unique verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
     fn issue65_pyright_cancel_dirs_are_unique() {
         let a = unique_cancel_dir().unwrap();
         let b = unique_cancel_dir().unwrap();
@@ -1081,5 +1127,14 @@ mod tests {
         assert!(a.is_dir() && b.is_dir());
         let _ = std::fs::remove_dir_all(a);
         let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp.issue65-cancel-guard verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
+    fn issue65_cancel_dir_guard_cleans_up_on_drop() {
+        let path = unique_cancel_dir().unwrap();
+        assert!(path.is_dir());
+        drop(CancelDirGuard::new(path.clone()));
+        assert!(!path.exists(), "failed startup must not leave cancel dir");
     }
 }

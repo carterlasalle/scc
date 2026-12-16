@@ -5452,6 +5452,7 @@ export type Incident = {
     }
 
     #[test]
+    // trace:v1 id=test.scc.extract.typescript.issue65-inline-route verifies=REQ-SCC-IR exercises=impl.scc.extract.typescript
     fn issue65_inline_route_handler_not_double_extracted_and_redis_reads() {
         let ef = extract(
             "src/server.ts",

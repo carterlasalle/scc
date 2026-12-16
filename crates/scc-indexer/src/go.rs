@@ -160,13 +160,16 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     'outer: for i in 0..=(h.len() - n.len()) {
-        if i > 0 && ident(h[i - 1]) {
+        let end = i + n.len();
+        if !hay.is_char_boundary(i) || !hay.is_char_boundary(end) {
             continue;
         }
-        let end = i + n.len();
-        if end < h.len() && ident(h[end]) {
+        if i > 0 && hay[..i].chars().next_back().is_some_and(&ident) {
+            continue;
+        }
+        if end < hay.len() && hay[end..].chars().next().is_some_and(&ident) {
             continue;
         }
         for j in 0..n.len() {
@@ -3463,6 +3466,7 @@ func indexed(fs []func(int), i int) {
     }
 
     #[test]
+    // trace:v1 id=test.scc.extract.go.issue65-sql-boundaries verifies=REQ-SCC-IR exercises=impl.scc.extract.go
     fn issue65_sql_keyword_word_boundaries() {
         let ef = extract(
             "package app\n\nfunc run(db *sql.DB) {\n    db.Query(\"SELECT from_date FROM users\")\n    db.Exec(\"WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows\")\n}\n",
@@ -3485,5 +3489,7 @@ func indexed(fs []func(int), i int) {
             Some("events"),
             "CTE extraction must skip updated_rows"
         );
+        assert!(find_ci("fromé", "from").is_none(), "Unicode identifier after keyword");
+        assert!(find_ci("éfrom", "from").is_none(), "Unicode identifier before keyword");
     }
 }
