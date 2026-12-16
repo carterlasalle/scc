@@ -365,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.index.embed.config-resolution work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP
     fn config_resolution() {
         let _env = crate::test_support::env_lock();
         use crate::config::InferenceConfig;

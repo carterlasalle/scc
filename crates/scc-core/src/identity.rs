@@ -150,6 +150,7 @@ pub fn strip_remote_credentials(url: &str) -> String {
 }
 
 /// Pre-fix remote sanitizer, retained only for upgrade detection.
+// trace:exempt reason=internal-detail
 fn legacy_sanitize_remote_url(url: &str) -> Option<String> {
     let mut s = url.trim().to_string();
     if s.is_empty() {

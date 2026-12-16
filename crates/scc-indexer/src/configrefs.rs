@@ -347,6 +347,7 @@ fn is_assignment_target(after: &str) -> bool {
 /// whitespace allowed). Returns the contents without quotes and the byte
 /// offset immediately after the closing quote. Escapes are not interpreted
 /// (kept simple and deterministic).
+// trace:v1 id=impl.scc.index.configrefs.quoted-literal work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn quoted_literal(s: &str) -> Option<(String, usize)> {
     let trimmed = s.trim_start();
     let lead = s.len() - trimmed.len();

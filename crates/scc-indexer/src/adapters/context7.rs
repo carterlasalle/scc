@@ -272,6 +272,7 @@ impl Drop for Context7Client {
 mod tests {
     use super::*;
 
+    // trace:exempt reason=internal-helper
     fn quote_path(path: &std::path::Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
@@ -308,6 +309,7 @@ for line in sys.stdin:
 "#;
 
     #[test]
+    // trace:exempt reason=unit-test
     fn client_handles_fake_mcp_server() {
         let _env = crate::test_support::env_lock();
         let dir = tempfile::TempDir::new().unwrap();
@@ -322,6 +324,7 @@ for line in sys.stdin:
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn client_speaks_jsonl_transport() {
         let _env = crate::test_support::env_lock();
         // the real Context7 server emits JSONL (no Content-Length headers);
@@ -336,6 +339,7 @@ for line in sys.stdin:
     }
 
     #[test]
+    // trace:exempt reason=unit-test
     fn missing_server_errors() {
         let _env = crate::test_support::env_lock();
         let dir = tempfile::TempDir::new().unwrap();
@@ -346,6 +350,7 @@ for line in sys.stdin:
     // the allowlisted variables (PATH/HOME/TMPDIR/LANG/LC_ALL) — a secret
     // or unrecognized credential in the parent must never reach it.
     #[test]
+    // trace:exempt reason=unit-test
     fn sandboxed_command_strips_inherited_secrets() {
         let _env = crate::test_support::env_lock();
         let _secret = crate::test_support::EnvVarGuard::set("SECRET_TOKEN", "scc-test-hunter2");

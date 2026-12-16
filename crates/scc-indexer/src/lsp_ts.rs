@@ -881,6 +881,7 @@ mod tests {
     }
 
     impl EnvGuard {
+        // trace:exempt reason=unit-test
         fn hold() -> (std::sync::MutexGuard<'static, ()>, Self) {
             // Shared process-env lock across the indexer crate's test modules.
             let guard = crate::test_support::env_lock();
