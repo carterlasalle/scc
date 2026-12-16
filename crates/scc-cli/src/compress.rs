@@ -294,10 +294,8 @@ fn run_external_with_timeout(
                 }
             }
         }
-        if exited.is_some() {
-            if stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
-                break;
-            }
+        if exited.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
+            break;
         }
         if exceeded.load(std::sync::atomic::Ordering::Relaxed) {
             terminate_tree(&mut child, pgid);

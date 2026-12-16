@@ -287,10 +287,8 @@ fn drive_child(
                 }
             }
         }
-        if let Some(_) = exited {
-            if stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
-                break;
-            }
+        if exited.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
+            break;
         }
         if exceeded.load(Ordering::Relaxed) {
             terminate_tree(child, pgid);

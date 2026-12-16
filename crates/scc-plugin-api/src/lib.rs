@@ -418,7 +418,7 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", p.as_str()));
             let round: super::Permission = serde_json::from_str(&json).unwrap();
             assert_eq!(round, p);
-            assert_eq!(super::Permission::parse(&json.trim_matches('"')).unwrap(), p);
+            assert_eq!(super::Permission::parse(json.trim_matches('"')).unwrap(), p);
         }
     }
 
