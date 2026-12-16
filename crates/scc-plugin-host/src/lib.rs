@@ -595,7 +595,7 @@ mod tests {
         ).0.remove(0);
         // An existing empty lockfile must not approve live plugins.
         std::fs::write(root.join(".scc").join("plugins.lock"), "{\"version\":1,\"plugins\":[]}").unwrap();
-        let err = super::check_lockfile(root, &[p.clone()]).unwrap_err();
+        let err = super::check_lockfile(root, std::slice::from_ref(&p)).unwrap_err();
         assert!(err.contains("acme.echo") && err.contains("unlocked"), "{err}");
         super::write_lockfile(root, &[p]).unwrap();
         assert!(super::check_lockfile(root, &[]).is_err(), "missing locked plugin drifts");
