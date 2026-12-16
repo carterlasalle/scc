@@ -532,8 +532,9 @@ export class SCC {
    */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.selection-preview work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
   async selectionPreview(ranked: Array<{ id: string; value: number; token_cost?: number; kind?: string; group?: string | null }>, opts?: { budget?: number; quotas?: Array<{ kind: string; fraction: number }>; lambda?: number }): Promise<{ after_mmr: string[]; after_quotas: string[]; after_budget: string[] }> {
+    const budget = opts?.budget ?? ranked.reduce((sum, row) => sum + (row.token_cost ?? 0), 0);
     return this.invoke("selection.preview", {
-      ranked, budget: opts?.budget ?? 0, quotas: opts?.quotas ?? null, lambda: opts?.lambda ?? null,
+      ranked, budget, quotas: opts?.quotas ?? null, lambda: opts?.lambda ?? null,
     });
   }
 
@@ -554,7 +555,8 @@ export class SCC {
    */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.selection-quotas work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
   async selectionQuotas(ranked: Array<{ id: string; value: number; token_cost?: number; kind?: string; group?: string | null }>, quotas?: Array<{ kind: string; fraction: number }>): Promise<{ selected: string[] }> {
-    return this.invoke("selection.quotas", { ranked, budget: 0, quotas: quotas ?? null });
+    const budget = ranked.reduce((sum, row) => sum + (row.token_cost ?? 0), 0);
+    return this.invoke("selection.quotas", { ranked, budget, quotas: quotas ?? null });
   }
 
   /**
@@ -617,7 +619,8 @@ export class SCC {
    */
   // trace:v1 id=impl.sdk-typescript-src-index-scc.selection-optimize work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
   async selectionOptimize(ranked: Array<{ id: string; value: number; token_cost?: number; kind?: string; group?: string | null }>): Promise<{ selected: string[] }> {
-    return this.invoke("selection.optimize", { ranked, budget: 0 });
+    const budget = ranked.reduce((sum, row) => sum + (row.token_cost ?? 0), 0);
+    return this.invoke("selection.optimize", { ranked, budget });
   }
 
   /**
