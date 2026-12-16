@@ -239,6 +239,7 @@ pub fn import_gitnexus(store: &Store, path: &Path) -> Result<GitnexusReport, Str
 
     let version = root.get("version").and_then(Value::as_str);
     let source = path.to_string_lossy().to_string();
+    super::atomic_import(store, "gitnexus", || {
     let mut report = GitnexusReport::default();
 
     if let Some(repos) = root.get("repositories").and_then(Value::as_array) {
@@ -305,6 +306,7 @@ pub fn import_gitnexus(store: &Store, path: &Path) -> Result<GitnexusReport, Str
             .map_err(|e| format!("gitnexus: bump evidence epoch: {e}"))?;
     }
     Ok(report)
+    })
 }
 
 #[cfg(test)]

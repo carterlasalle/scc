@@ -91,33 +91,61 @@ fn incremental_indexing_preserves_and_refreshes_intent_claims() {
     let claims = store.intent_claims().unwrap();
     assert!(!claims.is_empty(), "cold index must load intent claims");
     assert!(claims.iter().any(|(_, c)| c.to_string().contains("core")));
+    let original_claims = claims;
 
-    // Full re-index with an unrelated change must not wipe claims.
+    // Full re-index with an unrelated change must preserve the exact claims.
     std::fs::write(root.join("src/a.py"), "def a():\n    return 3\n").unwrap();
     idx.index().unwrap();
-    let claims = store.intent_claims().unwrap();
-    assert!(!claims.is_empty(), "full index wiped unchanged intent claims");
+    assert_eq!(
+        store.intent_claims().unwrap(),
+        original_claims,
+        "full index changed unchanged intent claims"
+    );
 
-    // Path refresh of an unrelated file must not wipe claims.
+    // Path refresh of an unrelated file must also preserve the exact claims.
     std::fs::write(root.join("src/b.py"), "def b():\n    return 4\n").unwrap();
     idx.refresh_paths(&["src/b.py".into()]).unwrap();
-    let claims = store.intent_claims().unwrap();
-    assert!(!claims.is_empty(), "refresh wiped unchanged intent claims");
+    assert_eq!(
+        store.intent_claims().unwrap(),
+        original_claims,
+        "refresh changed unchanged intent claims"
+    );
 
-    // Refreshing .scc/intent.yaml must update claims.
+    // A malformed transient edit must not erase the last valid claims.
+    write(root, ".scc/intent.yaml", "components: [unclosed\n");
+    idx.refresh_paths(&[".scc/intent.yaml".into()]).unwrap();
+    assert_eq!(
+        store.intent_claims().unwrap(),
+        original_claims,
+        "malformed intent edit wiped valid claims"
+    );
+    idx.index().unwrap();
+    assert_eq!(
+        store.intent_claims().unwrap(),
+        original_claims,
+        "full index wiped claims on malformed intent"
+    );
+
+    // Refreshing a valid updated .scc/intent.yaml must replace claims.
     write(
         root,
         ".scc/intent.yaml",
         "components:\n  core:\n    paths: [src]\n  extra:\n    paths: [tools]\n",
     );
     idx.refresh_paths(&[".scc/intent.yaml".into()]).unwrap();
-    let claims = store.intent_claims().unwrap();
+    let updated_claims = store.intent_claims().unwrap();
     assert!(
-        claims.iter().any(|(_, c)| c.to_string().contains("extra")),
-        "refresh ignored .scc/intent.yaml: {claims:?}"
+        updated_claims.iter().any(|(_, c)| c.to_string().contains("extra")),
+        "refresh ignored .scc/intent.yaml: {updated_claims:?}"
     );
 
-    // Deleting the file clears the claims on refresh and on full index.
+    // A valid empty document clears claims; deletion clears them too.
+    write(root, ".scc/intent.yaml", "{}\n");
+    idx.refresh_paths(&[".scc/intent.yaml".into()]).unwrap();
+    assert!(store.intent_claims().unwrap().is_empty());
+    write(root, ".scc/intent.yaml", "components:\n  again:\n    paths: [src]\n");
+    idx.refresh_paths(&[".scc/intent.yaml".into()]).unwrap();
+    assert!(!store.intent_claims().unwrap().is_empty());
     std::fs::remove_file(root.join(".scc/intent.yaml")).unwrap();
     idx.refresh_paths(&[".scc/intent.yaml".into()]).unwrap();
     assert!(store.intent_claims().unwrap().is_empty());
@@ -235,22 +263,42 @@ fn affected_closure_and_refresh_owners_match_injective_file_ids() {
     idx.index().unwrap();
     scc_graph::recompile(&idx.store).unwrap();
     let graph = scc_graph::RealityGraph::load(&idx.store).unwrap();
+    let file_id = scc_core::entity_id(
+        &idx.store.repo_id,
+        scc_core::kinds::FILE,
+        "src/a.py",
+    );
+    let mut expected_owners: Vec<String> = graph
+        .components
+        .iter()
+        .filter(|c| {
+            graph
+                .out_pred(&c.id, scc_core::predicates::CONTAINS)
+                .iter()
+                .any(|r| r.object == file_id)
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    expected_owners.sort();
+    assert!(
+        !expected_owners.is_empty(),
+        "fixture graph has no component owning src/a.py"
+    );
     let closure = scc_graph::affected_closure(&graph, &["src/a.py".into()]);
     assert!(
         !closure.complete,
         "known file must bound closure: components={:?}",
         closure.components
     );
-    assert!(
-        !closure.components.is_empty(),
-        "known file must map to its component: components={:?}",
-        closure.components
+    assert_eq!(
+        closure.components, expected_owners,
+        "closure must map to the exact owning component"
     );
 
     std::fs::write(root.join("src/a.py"), "def a():\n    return 2\n").unwrap();
     let report = idx.refresh_paths(&["src/a.py".into()]).unwrap();
-    assert!(
-        !report.affected_components.is_empty(),
+    assert_eq!(
+        report.affected_components, expected_owners,
         "refresh owner snapshot missed injective file id: {report:?}"
     );
 }
@@ -266,16 +314,29 @@ fn cbm_edges_point_at_imported_symbols() {
     let conn = scc_store::rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "CREATE TABLE symbols(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, file TEXT);
-         INSERT INTO symbols(name, kind, file) VALUES ('helper','function','a.py'), ('main','function','b.py');
+         INSERT INTO symbols(name, kind, file) VALUES
+           ('helper','function','a.py'), ('main','function','b.py'),
+           ('shared','function','a.py'), ('shared','function','b.py');
          CREATE TABLE relationships(id INTEGER PRIMARY KEY, source TEXT, predicate TEXT, target TEXT);
-         INSERT INTO relationships(source, predicate, target) VALUES ('main','calls','helper');",
+         INSERT INTO relationships(source, predicate, target) VALUES
+           ('main','calls','helper'), ('main','calls','shared');",
     )
     .unwrap();
     drop(conn);
+    let legacy = scc_core::Relationship::new(
+        "rel:legacy-cbm",
+        scc_core::entity_id(&store.repo_id, "symbol", "main"),
+        scc_core::predicates::CALLS,
+        scc_core::entity_id(&store.repo_id, "symbol", "helper"),
+        scc_core::Provenance::Resolved,
+    );
+    store.insert_relationship(&legacy, "cbm:graph.db").unwrap();
     let report = scc_indexer::adapters::cbm::import_cbm(&store, &db).unwrap();
-    assert_eq!(report.relationships, 1, "{report:?}");
+    assert_eq!(report.relationships, 1, "ambiguous names must not fan out: {report:?}");
+    assert!(report.errors >= 1, "ambiguous edge must be reported: {report:?}");
     let rels = store.all_relationships().unwrap();
-    assert_eq!(rels.len(), 1);
+    assert_eq!(rels.len(), 1, "legacy CBM edge survived re-import: {rels:?}");
+    assert_ne!(rels[0].id, "rel:legacy-cbm");
     for r in &rels {
         assert!(store.get_entity(&r.subject).unwrap().is_some(), "dangling subject: {r:?}");
         assert!(store.get_entity(&r.object).unwrap().is_some(), "dangling object: {r:?}");
@@ -301,6 +362,14 @@ fn pretty_json_arrays_keep_every_element() {
     .unwrap();
     let rep = scc_indexer::adapters::beads::import_beads(&store, &beads).unwrap();
     assert_eq!(rep.tasks, 3, "beads lost pretty-array elements: {rep:?}");
+    let mut bead_ids: Vec<String> = store
+        .entities_by_kind("task")
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.attributes.get("bead_id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    bead_ids.sort();
+    assert_eq!(bead_ids, vec!["b1", "b2", "b3"], "beads records collapsed");
 
     let hindsight = dir.path().join("lessons.json");
     std::fs::write(
@@ -310,6 +379,14 @@ fn pretty_json_arrays_keep_every_element() {
     .unwrap();
     let rep = scc_indexer::adapters::hindsight::import_hindsight(&store, &hindsight).unwrap();
     assert_eq!(rep.lessons, 3, "hindsight lost pretty-array elements: {rep:?}");
+    let mut contents: Vec<String> = store
+        .entities_by_kind("lesson")
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| e.attributes.get("content").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    contents.sort();
+    assert_eq!(contents, vec!["one", "three", "two"], "hindsight records collapsed");
 }
 
 #[test]
@@ -368,4 +445,183 @@ fn otlp_spans_without_span_id_do_not_overwrite_each_other() {
     assert_eq!(stats.spans, 2, "missing span ids overwrote spans: {stats:?}");
     let edges = scc_indexer::runtime::runtime_edges(&store).unwrap();
     assert_eq!(edges.len(), 2, "both root spans must produce edges: {edges:?}");
+}
+
+#[test]
+// trace:v1 id=test.scc.indexer-data-loss.symbol-metadata verifies=REQ-SI-503JSBGP
+fn symbol_rows_merge_metadata_and_keep_overloads_and_kinds() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+    store
+        .insert_symbol(
+            "a.py",
+            "f",
+            "function",
+            Some("f(x: int)"),
+            0,
+            0,
+            true,
+            Some("docs for f"),
+        )
+        .unwrap();
+    // A less complete second import must merge, not erase signature/docs.
+    store
+        .insert_symbol("a.py", "f", "function", None, 0, 0, true, None)
+        .unwrap();
+    let rows = store.symbols_in_file("a.py").unwrap();
+    assert_eq!(rows.len(), 1, "same declaration duplicated: {rows:?}");
+    assert_eq!(rows[0].3.as_deref(), Some("f(x: int)"));
+    assert_eq!(rows[0].7.as_deref(), Some("docs for f"));
+
+    // A distinct signature at the same zero range is an overload.
+    store
+        .insert_symbol("a.py", "f", "function", Some("f(y: str)"), 0, 0, true, None)
+        .unwrap();
+    // Same signature with a different kind is a distinct declaration.
+    store
+        .insert_symbol("a.py", "f", "method", Some("f(x: int)"), 0, 0, true, None)
+        .unwrap();
+    let rows = store.symbols_in_file("a.py").unwrap();
+    assert_eq!(rows.len(), 3, "overload or kind was overwritten: {rows:?}");
+    let sigs: Vec<(String, Option<String>)> = rows
+        .iter()
+        .map(|r| (r.2.clone(), r.3.clone()))
+        .collect();
+    assert!(sigs.contains(&("function".into(), Some("f(x: int)".into()))), "{sigs:?}");
+    assert!(sigs.contains(&("function".into(), Some("f(y: str)".into()))), "{sigs:?}");
+    assert!(sigs.contains(&("method".into(), Some("f(x: int)".into()))), "{sigs:?}");
+}
+
+#[test]
+// trace:v1 id=test.scc.indexer-data-loss.workspace-reconcile verifies=REQ-SI-503JSBGP
+fn workspace_emission_reconciles_stale_members_edges_and_retries() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}",
+    );
+    write(
+        root,
+        "packages/a/package.json",
+        "{\"name\":\"a\",\"dependencies\":{\"b\":\"*\"}}",
+    );
+    write(root, "packages/b/package.json", "{\"name\":\"b\"}");
+    let (idx, _db) = indexer_for(root);
+    idx.index().unwrap();
+    let store = &idx.store;
+    let repo = &store.repo_id;
+    let pkg = |n: &str| scc_core::entity_id(repo, scc_core::kinds::PACKAGE, n);
+    let rels = || store.all_relationships().unwrap();
+    assert!(rels().iter().any(|r| r.subject == pkg("a")
+        && r.predicate == scc_core::predicates::DEPENDS_ON
+        && r.object == pkg("b")));
+
+    // Dependency change on a member while the root manifest is untouched.
+    write(root, "packages/a/package.json", "{\"name\":\"a\"}");
+    idx.refresh_paths(&["packages/a/package.json".into()]).unwrap();
+    assert!(
+        !rels().iter().any(|r| r.subject == pkg("a")
+            && r.predicate == scc_core::predicates::DEPENDS_ON
+            && r.object == pkg("b")),
+        "stale workspace dependency edge survived refresh"
+    );
+    assert!(store.get_entity(&pkg("a")).unwrap().is_some());
+    assert!(store.get_entity(&pkg("b")).unwrap().is_some());
+
+    // Member rename: obsolete member entity and edge must disappear.
+    write(root, "packages/b/package.json", "{\"name\":\"c\"}");
+    idx.refresh_paths(&["packages/b/package.json".into()]).unwrap();
+    assert!(store.get_entity(&pkg("b")).unwrap().is_none(), "renamed member b kept");
+    assert!(store.get_entity(&pkg("c")).unwrap().is_some(), "renamed member c missing");
+    assert!(
+        !rels().iter().any(|r| r.object == pkg("b")),
+        "stale edge to renamed member survived"
+    );
+
+    // Failed-emission retry marker: root edit discovered on an empty-path
+    // refresh must still clear workspace members when the workspace is gone.
+    write(root, "package.json", "{\"name\":\"root\"}");
+    store.meta_set("workspace_dirty", "1").unwrap();
+    let report = idx.refresh_paths(&[]).unwrap();
+    assert!(report.mutated, "dirty workspace retry reported no-op: {report:?}");
+    assert!(store.get_entity(&pkg("a")).unwrap().is_none());
+    assert!(store.get_entity(&pkg("c")).unwrap().is_none());
+    assert!(store.meta_keys_with_prefix("workspace:").unwrap().is_empty());
+    assert!(store.meta_get("workspace_dirty").unwrap().is_none());
+}
+
+#[test]
+// trace:v1 id=test.scc.indexer-data-loss.shared-edge-source verifies=REQ-SI-503JSBGP
+fn shared_config_edges_survive_purging_one_source() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let compose = "services:\n  web:\n    image: nginx\n    depends_on: [db]\n  db:\n    image: postgres\n";
+    write(root, "compose.a.yaml", compose);
+    write(root, "compose.b.yaml", compose);
+    let (idx, _db) = indexer_for(root);
+    idx.index().unwrap();
+    let store = &idx.store;
+    let repo = &store.repo_id;
+    let web = scc_core::entity_id(repo, scc_core::kinds::DEPLOYMENT_UNIT, "web");
+    let db = scc_core::entity_id(repo, scc_core::kinds::DEPLOYMENT_UNIT, "db");
+    let edge_count = || {
+        store
+            .all_relationships()
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.subject == web
+                    && r.predicate == scc_core::predicates::DEPENDS_ON
+                    && r.object == db
+            })
+            .count()
+    };
+    assert_eq!(edge_count(), 2, "both compose sources must emit their edge");
+    std::fs::remove_file(root.join("compose.a.yaml")).unwrap();
+    idx.refresh_paths(&["compose.a.yaml".into()]).unwrap();
+    assert_eq!(
+        edge_count(),
+        1,
+        "purging one emitting file removed the other file's edge"
+    );
+}
+
+#[test]
+// trace:v1 id=test.scc.indexer-data-loss.adapter-file-epoch verifies=REQ-SI-503JSBGP
+fn adapters_with_only_file_or_architecture_evidence_bump_epoch() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+    let scip = dir.path().join("index.scip.json");
+    std::fs::write(
+        &scip,
+        r#"{"documents":[{"relative_path":"a.py","language":"python"}]}"#,
+    )
+    .unwrap();
+    let before = store.model_epoch().unwrap().evidence;
+    scc_indexer::adapters::import_scip(&store, &scip).unwrap();
+    assert_eq!(
+        store.model_epoch().unwrap().evidence,
+        before + 1,
+        "file-only SCIP import skipped Evidence epoch bump"
+    );
+
+    let ccg = dir.path().join("graph.ccg.json");
+    std::fs::write(
+        &ccg,
+        r#"{"layers":{"L1":{"architecture":[{"name":"api","kind":"component"}]}}}"#,
+    )
+    .unwrap();
+    let before = store.model_epoch().unwrap().evidence;
+    scc_indexer::adapters::import_ccg(&store, &ccg).unwrap();
+    assert_eq!(
+        store.model_epoch().unwrap().evidence,
+        before + 1,
+        "architecture-only CCG import skipped Evidence epoch bump"
+    );
 }

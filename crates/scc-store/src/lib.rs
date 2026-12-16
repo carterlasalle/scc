@@ -642,7 +642,10 @@ impl Store {
     pub fn batch_end(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
         if self.batch_depth.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.conn.execute_batch("COMMIT")?;
+            if let Err(e) = self.conn.execute_batch("COMMIT") {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -977,22 +980,54 @@ impl Store {
         Ok(v)
     }
 
+    // trace:exempt reason=internal-detail
+    pub fn meta_delete(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Meta keys starting with `prefix`, sorted.
+    // trace:exempt reason=internal-detail
+    pub fn meta_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let esc = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let like = format!("{esc}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM meta WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![like], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Bump one model-epoch generation. Called by every mutation path that
     /// changes system truth (index completion, LSP promotion, adapter
     /// import, intent load, runtime ingestion, derived recompilation).
     // trace:exempt reason=internal-detail
     pub fn bump_epoch(&self, kind: ModelEpochKind) -> Result<()> {
         let key = kind.meta_key();
-        let next: u64 = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-            + 1;
-        self.meta_set(key, &next.to_string())
+        // Atomic read-modify-write in one statement: concurrent imports on
+        // separate connections cannot both write the same generation.
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value =
+               CAST(COALESCE(CAST(meta.value AS INTEGER), 0) + 1 AS TEXT)",
+            params![key],
+        )?;
+        Ok(())
+    }
+
+    /// Remove every relationship attributed to `source_path`.
+    // trace:exempt reason=internal-detail
+    pub fn delete_relationships_with_source(&self, source_path: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM relationships WHERE source_path = ?1",
+            params![source_path],
+        )?;
+        Ok(())
     }
 
     /// Current model epoch (all generations plus the latest snapshot
@@ -1425,59 +1460,150 @@ impl Store {
         exported: bool,
         docstring: Option<&str>,
     ) -> Result<i64> {
-        // Idempotent per declaration: adapter re-imports (start_line=0) must
-        // replace the existing row instead of appending duplicate `symbols`
-        // rows. Native files purge before writing, so no unrelated rows are
-        // matched.
-        let old: Vec<(i64, Option<String>)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, signature FROM symbols
-                 WHERE file = ?1 AND name = ?2 AND start_line = ?3 AND end_line = ?4",
-            )?;
-            let rows = stmt.query_map(
-                params![file, name, start_line as i64, end_line as i64],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-            )?;
-            let mut out: Vec<(i64, Option<String>)> = Vec::new();
-            for row in rows {
-                out.push(row?);
+        // A declaration is keyed by file/name/kind/line-range. Lookup and
+        // write happen inside one IMMEDIATE transaction so concurrent adapter
+        // imports cannot both insert a duplicate.
+        self.batch_write(|| -> Result<i64> {
+            let candidates: Vec<(i64, Option<String>, bool, Option<String>)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, signature, exported, docstring FROM symbols
+                     WHERE file = ?1 AND name = ?2 AND symbol_kind = ?3
+                       AND start_line = ?4 AND end_line = ?5 ORDER BY id",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        file,
+                        name,
+                        kind,
+                        start_line as i64,
+                        end_line as i64
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            };
+            let nonempty = |s: &Option<String>| {
+                s.as_deref().map(|v| !v.trim().is_empty()).unwrap_or(false)
+            };
+            let incoming_sig: Option<String> = signature
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let incoming_doc: Option<String> = docstring
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            // Prefer the same signature; a missing incoming signature merges
+            // into an existing declaration without erasing its metadata.
+            // A different non-empty signature at the same (often 0,0) range
+            // is a distinct overload and gets its own row.
+            let target = if let Some(sig) = incoming_sig.as_deref() {
+                candidates
+                    .iter()
+                    .find(|(_, s, _, _)| {
+                        s.as_deref().map(str::trim) == Some(sig.trim())
+                    })
+                    .or_else(|| candidates.iter().find(|(_, s, _, _)| !nonempty(s)))
+                    .map(|(id, _, _, _)| *id)
+            } else {
+                candidates
+                    .iter()
+                    .find(|(_, s, _, _)| !nonempty(s))
+                    .or_else(|| if candidates.len() == 1 { candidates.first() } else { None })
+                    .or_else(|| candidates.first())
+                    .map(|(id, _, _, _)| *id)
+            };
+            if let Some(id) = target {
+                let (_, old_sig, old_exported, old_doc) = candidates
+                    .iter()
+                    .find(|(cid, _, _, _)| *cid == id)
+                    .expect("target came from candidates");
+                let merged_sig = incoming_sig
+                    .clone()
+                    .or_else(|| old_sig.clone().filter(|s| !s.trim().is_empty()));
+                let merged_doc = incoming_doc
+                    .clone()
+                    .or_else(|| old_doc.clone().filter(|s| !s.trim().is_empty()));
+                let merged_exported = *old_exported || exported;
+                self.conn.execute(
+                    "UPDATE symbols SET signature = ?1, exported = ?2, docstring = ?3 WHERE id = ?4",
+                    params![merged_sig, merged_exported as i64, merged_doc, id],
+                )?;
+                // FTS rows are keyed by the symbol id (explicit rowid), so
+                // update exactly this declaration's index row.
+                let removed = self.conn.execute(
+                    "DELETE FROM symbols_fts WHERE rowid = ?1",
+                    params![id],
+                )?;
+                if removed == 0 {
+                    // Legacy rows used an unrelated auto rowid: match every
+                    // field of the declaration being replaced.
+                    let legacy = self
+                        .conn
+                        .query_row(
+                            "SELECT rowid FROM symbols_fts
+                             WHERE file = ?1 AND name = ?2 AND signature = ?3
+                               AND symbol_kind = ?4 LIMIT 1",
+                            params![
+                                file,
+                                name,
+                                old_sig.as_deref().unwrap_or(""),
+                                kind
+                            ],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?;
+                    if let Some(rid) = legacy {
+                        self.conn.execute(
+                            "DELETE FROM symbols_fts WHERE rowid = ?1",
+                            params![rid],
+                        )?;
+                    }
+                }
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO symbols_fts (rowid, name, signature, symbol_kind, file)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id,
+                        name,
+                        merged_sig.as_deref().unwrap_or(""),
+                        kind,
+                        file
+                    ],
+                )?;
+                return Ok(id);
             }
-            out
-        };
-        for (id, old_sig) in old {
-            self.conn
-                .execute("DELETE FROM symbols WHERE id = ?1", params![id])?;
-            if let Ok(rowid) = self.conn.query_row(
-                "SELECT rowid FROM symbols_fts
-                 WHERE file = ?1 AND name = ?2 AND signature = ?3 LIMIT 1",
-                params![file, name, old_sig.as_deref().unwrap_or("")],
-                |r| r.get::<_, i64>(0),
-            ) {
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM symbols_fts WHERE rowid = ?1", params![rowid]);
-            }
-        }
-        self.conn.execute(
-            "INSERT INTO symbols (file, name, symbol_kind, signature, start_line, end_line, exported, docstring)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                file,
-                name,
-                kind,
-                signature,
-                start_line as i64,
-                end_line as i64,
-                exported as i64,
-                docstring
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        self.conn.execute(
-            "INSERT INTO symbols_fts (name, signature, symbol_kind, file) VALUES (?1, ?2, ?3, ?4)",
-            params![name, signature.unwrap_or(""), kind, file],
-        )?;
-        Ok(id)
+            self.conn.execute(
+                "INSERT INTO symbols (file, name, symbol_kind, signature, start_line, end_line, exported, docstring)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    file,
+                    name,
+                    kind,
+                    signature,
+                    start_line as i64,
+                    end_line as i64,
+                    exported as i64,
+                    docstring
+                ],
+            )?;
+            let id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "INSERT OR REPLACE INTO symbols_fts (rowid, name, signature, symbol_kind, file)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, name, signature.unwrap_or(""), kind, file],
+            )?;
+            Ok(id)
+        })
     }
 
     // trace:exempt reason=internal-detail

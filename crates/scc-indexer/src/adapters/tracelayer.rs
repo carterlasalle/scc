@@ -205,6 +205,7 @@ pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport,
         .map_err(|e| format!("tracelayer: failed to read {}: {e}", path.display()))?;
 
     let markers = parse_markers(&content);
+    super::atomic_import(store, "tracelayer", || {
     let mut report = TraceLayerReport::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let path_str = path.to_string_lossy().to_string();
@@ -358,6 +359,7 @@ pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport,
             .map_err(|e| format!("tracelayer: bump evidence epoch: {e}"))?;
     }
     Ok(report)
+    })
 }
 
 /// Get entity type for a marker.

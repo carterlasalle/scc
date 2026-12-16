@@ -137,7 +137,7 @@ fn extract_k8s(path: &str, content: &str, repo_id: &str, out: &mut ConfigExtract
                         let ne = Entity::new(ns_id.clone(), kinds::DEPLOYMENT_UNIT, ns);
                         push_entity(out, ne);
                         let rel = Relationship::new(
-                            crate::write::rel_id(&[&id, predicates::DEPLOYED_IN, &ns_id]),
+                            crate::write::rel_id(&[path, &id, predicates::DEPLOYED_IN, &ns_id]),
                             id.clone(),
                             predicates::DEPLOYED_IN,
                             ns_id,
@@ -441,7 +441,7 @@ fn extract_github_actions(path: &str, content: &str, repo_id: &str, out: &mut Co
             let je = Entity::new(jid.clone(), kinds::WORKFLOW, jname_full);
             push_entity(out, je);
             let rel = Relationship::new(
-                crate::write::rel_id(&[&wf_id, predicates::CONTAINS, &jid]),
+                crate::write::rel_id(&[path, &wf_id, predicates::CONTAINS, &jid]),
                 wf_id.clone(),
                 predicates::CONTAINS,
                 jid,

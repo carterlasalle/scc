@@ -82,6 +82,7 @@ impl BeadIssue {
 }
 
 /// Parse beads task records from raw text (JSONL, array, or envelope).
+// trace:v1 id=impl.scc-indexer.adapters.beads.parse-records work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn parse_records(text: &str) -> Vec<BeadIssue> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -112,9 +113,11 @@ fn parse_records(text: &str) -> Vec<BeadIssue> {
 
 /// Import beads records from a file (`.beads/issues.jsonl` or a `bd --json`
 /// capture).
+// trace:v1 id=impl.scc-indexer.adapters.beads.import work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_beads(store: &Store, path: &std::path::Path) -> Result<BeadsReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("beads: {e}"))?;
     let issues = parse_records(&text);
+    super::atomic_import(store, "beads", || {
     let mut report = BeadsReport {
         tasks: issues.len(),
         ..Default::default()
@@ -170,6 +173,7 @@ pub fn import_beads(store: &Store, path: &std::path::Path) -> Result<BeadsReport
             .map_err(|e| format!("beads: bump evidence epoch: {e}"))?;
     }
     Ok(report)
+    })
 }
 
 /// Read active bead titles from a repo's `.beads/issues.jsonl` (for task-pack

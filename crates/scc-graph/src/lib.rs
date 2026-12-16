@@ -466,6 +466,115 @@ impl<'a> CompilationPipeline<'a> {
             boundaries: stored_comps.len(),
         })
     }
+
+    /// Scoped refresh: run the staged compilation but preserve the prior
+    /// derived rows for components/flows/components-edges outside the
+    /// affected closure. A bounded closure therefore only changes the
+    /// affected slice of the derived tables; an unbounded closure delegates
+    /// to the full rebuild.
+    // trace:exempt reason=internal-detail
+    pub fn run_scoped(self, closure: &AffectedClosure) -> Result<RecompileReport> {
+        use std::collections::{BTreeMap, HashSet};
+        if closure.complete {
+            return self.run();
+        }
+        let store = self.store;
+        let old_components = store.components()?;
+        let old_flows = store.flows()?;
+        let old_flow_graphs = store.flow_graphs()?;
+        let old_comp_rels: Vec<Relationship> = store
+            .all_relationships()?
+            .into_iter()
+            .filter(|r| r.id.starts_with(components::RELPREFIX))
+            .collect();
+        let mut report = self.run()?;
+
+        let affected_components: HashSet<&str> =
+            closure.components.iter().map(String::as_str).collect();
+        let affected_flows: HashSet<&str> =
+            closure.flows.iter().map(String::as_str).collect();
+
+        // Components: keep new rows for affected/new ids, restore prior rows
+        // for untouched components.
+        let old_component_ids: HashSet<String> =
+            old_components.iter().map(|c| c.id.clone()).collect();
+        let mut merged_components = store.components()?;
+        merged_components.retain(|c| {
+            !old_component_ids.contains(&c.id) || affected_components.contains(c.id.as_str())
+        });
+        let preserved_components: Vec<Entity> = old_components
+            .into_iter()
+            .filter(|c| !affected_components.contains(c.id.as_str()))
+            .collect();
+        merged_components.extend(preserved_components);
+        store.replace_components(&merged_components)?;
+
+        // Component relationships: keep new edges for affected/new subjects,
+        // restore prior edges for untouched component subjects.
+        let new_comp_rels: Vec<Relationship> = store
+            .all_relationships()?
+            .into_iter()
+            .filter(|r| r.id.starts_with(components::RELPREFIX))
+            .collect();
+        let mut merged_rels: BTreeMap<String, Relationship> = BTreeMap::new();
+        for r in new_comp_rels {
+            let untouched_old_subject = old_component_ids.contains(&r.subject)
+                && !affected_components.contains(r.subject.as_str());
+            if !untouched_old_subject {
+                merged_rels.insert(r.id.clone(), r);
+            }
+        }
+        for r in old_comp_rels {
+            if !affected_components.contains(r.subject.as_str()) {
+                merged_rels.insert(r.id.clone(), r);
+            }
+        }
+        for r in store
+            .all_relationships()?
+            .into_iter()
+            .filter(|r| r.id.starts_with(components::RELPREFIX))
+        {
+            store.delete_relationship(&r.id)?;
+        }
+        for r in merged_rels.values() {
+            store.insert_relationship(r, "")?;
+        }
+
+        // Flows: keep new affected/new flow ids, restore prior rows for
+        // untouched flows.
+        let old_flow_ids: HashSet<String> = old_flows.iter().map(|f| f.id.clone()).collect();
+        let mut merged_flows: BTreeMap<String, Flow> = BTreeMap::new();
+        for f in store.flows()? {
+            if affected_flows.contains(f.id.as_str()) || !old_flow_ids.contains(&f.id) {
+                merged_flows.insert(f.id.clone(), f);
+            }
+        }
+        for f in old_flows {
+            if !affected_flows.contains(f.id.as_str()) {
+                merged_flows.insert(f.id.clone(), f);
+            }
+        }
+        store.replace_flows(&merged_flows.into_values().collect::<Vec<_>>())?;
+
+        // Flow graphs mirror the affected flow slice.
+        let old_fg_ids: HashSet<String> =
+            old_flow_graphs.iter().map(|g| g.id.clone()).collect();
+        let mut merged_fgs: BTreeMap<String, scc_core::FlowGraph> = BTreeMap::new();
+        for g in store.flow_graphs()? {
+            if affected_flows.contains(g.id.as_str()) || !old_fg_ids.contains(&g.id) {
+                merged_fgs.insert(g.id.clone(), g);
+            }
+        }
+        for g in old_flow_graphs {
+            if !affected_flows.contains(g.id.as_str()) {
+                merged_fgs.insert(g.id.clone(), g);
+            }
+        }
+        store.replace_flow_graphs(&merged_fgs.into_values().collect::<Vec<_>>())?;
+        report.components = closure.components.len();
+        report.flows = closure.flows.len();
+        Ok(report)
+    }
 }
 
 /// Scoped recompile entry (C1b): derive the affected closure for the
@@ -496,7 +605,7 @@ pub fn recompile_scoped_with_owners(
     let closure = affected_closure_with_owners(&graph, changed_files, known_owners);
     let report = CompilationPipeline::new(store)
         .component_signals(component_signals)
-        .run()?;
+        .run_scoped(&closure)?;
     Ok((report, closure))
 }
 

@@ -42,13 +42,16 @@ impl Lesson {
 
 /// Import a hindsight bank export: a JSONL file (one lesson per line) or a
 /// JSON array. Stored as entities kind=lesson with INFERRED provenance.
+// trace:v1 id=impl.scc-indexer.adapters.hindsight.import work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<HindsightReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("hindsight: {e}"))?;
     let lessons = parse_lessons(&text);
+    super::atomic_import(store, "hindsight", || {
     let mut report = HindsightReport {
         lessons: lessons.len(),
         ..Default::default()
     };
+    let mut persisted = false;
     let mut n = 0usize;
     for lesson in lessons {
         let body = lesson.body();
@@ -81,15 +84,18 @@ pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<Hindsig
         store
             .insert_entity(&e, &["hindsight:bank".into()])
             .map_err(|e| e.to_string())?;
+        persisted = true;
     }
-    if report.lessons > 0 {
+    if persisted {
         store
             .bump_epoch(scc_store::ModelEpochKind::Evidence)
             .map_err(|e| format!("hindsight: bump evidence epoch: {e}"))?;
     }
     Ok(report)
+    })
 }
 
+// trace:v1 id=impl.scc-indexer.adapters.hindsight.parse-lessons work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn parse_lessons(text: &str) -> Vec<Lesson> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
