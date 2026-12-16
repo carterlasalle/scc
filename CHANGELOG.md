@@ -52,6 +52,18 @@ noise-model fixes — no new features.
   ids instead of colliding (second file's symbols attached to the first
   file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
   recall scoring strips the digest back to the slug.
+- **Impact closure, config authority, boundaries, and flow CFG (#64).**
+  `impact_context` now feeds the transitive importer/caller closure into
+  affected components, flows, contracts, invariants, tests, and risk; fails
+  closed on unknown symbol-only queries; includes deleted files in
+  `--diff`; and stops over-matching sibling files in the import-row
+  supplement. Config references emit canonical `configuration ->
+  caller` `configured_by` edges so state authority sees env reads. Native
+  `EXTRACTED` component dependencies produce trust-boundary crossings and
+  `RecompileReport.boundaries` counts crossings. FlowGraph matches
+  `self`/`this`/qualified callees to CFG branch/async evidence in
+  deterministic order, entrypoint store/retry access reaches flows, and
+  branch FlowGraph edges project the `branches` attribute workflows use.
 
 ## [0.2.11] — 2026-10-06
 

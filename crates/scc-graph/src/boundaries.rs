@@ -12,10 +12,11 @@
 //!   directory is the longest prefix match against any of the component's
 //!   `implementation.paths`. Components matching no unit belong to the
 //!   synthetic unit `local`.
-//! - Every RESOLVED `depends_on` edge between components in different units,
-//!   and every `calls` edge into an `external_api`, becomes a
-//!   `crosses_boundary` relationship carrying the evidence of the underlying
-//!   fact. Ids are content-derived (blake3, `rel:boundary:` prefix) and the
+//! - Every evidence-grade (`RESOLVED` or native `EXTRACTED`) `depends_on`
+//!   edge between components in different units, and every `calls` edge into
+//!   an `external_api`, becomes a `crosses_boundary` relationship carrying
+//!   the evidence of the underlying fact. Ids are content-derived (blake3,
+//!   `rel:boundary:` prefix) and the
 //!   derived set is replaced wholesale on each compile, so the output is
 //!   deterministic and idempotent.
 
@@ -103,7 +104,7 @@ pub fn compile_boundaries(graph: &RealityGraph, store: &Store) -> Result<Vec<(Re
     let mut crossings: Vec<Relationship> = Vec::new();
     for r in store.all_relationships()? {
         if r.predicate == scc_core::predicates::DEPENDS_ON
-            && r.provenance == Provenance::Resolved
+            && matches!(r.provenance, Provenance::Resolved | Provenance::Extracted)
         {
             // component dependency crossing a unit boundary
             let (subj, obj) = match (graph.entity(&r.subject), graph.entity(&r.object)) {
@@ -388,7 +389,7 @@ mod tests {
     /// Units web (`services/web`) and api (`services/api`); components web,
     /// web-worker (both in unit web), api, util (unassigned -> local).
     /// Dependencies: web->api (cross), web->web-worker (same unit),
-    /// web-worker->util (cross), api->util (cross), plus a non-resolved
+    /// web-worker->util (cross), api->util (cross), plus a non-evidence
     /// web->util edge that must be ignored.
     fn setup_basic(store: &Store) -> Vec<Entity> {
         unit(store, "web", "services/web");
@@ -403,8 +404,30 @@ mod tests {
         dep(store, &web, &web_worker, Provenance::Resolved);
         dep(store, &web_worker, &util, Provenance::Resolved);
         dep(store, &api, &util, Provenance::Resolved);
-        dep(store, &web, &util, Provenance::Extracted);
+        dep(store, &web, &util, Provenance::Inferred);
         comps
+    }
+
+    #[test]
+    fn native_extracted_dependency_crosses_boundary() {
+        let (store, _t) = store_with();
+        unit(&store, "web", "services/web");
+        unit(&store, "api", "services/api");
+        let web = component(&store, "web", &["services/web"]);
+        let api = component(&store, "api", &["services/api"]);
+        store
+            .replace_components(&[web.clone(), api.clone()])
+            .unwrap();
+        dep(&store, &web, &api, Provenance::Extracted);
+        let graph = RealityGraph::load(&store).unwrap();
+        let out = compile_boundaries(&graph, &store).unwrap();
+        assert_eq!(
+            out.len(),
+            1,
+            "native EXTRACTED component deps must cross without LSP"
+        );
+        assert_eq!(out[0].0.subject, web.id);
+        assert_eq!(out[0].0.object, api.id);
     }
 
     #[test]

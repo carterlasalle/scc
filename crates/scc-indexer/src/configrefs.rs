@@ -53,8 +53,8 @@ pub fn scan_config_refs(content: &str, language: &str) -> Vec<ConfigRefHit> {
 
 /// Apply `hits` for one file into the store: ensure each referenced
 /// configuration entity exists (name-only; never values), then create or
-/// refresh a `configured_by` relationship from the calling symbol (or the
-/// file when no symbol is known) to the configuration entity, backed by a
+/// refresh a `configured_by` relationship from the configuration entity to
+/// the calling symbol (or the file when no symbol is known), backed by a
 /// `config` evidence row. Idempotent: the same hit always maps to the same
 /// relationship and evidence ids. Returns the number of hits applied.
 // trace:v1 id=impl.crates-scc-indexer-src-configrefs.apply-config-refs work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
@@ -140,10 +140,10 @@ pub fn apply_config_refs(
         store.insert_evidence(&ev).map_err(|e| e.to_string())?;
 
         let rel = Relationship::new(
-            rel_id(&["configured_by", &subject, &config_id]),
-            subject,
-            scc_core::predicates::CONFIGURED_BY,
+            rel_id(&["configured_by", &config_id, &subject]),
             config_id,
+            scc_core::predicates::CONFIGURED_BY,
+            subject,
             Provenance::Extracted,
         )
         .with_evidence(vec![ev.id.clone()]);
@@ -449,7 +449,7 @@ def helper():
         assert_eq!(cfgs[0].name, "API_KEY");
         assert!(cfgs[0].attributes.is_empty());
 
-        // configured_by rel: symbol -> configuration, EXTRACTED, confidence 1.0
+        // configured_by rel: configuration -> symbol, EXTRACTED, confidence 1.0
         let cfg_rels: Vec<_> = store
             .all_relationships()
             .unwrap()
@@ -458,11 +458,11 @@ def helper():
             .collect();
         assert_eq!(cfg_rels.len(), 1);
         let rel = &cfg_rels[0];
-        assert_eq!(rel.subject, sym_id);
         assert_eq!(
-            rel.object,
+            rel.subject,
             scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "API_KEY")
         );
+        assert_eq!(rel.object, sym_id);
         assert_eq!(rel.provenance, scc_core::Provenance::Extracted);
         assert_eq!(rel.confidence, 1.0);
         assert_eq!(rel.evidence.len(), 1);
@@ -507,7 +507,11 @@ def helper():
             .into_iter()
             .find(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
             .expect("configured_by rel");
-        assert_eq!(rel.subject, scc_core::entity_id(&store.repo_id, kinds::FILE, file));
+        assert_eq!(
+            rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "TOP_LEVEL")
+        );
+        assert_eq!(rel.object, scc_core::entity_id(&store.repo_id, kinds::FILE, file));
     }
 
     #[test]
@@ -557,7 +561,11 @@ def helper():
             .into_iter()
             .find(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
             .expect("configured_by rel");
-        assert_eq!(rel.subject, sym_id, "bare __init__ attaches to Api.__init__");
+        assert_eq!(rel.object, sym_id, "bare __init__ attaches to Api.__init__");
+        assert_eq!(
+            rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "K")
+        );
     }
 
     #[test]
@@ -579,6 +587,10 @@ def helper():
             .expect("configured_by rel");
         assert_eq!(
             rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "K")
+        );
+        assert_eq!(
+            rel.object,
             scc_core::entity_id(&store.repo_id, kinds::FILE, file)
         );
     }

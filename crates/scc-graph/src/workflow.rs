@@ -52,8 +52,22 @@ pub fn compile_workflows(graph: &RealityGraph, store: &Store) -> Result<Vec<Flow
     //    detected structural fanout (canonical FlowGraph branch edges).
     //    Generated text is never inspected for branch markers (the old
     //    ", "-split heuristic is gone: it invented false causality).
+    let flow_branches: BTreeMap<String, Vec<String>> = store
+        .flow_graphs()?
+        .iter()
+        .filter_map(|g| {
+            let labels = crate::flowgraph::branch_labels(g);
+            (!labels.is_empty()).then(|| (g.id.clone(), labels))
+        })
+        .collect();
     for seq in &sequences {
-        if !seq.attributes.contains_key("branches") {
+        let mut attrs = seq.attributes.clone();
+        if !attrs.contains_key("branches") {
+            if let Some(labels) = flow_branches.get(&seq.id) {
+                attrs.insert("branches".into(), json!(labels));
+            }
+        }
+        if !attrs.contains_key("branches") {
             continue;
         }
         let name = format!("{}-workflow", seq.name);
@@ -63,7 +77,7 @@ pub fn compile_workflows(graph: &RealityGraph, store: &Store) -> Result<Vec<Flow
             name,
             trigger: seq.trigger.clone(),
             steps: seq.steps.clone(),
-            attributes: seq.attributes.clone(),
+            attributes: attrs,
         });
     }
 

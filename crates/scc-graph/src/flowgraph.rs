@@ -36,6 +36,66 @@ fn op_of(graph: &RealityGraph, sym: &str) -> String {
         .unwrap_or_else(|| sym.to_string())
 }
 
+/// Split a callee expression into `(receiver, leaf)` at the last member
+/// separator: `self.save` -> `(Some("self"), "save")`, `save` -> `(None,
+/// "save")`, `Svc::save` -> `(Some("Svc"), "save")`.
+// trace:exempt reason=internal-detail
+fn split_callee_member(expr: &str) -> (Option<&str>, &str) {
+    let expr = expr.trim();
+    if let Some(i) = expr.rfind("::") {
+        return (Some(&expr[..i]), &expr[i + 2..]);
+    }
+    if let Some(i) = expr.rfind("->") {
+        return (Some(&expr[..i]), &expr[i + 2..]);
+    }
+    if let Some(i) = expr.rfind('.') {
+        return (Some(&expr[..i]), &expr[i + 1..]);
+    }
+    (None, expr)
+}
+
+/// Whether a raw call-expression attribute (`self.save`, `this.save`,
+/// `save`, `pkg.Svc.save`) names the resolved callee operation (`Svc.save`).
+/// `self`/`this`/`cls`/`super` and bare calls refer to the enclosing receiver,
+/// which the symbol table stores qualified as `Class.method`.
+// trace:exempt reason=internal-detail
+fn callee_matches(attr: &str, target_op: &str) -> bool {
+    if attr == target_op || attr.ends_with(&format!(".{target_op}")) {
+        return true;
+    }
+    let (attr_recv, attr_leaf) = split_callee_member(attr);
+    let (target_recv, target_leaf) = split_callee_member(target_op);
+    if attr_leaf.is_empty() || attr_leaf != target_leaf {
+        return false;
+    }
+    match attr_recv {
+        None => true,
+        Some(r) if matches!(r, "self" | "cls" | "this" | "super" | "Self") => true,
+        Some(r) => match target_recv {
+            Some(tr) => tr == r || tr.ends_with(&format!(".{r}")),
+            None => true,
+        },
+    }
+}
+
+/// Branch labels contributed by the canonical FlowGraph's Branch edges:
+/// the operation names of branch target nodes (sorted, deduplicated).
+// trace:exempt reason=internal-detail
+pub(crate) fn branch_labels(g: &scc_core::FlowGraph) -> Vec<String> {
+    let mut labels: BTreeSet<String> = BTreeSet::new();
+    for e in &g.edges {
+        if e.kind != scc_core::FlowEdgeKind::Branch {
+            continue;
+        }
+        if let Some(n) = g.nodes.iter().find(|n| n.id == e.to) {
+            labels.insert(n.operation.clone());
+        } else if let Some(c) = &e.condition {
+            labels.insert(c.clone());
+        }
+    }
+    labels.into_iter().collect()
+}
+
 /// Mutable edge registry for one graph build (dedup + join detection).
 // trace:exempt reason=internal-detail
 struct EdgeTable {
@@ -200,6 +260,13 @@ pub fn compile_flow_graphs(
         }
 
         let mut edges = EdgeTable::new();
+        // Deterministic iteration: every loop below creates nodes/edges and
+        // must not depend on HashMap bucket order.
+        let mut symbol_comps: Vec<(&str, &str)> = symbol_comp
+            .iter()
+            .map(|(s, c)| (s.as_str(), c.as_str()))
+            .collect();
+        symbol_comps.sort_unstable();
 
         // Materialize every reachable symbol as a node up front so node ids
         // are deterministic (sorted symbol order) and every caller's
@@ -257,9 +324,6 @@ pub fn compile_flow_graphs(
             let awaited_calls: std::collections::BTreeSet<String> = cond_attr("awaited_calls")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            let match_callee = |attr: &str, t_op: &str| -> bool {
-                attr == t_op || attr.ends_with(&format!(".{t_op}"))
-            };
             // Deterministic order: CFG lexical order within the caller
             // (min over matching call sites), then callee name. Straight-
             // line calls keep their source sequence; unknown callees sort
@@ -270,7 +334,7 @@ pub fn compile_flow_graphs(
                     let t_op = op_of(graph, t);
                     let order = call_order
                         .iter()
-                        .filter(|(c, _)| match_callee(c, &t_op))
+                        .filter(|(c, _)| callee_matches(c, &t_op))
                         .map(|(_, o)| *o)
                         .min()
                         .unwrap_or(u32::MAX);
@@ -292,11 +356,11 @@ pub fn compile_flow_graphs(
                 let t_op = op_of(graph, t);
                 let block = call_blocks
                     .iter()
-                    .find(|(c, _)| match_callee(c, &t_op))
+                    .find(|(c, _)| callee_matches(c, &t_op))
                     .map(|(_, b)| b.clone());
                 let fallback = conditional_calls
                     .iter()
-                    .any(|c| match_callee(c, &t_op));
+                    .any(|c| callee_matches(c, &t_op));
                 let is_branch = block.is_some() || fallback;
                 edges.push(
                     from,
@@ -318,7 +382,7 @@ pub fn compile_flow_graphs(
                 );
                 // Async edge for awaited/spawned call sites (CFG evidence):
                 // `await`, `.await`, `go` statement, `Promise.all`.
-                if awaited_calls.iter().any(|c| match_callee(c, &t_op)) {
+                if awaited_calls.iter().any(|c| callee_matches(c, &t_op)) {
                     edges.push(
                         from,
                         to,
@@ -337,12 +401,12 @@ pub fn compile_flow_graphs(
         // retrying op gets a Retry self-loop (attempt) and an Error edge to
         // its successor (exhausted -> failure path).
         let mut retry_syms: Vec<(u32, String, String)> = Vec::new();
-        for (sym, comp) in symbol_comp {
+        for &(sym, comp) in &symbol_comps {
             if let Some(e) = graph.entities.get(sym) {
                 if let Some(rp) = e.attributes.get("retry_policy").and_then(|v| v.as_str()) {
-                    let key = (comp.clone(), op_of(graph, sym));
+                    let key = (comp.to_string(), op_of(graph, sym));
                     if let Some(id) = table.lookup(&key) {
-                        retry_syms.push((id, sym.clone(), rp.to_string()));
+                        retry_syms.push((id, sym.to_string(), rp.to_string()));
                     }
                 }
             }
@@ -382,9 +446,9 @@ pub fn compile_flow_graphs(
         }
 
         // ---- publish/consume edges (queue semantics) ----
-        for (sym, comp) in symbol_comp {
+        for &(sym, comp) in &symbol_comps {
             for r in graph.out_pred(sym, scc_core::predicates::PUBLISHES) {
-                let from_key = (comp.clone(), op_of(graph, sym));
+                let from_key = (comp.to_string(), op_of(graph, sym));
                 if let Some(from) = table.lookup(&from_key) {
                     let q_key = (r.object.clone(), format!("queue {}", op_of(graph, &r.object)));
                     let to = table.get(&q_key);
@@ -399,7 +463,7 @@ pub fn compile_flow_graphs(
                 }
             }
             for r in graph.out_pred(sym, scc_core::predicates::CONSUMES) {
-                let from_key = (comp.clone(), op_of(graph, sym));
+                let from_key = (comp.to_string(), op_of(graph, sym));
                 if let Some(from) = table.lookup(&from_key) {
                     let q_key = (r.object.clone(), format!("queue {}", op_of(graph, &r.object)));
                     let to = table.get(&q_key);
@@ -418,7 +482,7 @@ pub fn compile_flow_graphs(
         // ---- read/write edges (state authority: handler READS/WRITES
         // stores). Same mechanical pattern as publish/consume: the store
         // relationship is the evidence, provenance rides along.
-        for (sym, comp) in symbol_comp {
+        for &(sym, comp) in &symbol_comps {
             for (pred, kind) in [
                 (
                     scc_core::predicates::READS,
@@ -430,7 +494,7 @@ pub fn compile_flow_graphs(
                 ),
             ] {
                 for r in graph.out_pred(sym, pred) {
-                    let from_key = (comp.clone(), op_of(graph, sym));
+                    let from_key = (comp.to_string(), op_of(graph, sym));
                     if let Some(from) = table.lookup(&from_key) {
                         let to_key =
                             (r.object.clone(), format!("state {}", op_of(graph, &r.object)));
@@ -444,9 +508,9 @@ pub fn compile_flow_graphs(
         // ---- async attributes on call edges ----
         // (extractors set `async: true` on CALLS relationships when the
         // call is fire-and-forget; honor them if present)
-        for (sym, comp) in symbol_comp {
+        for &(sym, comp) in &symbol_comps {
             for r in graph.out_pred(sym, scc_core::predicates::CALLS) {
-                if r.provenance != Provenance::Resolved {
+                if !matches!(r.provenance, Provenance::Resolved | Provenance::Extracted) {
                     continue;
                 }
                 let is_async = graph
@@ -458,7 +522,7 @@ pub fn compile_flow_graphs(
                 if !is_async {
                     continue;
                 }
-                let from_key = (comp.clone(), op_of(graph, sym));
+                let from_key = (comp.to_string(), op_of(graph, sym));
                 let to_key = (
                     symbol_comp
                         .get(&r.object)
@@ -607,5 +671,189 @@ mod tests {
         // Branch edges come from call FANOUT — never from text heuristics.
         // (topology is exercised end-to-end in the fixture tests)
         assert_ne!(FlowEdgeKind::Branch, FlowEdgeKind::Next);
+    }
+
+    #[test]
+    fn callee_matching_normalizes_receivers() {
+        assert!(callee_matches("self.save", "Svc.save"));
+        assert!(callee_matches("this.save", "Svc.save"));
+        assert!(callee_matches("save", "Svc.save"));
+        assert!(callee_matches("pkg.Svc.save", "Svc.save"));
+        assert!(callee_matches("Svc::save", "Svc.save"));
+        assert!(!callee_matches("self.delete", "Svc.save"));
+        assert!(!callee_matches("other.save", "Svc.save"));
+    }
+
+    fn flowgraph_store() -> (tempfile::TempDir, scc_store::Store) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn raw_self_this_callees_match_qualified_targets_for_cfg_edges() {
+        use scc_core::{kinds, symbol_id, Entity, Relationship};
+        let (_dir, store) = flowgraph_store();
+        let repo = store.repo_id.clone();
+        let mk = |file: &str, name: &str, attrs: serde_json::Value| {
+            let id = symbol_id(&repo, file, name);
+            let mut e = Entity::new(id.clone(), kinds::SYMBOL, name);
+            e.attr("file", serde_json::json!(file));
+            if let Some(obj) = attrs.as_object() {
+                for (k, v) in obj {
+                    e.attr(k, v.clone());
+                }
+            }
+            store.insert_entity(&e, &[file.to_string()]).unwrap();
+            id
+        };
+        let entry = mk(
+            "app.py",
+            "Svc.run",
+            serde_json::json!({
+                "entrypoints": ["main-guard"],
+                "call_order": {"self.save": 0, "this.load": 1, "self.spawn": 2},
+                "call_blocks": {"self.save": "if"},
+                "awaited_calls": ["this.load"],
+            }),
+        );
+        let save = mk("svc.py", "Svc.save", serde_json::json!({}));
+        let load = mk("svc.py", "Svc.load", serde_json::json!({}));
+        let spawn = mk("svc.py", "Svc.spawn", serde_json::json!({"async": true}));
+        for (i, t) in [&save, &load, &spawn].iter().enumerate() {
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("call-{i}"),
+                        entry.clone(),
+                        scc_core::predicates::CALLS,
+                        (*t).clone(),
+                        Provenance::Extracted,
+                    ),
+                    "app.py",
+                )
+                .unwrap();
+        }
+        let g = RealityGraph::load(&store).unwrap();
+        let sc: HashMap<String, String> = [entry.clone(), save.clone(), load.clone(), spawn.clone()]
+            .into_iter()
+            .map(|id| (id, "component:root".to_string()))
+            .collect();
+        let graphs = compile_flow_graphs(&g, &store, &[], &sc).unwrap();
+        let fg = graphs.iter().find(|g| g.name == "Svc.run").unwrap();
+        let node = |op: &str| {
+            fg.nodes
+                .iter()
+                .find(|n| n.operation == op)
+                .unwrap_or_else(|| panic!("missing node {op}: {:?}", fg.nodes))
+                .id
+        };
+        let entry_node = node("Svc.run");
+        let has = |op: &str, kind: FlowEdgeKind| {
+            let to = node(op);
+            fg.edges
+                .iter()
+                .any(|e| e.from == entry_node && e.to == to && e.kind == kind)
+        };
+        assert!(
+            has("Svc.save", FlowEdgeKind::Branch),
+            "self.save must match qualified Svc.save: {:?}",
+            fg.edges
+        );
+        assert!(
+            has("Svc.load", FlowEdgeKind::Async),
+            "this.load awaited must match Svc.load: {:?}",
+            fg.edges
+        );
+        assert!(
+            has("Svc.spawn", FlowEdgeKind::Async),
+            "native EXTRACTED async attribute must emit Async: {:?}",
+            fg.edges
+        );
+        let main_pos = |op: &str| {
+            let to = node(op);
+            fg.edges
+                .iter()
+                .position(|e| {
+                    e.from == entry_node && e.to == to && e.kind != FlowEdgeKind::Async
+                })
+                .unwrap()
+        };
+        assert!(
+            main_pos("Svc.save") < main_pos("Svc.load"),
+            "call_order must order self.save before this.load: {:?}",
+            fg.edges
+        );
+    }
+
+    #[test]
+    fn flow_graphs_are_deterministic_over_symbol_comp_order() {
+        use scc_core::{entity_id, kinds, symbol_id, Entity, Relationship};
+        let (_dir, store) = flowgraph_store();
+        let repo = store.repo_id.clone();
+        let entry = symbol_id(&repo, "app.py", "Svc.run");
+        let mut entry_e = Entity::new(entry.clone(), kinds::SYMBOL, "Svc.run");
+        entry_e.attr("file", serde_json::json!("app.py"));
+        entry_e.attr("entrypoints", serde_json::json!(["main-guard"]));
+        store.insert_entity(&entry_e, &["app.py".to_string()]).unwrap();
+        let mut syms = vec![entry.clone()];
+        for i in 0..8 {
+            let name = format!("Svc.t{i}");
+            let sid = symbol_id(&repo, "svc.py", &name);
+            let mut e = Entity::new(sid.clone(), kinds::SYMBOL, &name);
+            e.attr("file", serde_json::json!("svc.py"));
+            store.insert_entity(&e, &["svc.py".to_string()]).unwrap();
+            let store_name = format!("store{i}");
+            let store_id = entity_id(&repo, kinds::DATA_STORE, &store_name);
+            store
+                .insert_entity(
+                    &Entity::new(store_id.clone(), kinds::DATA_STORE, &store_name),
+                    &["svc.py".to_string()],
+                )
+                .unwrap();
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("call-{i}"),
+                        entry.clone(),
+                        scc_core::predicates::CALLS,
+                        sid.clone(),
+                        Provenance::Extracted,
+                    ),
+                    "app.py",
+                )
+                .unwrap();
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("write-{i}"),
+                        sid.clone(),
+                        scc_core::predicates::WRITES,
+                        store_id,
+                        Provenance::Extracted,
+                    ),
+                    "svc.py",
+                )
+                .unwrap();
+            syms.push(sid);
+        }
+        let g = RealityGraph::load(&store).unwrap();
+        let mut a: HashMap<String, String> = HashMap::new();
+        for id in &syms {
+            a.insert(id.clone(), "component:root".to_string());
+        }
+        let mut b: HashMap<String, String> = HashMap::new();
+        for id in syms.iter().rev() {
+            b.insert(id.clone(), "component:root".to_string());
+        }
+        let ga = compile_flow_graphs(&g, &store, &[], &a).unwrap();
+        let gb = compile_flow_graphs(&g, &store, &[], &b).unwrap();
+        assert_eq!(
+            serde_json::to_value(&ga).unwrap(),
+            serde_json::to_value(&gb).unwrap(),
+            "FlowGraph node/edge order must not depend on HashMap iteration"
+        );
     }
 }

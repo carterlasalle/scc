@@ -165,10 +165,6 @@ pub fn compute_impact(
     let graph = &view.graph;
     let mut imp = Impact::default();
 
-    let file_ids: HashSet<String> = files
-        .iter()
-        .map(|f| scc_core::entity_id(&graph.repo_id, kinds::FILE, f))
-        .collect();
     // Ghost inputs must never produce a confident report: partition the
     // requested files into indexed vs unknown. Unknown targets are reported
     // in notes (partial) or refuse the whole query (all unknown).
@@ -176,49 +172,25 @@ pub fn compute_impact(
         files.iter().partition(|f| {
             view.entity(&scc_core::entity_id(&graph.repo_id, kinds::FILE, f)).is_some()
         });
-    let sym_ids: HashSet<String> = symbols
-        .iter()
-        .map(|s| scc_core::symbol_id(&graph.repo_id, "?", s))
-        .collect();
     // symbols may be given as plain names — resolve against the index
     // (one full symbol sweep, not one per requested symbol).
     let mut resolved_sym_ids: HashSet<String> = HashSet::new();
+    let mut unresolved_symbols: Vec<String> = Vec::new();
     let all_symbols = graph.entities_of_kind(kinds::SYMBOL);
     for s in symbols {
-        let matches: Vec<String> = all_symbols
-            .iter()
-            .filter(|e| e.name == *s)
-            .map(|e| e.id.clone())
-            .collect();
-        if matches.is_empty() {
-            // exact entity id?
-            if view.entity(s).is_some() {
-                resolved_sym_ids.insert(s.clone());
-            }
-        } else {
-            resolved_sym_ids.extend(matches);
-        }
-    }
-    for id in &sym_ids {
-        // symbol_id with "?" file is a miss; resolved ones are real
-        if !id.ends_with("/?/") && view.entity(id).is_some() {
-            resolved_sym_ids.insert(id.clone());
-        }
-    }
-    // File-scoped symbols: index symbols by file ONCE, then take only the
-    // requested files' symbols. The old code swept all symbols per query;
-    // scoping keeps this linear in the request, not the repo.
-    {
-        let mut by_file: HashSet<String> = HashSet::new();
-        for f in &resolved_files {
-            by_file.insert((*f).clone());
-        }
+        let mut found = false;
         for e in &all_symbols {
-            if let Some(f) = e.attributes.get("file").and_then(|v| v.as_str()) {
-                if by_file.contains(f) {
-                    resolved_sym_ids.insert(e.id.clone());
-                }
+            if e.name == *s {
+                resolved_sym_ids.insert(e.id.clone());
+                found = true;
             }
+        }
+        if !found && view.entity(s).is_some() {
+            resolved_sym_ids.insert(s.clone());
+            found = true;
+        }
+        if !found {
+            unresolved_symbols.push(s.clone());
         }
     }
 
@@ -230,11 +202,16 @@ pub fn compute_impact(
     let has_cochange = files.iter().any(|f| {
         pairs.iter().any(|p| p.a == **f || p.b == **f)
     });
-    if !files.is_empty() && resolved_files.is_empty() && resolved_sym_ids.is_empty() && !has_cochange {
-        let mut unknown: Vec<String> = unresolved_files.iter().map(|s| s.to_string()).collect();
-        unknown.extend(symbols.iter().filter(|s| {
-            !resolved_sym_ids.iter().any(|r| r == *s || r.ends_with(&format!("/{s}")))
-        }).cloned());
+    if (!files.is_empty() || !symbols.is_empty())
+        && resolved_files.is_empty()
+        && resolved_sym_ids.is_empty()
+        && !has_cochange
+    {
+        let mut unknown: Vec<String> = unresolved_files
+            .iter()
+            .map(|s| (*s).clone())
+            .chain(unresolved_symbols.iter().cloned())
+            .collect();
         unknown.sort();
         unknown.dedup();
         return Err(crate::GraphError::Impact(format!(
@@ -244,6 +221,28 @@ pub fn compute_impact(
     }
     for f in &unresolved_files {
         imp.notes.push(format!("unknown target '{f}': not in index, excluded from analysis"));
+    }
+    for s in &unresolved_symbols {
+        imp.notes.push(format!(
+            "unknown symbol '{s}': not in index, excluded from analysis"
+        ));
+    }
+
+    // Seed the importer/caller waves from both requested files and the files
+    // defining requested symbols, so symbol-only impact queries get the same
+    // transitive closure a file query gets.
+    let mut seed_files: BTreeSet<String> = resolved_files
+        .iter()
+        .map(|f| (*f).clone())
+        .collect();
+    for sid in &resolved_sym_ids {
+        if let Some(f) = view
+            .entity(sid)
+            .and_then(|e| e.attributes.get("file"))
+            .and_then(|v| v.as_str())
+        {
+            seed_files.insert(f.to_string());
+        }
     }
 
     // Per-file importer closure (the PRIMARY impact signal): BFS over
@@ -259,9 +258,9 @@ pub fn compute_impact(
     const IMPORTER_MAX_DEPTH: u32 = 8;
     {
         let mut queue: VecDeque<(String, u32)> = VecDeque::new();
-        for f in &resolved_files {
-            importer_depth.insert((*f).clone(), 0);
-            queue.push_back(((*f).clone(), 0));
+        for f in &seed_files {
+            importer_depth.insert(f.clone(), 0);
+            queue.push_back((f.clone(), 0));
         }
         while let Some((path, depth)) = queue.pop_front() {
             if depth >= IMPORTER_MAX_DEPTH {
@@ -301,16 +300,7 @@ pub fn compute_impact(
     // added, and only indexed files — never fabricated, never external.
     {
         // trace:inherit impl.scc.impact reason=import-row-supplement-inside-compute-impact
-        let wanted: std::collections::BTreeSet<String> = resolved_files
-            .iter()
-            .map(|f| (*f).clone())
-            .chain(resolved_sym_ids.iter().filter_map(|id| {
-                view.entity(id)
-                    .and_then(|e| e.attributes.get("file"))
-                    .and_then(|v| v.as_str())
-                    .map(|f| f.to_string())
-            }))
-            .collect();
+        let wanted: std::collections::BTreeSet<String> = seed_files.clone();
         if !wanted.is_empty() {
             if let Ok(rows) = store.all_imports() {
                 for (file, module, names, _line, _typ) in &rows {
@@ -332,11 +322,29 @@ pub fn compute_impact(
                             format!("{target}/{imported}") == stem
                                 || format!("{target}/{local}") == stem
                         });
+                        // package import (`import src` / `from pkg import sub`)
+                        // matches only the package entry file, never sibling
+                        // modules that merely share the directory prefix.
+                        let package_entry = w
+                            .strip_prefix(&format!("{target}/"))
+                            .map(|rel| {
+                                !rel.contains('/')
+                                    && (rel.starts_with("__init__.")
+                                        || matches!(
+                                            rel,
+                                            "index.ts"
+                                                | "index.tsx"
+                                                | "index.js"
+                                                | "index.jsx"
+                                                | "index.mts"
+                                                | "index.cts"
+                                        ))
+                            })
+                            .unwrap_or(false);
                         member_exact
+                            || package_entry
                             || *w == target
-                            || w.starts_with(&format!("{target}/"))
                             || target == *stem
-                            || target.starts_with(&format!("{stem}/"))
                             || w.ends_with(&format!("/{target}"))
                     });
                     if hit {
@@ -362,21 +370,42 @@ pub fn compute_impact(
         a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file))
     });
 
+    // Every resolved target and the full transitive importer/caller closure
+    // is affected: components, flows, contracts, invariants, tests, and the
+    // risk verdict must all interpret the same affected file set.
+    let mut affected_files: BTreeSet<String> = seed_files;
+    for im in &imp.importers {
+        affected_files.insert(im.file.clone());
+    }
+
+    // File-scoped symbols over the full affected closure (requested files
+    // plus transitive importers/callers), not only the requested files.
+    let mut affected_symbol_ids: HashSet<String> = resolved_sym_ids.clone();
+    for e in &all_symbols {
+        if let Some(f) = e.attributes.get("file").and_then(|v| v.as_str()) {
+            if affected_files.contains(f) {
+                affected_symbol_ids.insert(e.id.clone());
+            }
+        }
+    }
+
     // affected components: components containing affected files or symbols
     let mut affected_comps: BTreeSet<String> = BTreeSet::new();
     let comps = store.components()?;
+    let candidates = component_candidates(&comps);
+    let affected_comp_names: HashSet<String> = affected_files
+        .iter()
+        .map(|f| component_for_path(f, &candidates))
+        .collect();
+    let affected_sym_names: HashSet<&str> = all_symbols
+        .iter()
+        .filter(|e| affected_symbol_ids.contains(&e.id))
+        .map(|e| e.name.as_str())
+        .collect();
     for c in &comps {
-        let paths: Vec<String> = c
-            .attributes
-            .get("implementation")
-            .and_then(|i| i.get("paths"))
-            .and_then(|p| p.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if affected_comp_names.contains(&c.name) {
+            affected_comps.insert(c.id.clone());
+        }
         let symbols_list: Vec<String> = c
             .attributes
             .get("implementation")
@@ -388,33 +417,21 @@ pub fn compute_impact(
                     .collect()
             })
             .unwrap_or_default();
-        for f in &resolved_files {
-            let seg = component_for_path(f, &component_candidates(&comps));
-            if seg == c.name {
-                affected_comps.insert(c.id.clone());
-            }
+        if symbols_list
+            .iter()
+            .any(|s| affected_sym_names.contains(s.as_str()))
+        {
+            affected_comps.insert(c.id.clone());
         }
-        if !resolved_sym_ids.is_empty() {
-            // resolved name-set built once per component scan (not once per
-            // symbol): the inner entities_of_kind sweep was O(comps × syms).
-            let sym_names: HashSet<String> = all_symbols
-                .iter()
-                .filter(|e| resolved_sym_ids.contains(&e.id))
-                .map(|e| e.name.clone())
-                .collect();
-            for s in &symbols_list {
-                if sym_names.contains(s) {
-                    affected_comps.insert(c.id.clone());
-                    break;
-                }
-            }
-        }
-        let _ = paths;
     }
     // also via contains relationships
+    let affected_file_ids: HashSet<String> = affected_files
+        .iter()
+        .map(|f| scc_core::entity_id(&graph.repo_id, kinds::FILE, f))
+        .collect();
     for c in &comps {
         for r in view.out_pred(&c.id, scc_core::predicates::CONTAINS) {
-            if file_ids.contains(&r.object) {
+            if affected_file_ids.contains(&r.object) {
                 affected_comps.insert(c.id.clone());
             }
         }
@@ -423,7 +440,7 @@ pub fn compute_impact(
     imp.components = affected_comps.iter().cloned().collect();
 
     // flows containing affected components or their symbols
-    let mut affected_syms: HashSet<String> = HashSet::new();
+    let mut affected_syms: HashSet<String> = affected_symbol_ids;
     for cid in &affected_comps {
         for r in view.out_pred(cid, scc_core::predicates::CONTAINS) {
             // file ids, expand to symbols
@@ -432,7 +449,6 @@ pub fn compute_impact(
             }
         }
     }
-    affected_syms.extend(resolved_sym_ids.iter().cloned());
 
     // Flow matching by exact step identity — never substring. Steps carry
     // (actor, operation) over component/symbol ids; the old code ran a
@@ -442,17 +458,25 @@ pub fn compute_impact(
     // in total steps and terminates by construction — no time budget needed.
     let mut seen_flows: HashSet<&str> = HashSet::new();
     let all_flows = view.flows();
-    // affected files' ids + resolved symbol ids: the exact step vocabulary.
-    // (owned Strings — file_ids/affected_comps outlive this block.)
+    // affected files' ids + affected symbol ids/names: exact step vocabulary.
     let mut step_vocab: HashSet<&str> = HashSet::new();
-    for id in &file_ids {
+    for id in &affected_file_ids {
         step_vocab.insert(id.as_str());
     }
-    for sid in &resolved_sym_ids {
+    for sid in &affected_syms {
         step_vocab.insert(sid.as_str());
+        if let Some(e) = view.entity(sid) {
+            step_vocab.insert(e.name.as_str());
+        }
     }
     for cid in &affected_comps {
         step_vocab.insert(cid.as_str());
+        if let Some(c) = view.entity(cid) {
+            step_vocab.insert(c.name.as_str());
+        }
+    }
+    for f in &affected_files {
+        step_vocab.insert(f.as_str());
     }
     // requested file names too (steps sometimes name the path, not the id).
     for f in files {
@@ -643,7 +667,7 @@ pub fn diff_files(store: &Store, base: Option<&str>) -> Result<Vec<String>> {
         }
     }
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["diff", "--name-only", "--diff-filter=ACMRT"]);
+    cmd.args(["diff", "--name-only", "--diff-filter=ACDMRT"]);
     if let Some(b) = base {
         cmd.arg(format!("{b}...HEAD"));
     } else {
@@ -740,6 +764,221 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.impact.import-row-no-sibling-match verifies=REQ-SI-503JSBGP exercises=impl.impact-import-fallback
+    fn import_row_supplement_does_not_match_sibling_files() {
+        use scc_core::Entity;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("src/pkg")).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+        for path in ["src/util.py", "src/otherpkg.py", "src/pkg/__init__.py"] {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(&Entity::new(fid, kinds::FILE, path.to_string()), &[path.to_string()])
+                .unwrap();
+        }
+        // `import src` in a sibling file must not claim it imports src/util.py.
+        store
+            .insert_imports(
+                "src/otherpkg.py",
+                &[("src".into(), vec![("src".into(), "src".into())], 1, "module".into())],
+            )
+            .unwrap();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["src/util.py".to_string()], &[]).unwrap();
+        assert!(
+            !imp.importers.iter().any(|i| i.file == "src/otherpkg.py"),
+            "module import must not match every sibling under the package: {imp:?}"
+        );
+
+        // A package import still matches the package's __init__.py entry.
+        store
+            .insert_imports(
+                "src/otherpkg.py",
+                &[("src.pkg".into(), vec![("src".into(), "src".into())], 2, "module".into())],
+            )
+            .unwrap();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["src/pkg/__init__.py".to_string()], &[]).unwrap();
+        assert!(
+            imp.importers.iter().any(|i| i.file == "src/otherpkg.py"),
+            "package entry should match: {imp:?}"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.impact.transitive-closure-affects verifies=REQ-SCC-IR exercises=impl.scc.impact.importers
+    fn transitive_importers_feed_components_flows_contracts_tests_and_risk() {
+        use scc_core::{component_id, Entity, Flow, FlowKind, FlowStep, Provenance, Relationship};
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repository().id.clone();
+
+        for (path, sym) in [
+            ("lib.py", "core"),
+            ("mid.py", "mid"),
+            ("route.py", "handler"),
+        ] {
+            let fid = scc_core::entity_id(&repo, kinds::FILE, path);
+            store
+                .insert_entity(&Entity::new(fid, kinds::FILE, path.to_string()), &[path.to_string()])
+                .unwrap();
+            let sid = scc_core::symbol_id(&repo, path, sym);
+            let mut se = Entity::new(sid, kinds::SYMBOL, sym);
+            se.attr("file", serde_json::json!(path));
+            store.insert_entity(&se, &[path.to_string()]).unwrap();
+        }
+        let file_id = |p: &str| scc_core::entity_id(&repo, kinds::FILE, p);
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "imp-mid",
+                    file_id("mid.py"),
+                    scc_core::predicates::IMPORTS,
+                    file_id("lib.py"),
+                    Provenance::Extracted,
+                ),
+                "mid.py",
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "imp-route",
+                    file_id("route.py"),
+                    scc_core::predicates::IMPORTS,
+                    file_id("mid.py"),
+                    Provenance::Extracted,
+                ),
+                "route.py",
+            )
+            .unwrap();
+
+        let comp = |name: &str, path: &str, sym: &str| {
+            let mut c = Entity::new(component_id(&repo, name), kinds::COMPONENT, name);
+            c.attr(
+                "implementation",
+                serde_json::json!({ "paths": [path], "symbols": [sym] }),
+            );
+            c
+        };
+        let core = comp("core", "lib.py", "core");
+        let shared = comp("shared", "mid.py", "mid");
+        let api = comp("api", "route.py", "handler");
+        store
+            .replace_components(&[core.clone(), shared.clone(), api.clone()])
+            .unwrap();
+
+        let handler = scc_core::symbol_id(&repo, "route.py", "handler");
+        let route = scc_core::entity_id(&repo, kinds::ROUTE, "GET /x");
+        store
+            .insert_entity(
+                &Entity::new(route.clone(), kinds::ROUTE, "GET /x"),
+                &["route.py".to_string()],
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "handles-x",
+                    handler.clone(),
+                    scc_core::predicates::HANDLES,
+                    route.clone(),
+                    Provenance::Extracted,
+                ),
+                "route.py",
+            )
+            .unwrap();
+        let test = scc_core::entity_id(&repo, kinds::TEST, "route.py/test_handler");
+        store
+            .insert_entity(
+                &Entity::new(test.clone(), kinds::TEST, "test_handler"),
+                &["route.py".to_string()],
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "tested-x",
+                    handler.clone(),
+                    scc_core::predicates::TESTED_BY,
+                    test.clone(),
+                    Provenance::Extracted,
+                ),
+                "route.py",
+            )
+            .unwrap();
+        let flow_id = scc_core::entity_id(&repo, kinds::FLOW, "get-/x");
+        store
+            .replace_flows(&[Flow {
+                id: flow_id.clone(),
+                kind: FlowKind::Sequence,
+                name: "get-/x".into(),
+                trigger: Some("GET /x".into()),
+                steps: vec![FlowStep {
+                    id: "step:1".into(),
+                    order: 1,
+                    actor: api.id.clone(),
+                    operation: "handler".into(),
+                    condition: None,
+                    r#async: None,
+                    timeout_ms: None,
+                    retry_policy: None,
+                    failure_outcome: None,
+                    provenance: Some(Provenance::Extracted),
+                    evidence: Vec::new(),
+                }],
+                attributes: Default::default(),
+            }])
+            .unwrap();
+
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let imp = compute_impact(&v, &store, &["lib.py".to_string()], &[]).unwrap();
+
+        assert!(imp.importers.iter().any(|i| i.file == "mid.py" && i.depth == 1), "{imp:?}");
+        assert!(imp.importers.iter().any(|i| i.file == "route.py" && i.depth == 2), "{imp:?}");
+        for id in [&core.id, &shared.id, &api.id] {
+            assert!(imp.components.contains(id), "missing component {id}: {imp:?}");
+        }
+        assert!(imp.flows.contains(&flow_id), "flow not affected: {imp:?}");
+        assert!(imp.contracts.contains(&route), "contract not affected: {imp:?}");
+        assert!(imp.tests.contains(&test), "test not affected: {imp:?}");
+        assert_eq!(imp.risk, "high", "{imp:?}");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.impact.unknown-symbol-refused verifies=REQ-SI-503JSBGP exercises=impl.scc.impact
+    fn unknown_symbol_fails_closed_and_partial_symbol_is_noted() {
+        let (_dir, store) = fixture_two_file_call();
+        let g = crate::RealityGraph::load(&store).unwrap();
+        let v = TrustedGraphView::new(&g, &store, &[], crate::TrustPolicy::default());
+        let err = compute_impact(&v, &store, &[], &["ghost_symbol".into()])
+            .expect_err("unknown symbol-only query must not fabricate a low-risk report");
+        assert!(err.to_string().contains("refusing to fabricate"), "{err}");
+        assert!(err.to_string().contains("ghost_symbol"), "{err}");
+
+        let imp = compute_impact(
+            &v,
+            &store,
+            &["a.go".to_string()],
+            &["ghost_symbol".into()],
+        )
+        .unwrap();
+        assert!(
+            imp.notes
+                .iter()
+                .any(|n| n.contains("unknown symbol 'ghost_symbol'")),
+            "partial unknown symbol should be disclosed: {imp:?}"
+        );
+    }
+
+    #[test]
     // trace:exempt reason=internal-detail
     fn empty_impact() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -831,5 +1070,36 @@ mod tests {
         assert!(err.to_string().contains("unknown revision 'nope'"), "{err}");
         let files = diff_files(&store, Some("HEAD")).unwrap();
         assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn diff_files_includes_deleted_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "SCC Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("gone.py"), "a = 1\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        std::fs::remove_file(root.join("gone.py")).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let files = diff_files(&store, None).unwrap();
+        assert!(files.iter().any(|f| f == "gone.py"), "deleted file dropped: {files:?}");
     }
 }
