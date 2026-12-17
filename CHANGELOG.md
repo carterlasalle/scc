@@ -74,6 +74,13 @@ noise-model fixes — no new features.
   upgrading an existing index forces one re-extraction so old label-keyed
   stores do not survive. The call-site variable stays the entity label;
   legacy/plugin extractors fall back to path + enclosing scope + label.
+- **Crash and memory hardening (#63).** SCIP ranges parse line/character
+  intervals instead of subtracting line from column; diagram/map/pack labels
+  truncate at UTF-8 character boundaries; single-file declared component
+  paths no longer slice out of bounds; scan checks file metadata size before
+  reading; LSP/Context7 cap `Content-Length` bodies; TraceLayer parses
+  escaped multibyte chars; and clustering stores sparse active-pair weights
+  instead of five dense `n x n` matrices.
 - **Impact closure, config authority, boundaries, and flow CFG (#64).**
   `impact_context` now feeds the transitive importer/caller closure into
   affected components, flows, contracts, invariants, tests, and risk; fails

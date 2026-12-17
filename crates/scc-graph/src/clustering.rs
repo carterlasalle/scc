@@ -128,6 +128,7 @@ pub struct ClusterComponent {
 
 /// The structural output of the clusterer: what `compile_components` turns
 /// into component entities. All maps are name/order aligned and sorted.
+// trace:exempt reason=internal-detail
 pub struct ClusteringResult {
     /// Clusters sorted by name (the order component entities are built in).
     pub clusters: Vec<ClusterComponent>,
@@ -143,11 +144,187 @@ pub struct ClusteringResult {
     pub parent_per_comp: BTreeMap<String, String>,
     /// Cross-component weight sums (aligned with `clusters`) for the
     /// pass-2 service merge.
-    pub component_weights: Vec<Vec<i32>>,
+    pub component_weights: SymmetricWeights,
     /// Cross-component deployment-unit constraint (aligned with
     /// `clusters`): true when both sides sit in DIFFERENT deployment
     /// units (such pairs merge only at weight > SERVICE_THRESHOLD).
-    pub cross_unit: Vec<Vec<bool>>,
+    pub cross_unit: CrossUnits,
+}
+
+/// Symmetric integer edge weights stored sparsely until a dense upper
+/// triangle is cheaper. Keeps the clusterer O(edges) for sparse graphs and
+/// caps dense storage at half a matrix instead of several full `n x n`
+/// matrices.
+#[derive(Debug, Clone)]
+// trace:exempt reason=internal-detail
+pub struct SymmetricWeights {
+    n: usize,
+    max_weight: i32,
+    storage: WeightStorage,
+}
+
+#[derive(Debug, Clone)]
+// trace:exempt reason=internal-detail
+enum WeightStorage {
+    Sparse(HashMap<(usize, usize), i32>),
+    Dense(Vec<i32>),
+}
+
+// trace:exempt reason=internal-detail
+impl SymmetricWeights {
+    // trace:exempt reason=internal-detail
+    pub fn new(n: usize) -> Self {
+        SymmetricWeights {
+            n,
+            max_weight: 0,
+            storage: WeightStorage::Sparse(HashMap::new()),
+        }
+    }
+
+    // trace:exempt reason=internal-detail
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    // trace:exempt reason=internal-detail
+    pub fn get(&self, i: usize, j: usize) -> i32 {
+        if i == j || i >= self.n || j >= self.n {
+            return 0;
+        }
+        let (i, j) = if i < j { (i, j) } else { (j, i) };
+        match &self.storage {
+            WeightStorage::Sparse(map) => map.get(&(i, j)).copied().unwrap_or(0),
+            WeightStorage::Dense(data) => data[self.tri_index(i, j)],
+        }
+    }
+
+    // trace:exempt reason=internal-detail
+    fn tri_index(&self, i: usize, j: usize) -> usize {
+        debug_assert!(i < j && j < self.n);
+        i * (2 * self.n - i - 1) / 2 + (j - i - 1)
+    }
+
+    // trace:exempt reason=internal-detail
+    fn add(&mut self, i: usize, j: usize, delta: i32) {
+        if i == j || i >= self.n || j >= self.n || delta == 0 {
+            return;
+        }
+        let (i, j) = if i < j { (i, j) } else { (j, i) };
+        let new_value = match &mut self.storage {
+            WeightStorage::Sparse(map) => {
+                let entry = map.entry((i, j)).or_insert(0);
+                *entry += delta;
+                *entry
+            }
+            WeightStorage::Dense(data) => {
+                let idx = i * (2 * self.n - i - 1) / 2 + (j - i - 1);
+                data[idx] += delta;
+                data[idx]
+            }
+        };
+        if new_value > self.max_weight {
+            self.max_weight = new_value;
+        }
+    }
+
+    // trace:exempt reason=internal-detail
+    fn max_weight(&self) -> i32 {
+        self.max_weight
+    }
+
+    /// Materialize the dense upper triangle when a group is about to touch
+    /// enough pairs that the sparse map would cost more than the triangle.
+    // trace:exempt reason=internal-detail
+    fn ensure_pairs_capacity(&mut self, additional_pairs: usize) {
+        let tri = self.n.saturating_mul(self.n.saturating_sub(1)) / 2;
+        let dense_threshold = (tri / 16).max(1024);
+        let should_convert = match &self.storage {
+            WeightStorage::Sparse(map) => {
+                map.len().saturating_add(additional_pairs) > dense_threshold
+            }
+            WeightStorage::Dense(_) => false,
+        };
+        if !should_convert {
+            return;
+        }
+        let old = std::mem::replace(
+            &mut self.storage,
+            WeightStorage::Sparse(HashMap::new()),
+        );
+        let WeightStorage::Sparse(map) = old else {
+            return;
+        };
+        let mut data = vec![0i32; tri];
+        for (&(i, j), &v) in map.iter() {
+            data[i * (2 * self.n - i - 1) / 2 + (j - i - 1)] = v;
+        }
+        self.storage = WeightStorage::Dense(data);
+    }
+
+    // trace:exempt reason=internal-detail
+    fn for_each_nonzero(&self, f: &mut dyn FnMut(usize, usize, i32)) {
+        match &self.storage {
+            WeightStorage::Sparse(map) => {
+                for (&(i, j), &v) in map.iter() {
+                    if v != 0 {
+                        f(i, j, v);
+                    }
+                }
+            }
+            WeightStorage::Dense(data) => {
+                let mut idx = 0;
+                for i in 0..self.n {
+                    for j in (i + 1)..self.n {
+                        let v = data[idx];
+                        idx += 1;
+                        if v != 0 {
+                            f(i, j, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // trace:exempt reason=internal-detail
+    fn edge_count_upper_bound(&self) -> usize {
+        match &self.storage {
+            WeightStorage::Sparse(map) => map.len(),
+            WeightStorage::Dense(data) => data.len(),
+        }
+    }
+}
+
+/// Per-component deployment-unit memberships with an exact on-demand
+/// `is_cross` predicate. Avoids an `m x m` boolean matrix while preserving
+/// the region-level cross-unit semantics (cross iff both sides have a
+/// deployment unit and at least one member pair differs).
+#[derive(Debug, Clone, Default)]
+// trace:exempt reason=internal-detail
+pub struct CrossUnits {
+    units: Vec<Vec<usize>>,
+}
+
+// trace:exempt reason=internal-detail
+impl CrossUnits {
+    // trace:exempt reason=internal-detail
+    fn new(units: Vec<Vec<usize>>) -> Self {
+        CrossUnits { units }
+    }
+
+    // trace:exempt reason=internal-detail
+    pub fn is_cross(&self, i: usize, j: usize) -> bool {
+        if i == j {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.units.get(i), self.units.get(j)) else {
+            return false;
+        };
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        a.len() != 1 || b.iter().any(|&u| u != a[0])
+    }
 }
 
 /// Build the region hierarchy from the path candidates:
@@ -233,8 +410,9 @@ pub fn build_regions(
             let mut subs: BTreeSet<String> = BTreeSet::new();
             let mut direct: Vec<String> = Vec::new();
             for f in graph.entities_of_kind(kinds::FILE) {
-                if f.name == *dir || f.name.starts_with(&prefix) {
-                    let rest = &f.name[dir.len() + 1..];
+                if f.name == *dir {
+                    direct.push(f.name.clone());
+                } else if let Some(rest) = f.name.strip_prefix(&prefix) {
                     if let Some(slash) = rest.find('/') {
                         subs.insert(format!("{dir}/{}", &rest[..slash]));
                     } else {
@@ -311,8 +489,9 @@ pub fn build_regions(
         let mut direct = false;
         let mut subs: BTreeSet<String> = BTreeSet::new();
         for f in graph.entities_of_kind(kinds::FILE) {
-            if f.name == *dir || f.name.starts_with(&prefix) {
-                let rest = &f.name[dir.len() + 1..];
+            if f.name == *dir {
+                direct = true;
+            } else if let Some(rest) = f.name.strip_prefix(&prefix) {
                 if let Some(slash) = rest.find('/') {
                     subs.insert(format!("{dir}/{}", &rest[..slash]));
                 } else {
@@ -395,7 +574,7 @@ pub fn cluster_components(
         .enumerate()
         .map(|(i, r)| (r.name.as_str(), i))
         .collect();
-    let mut w: Vec<Vec<i32>> = vec![vec![0i32; n]; n];
+    let mut w = SymmetricWeights::new(n);
 
     // ---- symbol -> region ----
     let mut symbol_region: HashMap<String, usize> = HashMap::new();
@@ -466,8 +645,7 @@ pub fn cluster_components(
         for r in graph.out_pred(sym, scc_core::predicates::CALLS) {
             if let Some(&rb) = symbol_region.get(&r.object) {
                 if ra != &rb {
-                    w[*ra][rb] += W_CALL;
-                    w[rb][*ra] += W_CALL;
+                    w.add(*ra, rb, W_CALL);
                 }
             }
         }
@@ -576,8 +754,7 @@ pub fn cluster_components(
         }
     }
     for (ia, ib) in flow_pairs {
-        w[ia][ib] += W_FLOW;
-        w[ib][ia] += W_FLOW;
+        w.add(ia, ib, W_FLOW);
     }
 
     // ---- signal (f): event ownership (+3, same topic) ----
@@ -646,8 +823,7 @@ pub fn cluster_components(
     }
     for ((x, y), count) in cc {
         let weight = count.min(COCHANGE_CAP);
-        w[x][y] += weight;
-        w[y][x] += weight;
+        w.add(x, y, weight);
     }
 
     // ---- signal (i): deployment boundary containment (+5) ----
@@ -778,32 +954,38 @@ pub fn cluster_components(
         }
         is_prod_region[ri] = has_prod;
     }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if is_prod_region[i] != is_prod_region[j] {
-                w[i][j] = 0;
-                w[j][i] = 0;
-            }
-        }
-    }
-
     // ---- cross-unit constraint: pairs in DIFFERENT deployment units may
-    // only merge at weight > SERVICE_THRESHOLD ----
-    let mut cross_unit: Vec<Vec<bool>> = vec![vec![false; n]; n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if let (Some(a), Some(b)) = (&parent_per_region[i], &parent_per_region[j]) {
-                if a != b {
-                    cross_unit[i][j] = true;
-                    cross_unit[j][i] = true;
-                }
-            }
+    // only merge at weight > SERVICE_THRESHOLD. Derived on demand from
+    // compact unit ids instead of a dense n x n boolean matrix. ----
+    let mut unit_names: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut unit_ids: Vec<Option<usize>> = vec![None; n];
+    for (i, du) in parent_per_region.iter().enumerate() {
+        if let Some(name) = du {
+            let next = unit_names.len();
+            let id = *unit_names.entry(name.as_str()).or_insert(next);
+            unit_ids[i] = Some(id);
         }
     }
+    let cross_unit = |i: usize, j: usize| -> bool {
+        matches!((unit_ids[i], unit_ids[j]), (Some(a), Some(b)) if a != b)
+    };
 
     // ---- pass 1: greedy merge at MERGE_THRESHOLD (max-linkage) ----
+    // Production/test and cross-unit zeroing are applied through views so
+    // no full n x n mask or weight matrix is materialized.
+    let masked = MaskedWeights {
+        inner: &w,
+        is_prod: &is_prod_region,
+    };
     let mut dsu = Dsu::new(n);
-    greedy_merge(&mut dsu, &w, n, MERGE_THRESHOLD, &cross_unit);
+    agglomerate(
+        &mut dsu,
+        &masked,
+        n,
+        MERGE_THRESHOLD,
+        cross_unit,
+        Linkage::Max,
+    );
     let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
         clusters.entry(dsu.find(i)).or_default().push(i);
@@ -976,33 +1158,34 @@ pub fn cluster_components(
 
     // ---- pass-2 weights: sum-linkage over the component clusters ----
     let m = comps.len();
-    let mut component_weights: Vec<Vec<i32>> = vec![vec![0i32; m]; m];
-    let mut cunit: Vec<Vec<bool>> = vec![vec![false; m]; m];
-    for (i, ci) in comps.iter().enumerate() {
-        for (j, cj) in comps.iter().enumerate() {
-            if i == j {
-                continue;
+    let mut region_comp: Vec<Option<usize>> = vec![None; n];
+    for (ci, c) in comps.iter().enumerate() {
+        for &ri in &c.member_regions {
+            if ri < n {
+                region_comp[ri] = Some(ci);
             }
-            let mut sum = 0;
-            for &ra in &ci.member_regions {
-                for &rb in &cj.member_regions {
-                    sum += w[ra][rb];
-                }
-            }
-            component_weights[i][j] = sum;
         }
     }
-    for (i, ci) in comps.iter().enumerate() {
-        for (j, cj) in comps.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let cross = ci.member_regions.iter().any(|&ra| {
-                cj.member_regions.iter().any(|&rb| cross_unit[ra][rb])
-            });
-            cunit[i][j] = cross;
+    let mut component_weights = SymmetricWeights::new(m);
+    component_weights.ensure_pairs_capacity(w.edge_count_upper_bound());
+    masked.for_each_edge(&mut |ra, rb, weight| {
+        let Some(ci) = region_comp[ra] else { return };
+        let Some(cj) = region_comp[rb] else { return };
+        if ci != cj {
+            component_weights.add(ci, cj, weight);
         }
+    });
+    let mut comp_units: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (ci, c) in comps.iter().enumerate() {
+        for &ri in &c.member_regions {
+            if let Some(unit) = unit_ids.get(ri).copied().flatten() {
+                comp_units[ci].push(unit);
+            }
+        }
+        comp_units[ci].sort_unstable();
+        comp_units[ci].dedup();
     }
+    let cunit = CrossUnits::new(comp_units);
 
     Ok(ClusteringResult {
         clusters: comps,
@@ -1144,14 +1327,16 @@ fn cluster_name(regions: &[ComponentCandidate], members: &[usize]) -> String {
 }
 
 /// Add `weight` to every pair inside `set` (deterministic: sorted names).
-fn add_pair_weight(w: &mut [Vec<i32>], idx: &HashMap<&str, usize>, set: &BTreeSet<String>, weight: i32) {
+// trace:exempt reason=internal-detail
+fn add_pair_weight(w: &mut SymmetricWeights, idx: &HashMap<&str, usize>, set: &BTreeSet<String>, weight: i32) {
     let cs: Vec<&String> = set.iter().collect();
+    let pairs = cs.len().saturating_mul(cs.len().saturating_sub(1)) / 2;
+    w.ensure_pairs_capacity(pairs);
     for (k, a) in cs.iter().enumerate() {
         let Some(&ia) = idx.get(a.as_str()) else { continue };
         for b in cs.iter().skip(k + 1) {
             let Some(&ib) = idx.get(b.as_str()) else { continue };
-            w[ia][ib] += weight;
-            w[ib][ia] += weight;
+            w.add(ia, ib, weight);
         }
     }
 }
@@ -1255,57 +1440,202 @@ impl Ord for Candidate {
     }
 }
 
+/// Read-only view over symmetric integer weights used by the clusterer.
+// trace:exempt reason=internal-detail
+trait WeightView {
+    fn get(&self, i: usize, j: usize) -> i32;
+    fn max_edge_weight(&self) -> i32;
+    fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32));
+}
+
+// trace:exempt reason=internal-detail
+impl WeightView for SymmetricWeights {
+    // trace:exempt reason=internal-detail
+    fn get(&self, i: usize, j: usize) -> i32 {
+        SymmetricWeights::get(self, i, j)
+    }
+
+    // trace:exempt reason=internal-detail
+    fn max_edge_weight(&self) -> i32 {
+        self.max_weight()
+    }
+
+    // trace:exempt reason=internal-detail
+    fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
+        self.for_each_nonzero(f);
+    }
+}
+
+/// Region weights with production/test cross pairs masked to zero (the hard
+/// split) without materializing a copy or an n x n mask.
+// trace:exempt reason=internal-detail
+struct MaskedWeights<'a> {
+    inner: &'a SymmetricWeights,
+    is_prod: &'a [bool],
+}
+
+// trace:exempt reason=internal-detail
+impl WeightView for MaskedWeights<'_> {
+    // trace:exempt reason=internal-detail
+    fn get(&self, i: usize, j: usize) -> i32 {
+        if self.is_prod.get(i) != self.is_prod.get(j) {
+            0
+        } else {
+            self.inner.get(i, j)
+        }
+    }
+
+    // trace:exempt reason=internal-detail
+    fn max_edge_weight(&self) -> i32 {
+        self.inner.max_weight()
+    }
+
+    // trace:exempt reason=internal-detail
+    fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
+        self.inner.for_each_nonzero(&mut |i, j, weight| {
+            if self.is_prod.get(i) == self.is_prod.get(j) {
+                f(i, j, weight);
+            }
+        });
+    }
+}
+
+/// Dense matrix adapter kept for the equivalence tests' randomized oracle.
+#[cfg(test)]
+// trace:exempt reason=internal-detail
+struct DenseMatrixView<'a> {
+    w: &'a [Vec<i32>],
+}
+
+#[cfg(test)]
+// trace:exempt reason=internal-detail
+impl WeightView for DenseMatrixView<'_> {
+    // trace:exempt reason=internal-detail
+    fn get(&self, i: usize, j: usize) -> i32 {
+        self.w
+            .get(i)
+            .and_then(|row| row.get(j))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    // trace:exempt reason=internal-detail
+    fn max_edge_weight(&self) -> i32 {
+        let mut max = 0;
+        for i in 0..self.w.len() {
+            for j in (i + 1)..self.w.len() {
+                max = max.max(self.get(i, j));
+            }
+        }
+        max
+    }
+
+    // trace:exempt reason=internal-detail
+    fn for_each_edge(&self, f: &mut dyn FnMut(usize, usize, i32)) {
+        for i in 0..self.w.len() {
+            for j in (i + 1)..self.w.len() {
+                let v = self.get(i, j);
+                if v != 0 {
+                    f(i, j, v);
+                }
+            }
+        }
+    }
+}
+
+/// Active cluster-pair aggregate. `max` drives Max-linkage ordering, `sum`
+/// accumulates total cross-pair weight for both acceptance and Sum-linkage.
+#[derive(Clone, Copy)]
+// trace:exempt reason=internal-detail
+struct Agg {
+    max: i32,
+    sum: i64,
+}
+
+// trace:exempt reason=internal-detail
+fn cluster_cell_sum(
+    members_a: &[usize],
+    members_b: &[usize],
+    cell: &dyn Fn(usize, usize) -> i32,
+) -> i64 {
+    let mut sum = 0i64;
+    for &i in members_a {
+        for &j in members_b {
+            sum += cell(i, j) as i64;
+        }
+    }
+    sum
+}
+
 /// Agglomerative merge over cluster-level aggregates.
 ///
-/// The predecessor recomputed the linkage from the full `n x n` matrix for
-/// every candidate pair on every iteration — `O(n)` merges x `O(n^2)` pairs
-/// x `O(n^2)` matrix scan, i.e. `O(n^5)`, which fell off a cliff past a few
-/// hundred regions. Here every cluster pair keeps its `(max, sum, count)`
-/// aggregate; a merge folds the two children's aggregates into the surviving
-/// cluster in `O(n)`, and viable candidates live in a deterministic max-heap.
-/// The pass is `O(n^2 log n)` worst case and reproduces the predecessor's
-/// selection, acceptance and tie-break exactly (see the equivalence tests).
+/// Active cluster-pair aggregates live in sparse adjacency maps keyed by the
+/// current DSU roots; zero edges and sub-threshold Max-linkage pairs are
+/// never materialized. A merge folds the two children's active neighbours in
+/// `O(degree(a) + degree(b))`, and viable candidates live in a deterministic
+/// max-heap. This reproduces the predecessor's selection, acceptance and
+/// tie-break exactly (see the equivalence tests) while keeping memory
+/// O(active pairs + n) instead of five dense `n x n` matrices.
 ///
 /// Stale heap entries are skipped on pop: an entry is live only while both
 /// its clusters are still roots and its stored key still equals the current
 /// aggregate. Merge monotonicity (a pair's max/sum never shrink) guarantees
 /// the highest live key is the true best candidate.
-fn agglomerate(
+// trace:exempt reason=internal-detail
+fn agglomerate<W: WeightView, C: Fn(usize, usize) -> bool>(
     dsu: &mut Dsu,
-    w: &[Vec<i32>],
+    weights: &W,
     n: usize,
     threshold: i32,
-    cross_unit: &[Vec<bool>],
+    cross_unit: C,
     linkage: Linkage,
 ) {
     if n == 0 {
         return;
     }
-    // Per-cluster-pair aggregates for the current DSU partition, indexed by
-    // cluster root; non-root rows are zeroed when their cluster merges.
-    let mut max_w = vec![vec![0i32; n]; n];
-    let mut sum_w = vec![vec![0i64; n]; n];
-    let mut count_w = vec![vec![0i64; n]; n];
+    if weights.max_edge_weight() < threshold {
+        return;
+    }
+    let cell = |i: usize, j: usize| -> i32 {
+        let w = weights.get(i, j);
+        if cross_unit(i, j) && w <= SERVICE_THRESHOLD {
+            0
+        } else {
+            w
+        }
+    };
+    let mut adj: Vec<HashMap<usize, Agg>> = vec![HashMap::new(); n];
+    // Number of atomic nodes in each cluster; cross pair count is the
+    // product of cluster sizes, so no count matrix is needed.
+    let mut sizes: Vec<usize> = vec![1; n];
+    // Member nodes per cluster root for lazy sum recovery when a merged
+    // cluster gains an active neighbour whose other side was inactive.
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     // Smallest member of each cluster — the canonical-pair tie-break key.
     let mut min_member: Vec<usize> = (0..n).collect();
     let mut heap: BinaryHeap<Candidate> = BinaryHeap::new();
 
-    for i in 0..n {
-        for j in (i + 1)..n {
-            // Cross-unit pairs only count above SERVICE_THRESHOLD.
-            let cell = if cross_unit[i][j] && w[i][j] <= SERVICE_THRESHOLD {
-                0
-            } else {
-                w[i][j]
-            };
-            max_w[i][j] = cell;
-            max_w[j][i] = cell;
-            sum_w[i][j] = cell as i64;
-            sum_w[j][i] = cell as i64;
-            count_w[i][j] = 1;
-            count_w[j][i] = 1;
-            let key = linkage_key(linkage, cell, cell as i64);
-            if key >= threshold as i64 {
+    weights.for_each_edge(&mut |i, j, w| {
+        let cell_value = if cross_unit(i, j) && w <= SERVICE_THRESHOLD {
+            0
+        } else {
+            w
+        };
+        if cell_value == 0 {
+            return;
+        }
+        match linkage {
+            Linkage::Max => {
+                if cell_value < threshold {
+                    return;
+                }
+                let agg = Agg {
+                    max: cell_value,
+                    sum: cell_value as i64,
+                };
+                adj[i].insert(j, agg);
+                adj[j].insert(i, agg);
+                let key = linkage_key(linkage, agg.max, agg.sum);
                 heap.push(Candidate {
                     weight: key,
                     a: i,
@@ -1314,8 +1644,26 @@ fn agglomerate(
                     rep_b: j,
                 });
             }
+            Linkage::Sum => {
+                let agg = Agg {
+                    max: 0,
+                    sum: cell_value as i64,
+                };
+                adj[i].insert(j, agg);
+                adj[j].insert(i, agg);
+                let key = linkage_key(linkage, agg.max, agg.sum);
+                if key >= threshold as i64 {
+                    heap.push(Candidate {
+                        weight: key,
+                        a: i,
+                        b: j,
+                        rep_a: i,
+                        rep_b: j,
+                    });
+                }
+            }
         }
-    }
+    });
 
     while let Some(c) = heap.pop() {
         let (a, b) = (c.a, c.b);
@@ -1323,39 +1671,87 @@ fn agglomerate(
         if a == b || dsu.find(a) != a || dsu.find(b) != b {
             continue;
         }
-        let (wmax, wsum, wcnt) = (max_w[a][b], sum_w[a][b], count_w[a][b]);
+        let Some(&agg) = adj[a].get(&b) else {
+            continue;
+        };
         // Drop entries whose aggregate moved on (a new entry was pushed).
-        if linkage_key(linkage, wmax, wsum) != c.weight {
+        if linkage_key(linkage, agg.max, agg.sum) != c.weight {
             continue;
         }
         if c.weight < threshold as i64 {
             break;
         }
-        if !accepted(linkage, wmax, wsum, wcnt) {
+        let count = (sizes[a] as i64).saturating_mul(sizes[b] as i64);
+        if !accepted(linkage, agg.max, agg.sum, count) {
             continue;
         }
+
+        // Compute updated aggregates for the union's neighbours before
+        // mutating members/sizes so missing-side sums use intact member lists.
+        let mut neighbors: Vec<usize> = adj[a]
+            .keys()
+            .chain(adj[b].keys())
+            .copied()
+            .filter(|&o| o != a && o != b && dsu.find(o) == o)
+            .collect();
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        let mut updates: Vec<(usize, Agg)> = Vec::with_capacity(neighbors.len());
+        for &other in &neighbors {
+            let new_agg = match linkage {
+                Linkage::Max => {
+                    let max_a = adj[a].get(&other).map_or(0, |g| g.max);
+                    let max_b = adj[b].get(&other).map_or(0, |g| g.max);
+                    let new_max = max_a.max(max_b);
+                    if new_max < threshold {
+                        continue;
+                    }
+                    let sum_a = match adj[a].get(&other) {
+                        Some(g) => g.sum,
+                        None => cluster_cell_sum(&members[a], &members[other], &cell),
+                    };
+                    let sum_b = match adj[b].get(&other) {
+                        Some(g) => g.sum,
+                        None => cluster_cell_sum(&members[b], &members[other], &cell),
+                    };
+                    Agg {
+                        max: new_max,
+                        sum: sum_a + sum_b,
+                    }
+                }
+                Linkage::Sum => {
+                    let sum_a = adj[a].get(&other).map_or(0, |g| g.sum);
+                    let sum_b = adj[b].get(&other).map_or(0, |g| g.sum);
+                    let new_sum = sum_a + sum_b;
+                    if new_sum == 0 {
+                        continue;
+                    }
+                    Agg {
+                        max: 0,
+                        sum: new_sum,
+                    }
+                }
+            };
+            updates.push((other, new_agg));
+        }
+
         dsu.union(a, b); // both arguments are roots, so `a` becomes the root
         min_member[a] = min_member[a].min(min_member[b]);
-        for other in 0..n {
-            if other == a || other == b || dsu.find(other) != other {
-                continue;
+        sizes[a] += sizes[b];
+        let b_members = std::mem::take(&mut members[b]);
+        members[a].extend(b_members);
+        adj[a].clear();
+        adj[b].clear();
+        for &other in &neighbors {
+            if let Some(map) = adj.get_mut(other) {
+                map.remove(&a);
+                map.remove(&b);
             }
-            let nmax = max_w[a][other].max(max_w[b][other]);
-            let nsum = sum_w[a][other] + sum_w[b][other];
-            let ncnt = count_w[a][other] + count_w[b][other];
-            max_w[a][other] = nmax;
-            max_w[other][a] = nmax;
-            sum_w[a][other] = nsum;
-            sum_w[other][a] = nsum;
-            count_w[a][other] = ncnt;
-            count_w[other][a] = ncnt;
-            max_w[b][other] = 0;
-            max_w[other][b] = 0;
-            sum_w[b][other] = 0;
-            sum_w[other][b] = 0;
-            count_w[b][other] = 0;
-            count_w[other][b] = 0;
-            let key = linkage_key(linkage, nmax, nsum);
+        }
+        for (other, new_agg) in updates {
+            adj[a].insert(other, new_agg);
+            adj[other].insert(a, new_agg);
+            let key = linkage_key(linkage, new_agg.max, new_agg.sum);
             if key >= threshold as i64 {
                 heap.push(Candidate {
                     weight: key,
@@ -1375,8 +1771,17 @@ fn agglomerate(
 /// least [`COHESION_FRACTION`] of the max edge, OR the edge is
 /// absolute-strong (>= [`SERVICE_THRESHOLD`]). Deterministic: on weight ties
 /// the smallest canonical region pair wins.
+#[cfg(test)]
+// trace:exempt reason=unit-test
 fn greedy_merge(dsu: &mut Dsu, w: &[Vec<i32>], n: usize, threshold: i32, cross_unit: &[Vec<bool>]) {
-    agglomerate(dsu, w, n, threshold, cross_unit, Linkage::Max);
+    let view = DenseMatrixView { w };
+    agglomerate(dsu, &view, n, threshold, |i, j| {
+        cross_unit
+            .get(i)
+            .and_then(|row| row.get(j))
+            .copied()
+            .unwrap_or(false)
+    }, Linkage::Max);
 }
 
 /// Pass-2 (service) merge: sum-linkage. Pass 1's max-linkage already absorbed
@@ -1384,6 +1789,8 @@ fn greedy_merge(dsu: &mut Dsu, w: &[Vec<i32>], n: usize, threshold: i32, cross_u
 /// SERVICE_THRESHOLD by *accumulated* cross evidence (e.g. four weak signals
 /// of 3 each) — the "merged again at >= 12" step. The cross-unit constraint
 /// still applies per region pair.
+#[cfg(test)]
+// trace:exempt reason=unit-test
 fn greedy_merge_sum(
     dsu: &mut Dsu,
     w: &[Vec<i32>],
@@ -1391,7 +1798,14 @@ fn greedy_merge_sum(
     threshold: i32,
     cross_unit: &[Vec<bool>],
 ) {
-    agglomerate(dsu, w, n, threshold, cross_unit, Linkage::Sum);
+    let view = DenseMatrixView { w };
+    agglomerate(dsu, &view, n, threshold, |i, j| {
+        cross_unit
+            .get(i)
+            .and_then(|row| row.get(j))
+            .copied()
+            .unwrap_or(false)
+    }, Linkage::Sum);
 }
 
 /// Relationship-id prefix for hierarchy CONTAINS edges (kept distinct from
@@ -1459,8 +1873,8 @@ fn service_fallback_name(members: &[usize], comps: &[scc_core::Entity]) -> Strin
 pub fn compile_services(
     store: &Store,
     comps: &[scc_core::Entity],
-    component_weights: &[Vec<i32>],
-    cross_unit: &[Vec<bool>],
+    component_weights: &SymmetricWeights,
+    cross_unit: &CrossUnits,
     parent_per_comp: &BTreeMap<String, String>,
 ) -> Result<()> {
     clear_hierarchy(store)?;
@@ -1469,7 +1883,14 @@ pub fn compile_services(
         return Ok(());
     }
     let mut dsu = Dsu::new(n);
-    greedy_merge_sum(&mut dsu, component_weights, n, SERVICE_THRESHOLD, cross_unit);
+    agglomerate(
+        &mut dsu,
+        component_weights,
+        n,
+        SERVICE_THRESHOLD,
+        |i, j| cross_unit.is_cross(i, j),
+        Linkage::Sum,
+    );
 
     let mut unions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..n {
@@ -1785,6 +2206,54 @@ mod tests {
     }
 
     #[test]
+    // trace:exempt reason=unit-test
+    fn symmetric_weights_dense_fallback_matches_sparse() {
+        let n = 80usize;
+        let mut sw = SymmetricWeights::new(n);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if (i + j) % 3 == 0 {
+                    sw.add(i, j, (i + j) as i32);
+                }
+            }
+        }
+        sw.ensure_pairs_capacity(n * n);
+        assert_eq!(sw.edge_count_upper_bound(), n * (n - 1) / 2);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let expected = if (i + j) % 3 == 0 { (i + j) as i32 } else { 0 };
+                assert_eq!(sw.get(i, j), expected, "{i},{j}");
+                assert_eq!(sw.get(j, i), expected, "{j},{i}");
+            }
+        }
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn single_file_component_paths_do_not_panic() {
+        let (store, _t) = store_for();
+        let _ = insert_file_with_symbols(&store, "src/main.rs", &["main"]);
+        let graph = RealityGraph::load(&store).unwrap();
+        let declared = vec![ComponentCandidate::new(
+            "app",
+            vec!["src/main.rs".to_string()],
+            crate::components::BOUNDARY_DECLARED,
+        )];
+        let regions = build_regions(&graph, &declared);
+        assert!(regions.iter().any(|r| r.name == "app"), "{regions:?}");
+        let code = vec![ComponentCandidate::new(
+            "src/main.rs",
+            vec!["src/main.rs".to_string()],
+            crate::components::BOUNDARY_CODE_REGION,
+        )];
+        let regions = build_regions(&graph, &code);
+        assert!(
+            regions.iter().any(|r| r.name == "src/main.rs"),
+            "{regions:?}"
+        );
+    }
+
+    #[test]
     fn cross_dir_regions_merge_on_call_and_state_weight() {
         // Two modules in DIFFERENT directories with a call (+2) and shared
         // store writes (+4) = 6 >= MERGE_THRESHOLD: one component spanning
@@ -1937,7 +2406,7 @@ mod tests {
                 e
             })
             .collect();
-        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        let mut w = SymmetricWeights::new(comps.len());
         for (a, b) in [
             (0, 1),
             (0, 2),
@@ -1945,10 +2414,9 @@ mod tests {
             (0, 4),
             (5, 6),
         ] {
-            w[a][b] = SERVICE_THRESHOLD;
-            w[b][a] = SERVICE_THRESHOLD;
+            w.add(a, b, SERVICE_THRESHOLD);
         }
-        let cross = vec![vec![false; comps.len()]; comps.len()];
+        let cross = CrossUnits::default();
         compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
 
         let services = store.entities_by_kind(kinds::SERVICE).unwrap();
@@ -1991,12 +2459,11 @@ mod tests {
                 e
             })
             .collect();
-        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        let mut w = SymmetricWeights::new(comps.len());
         for (a, b) in [(0, 1), (2, 3)] {
-            w[a][b] = SERVICE_THRESHOLD;
-            w[b][a] = SERVICE_THRESHOLD;
+            w.add(a, b, SERVICE_THRESHOLD);
         }
-        let cross = vec![vec![false; comps.len()]; comps.len()];
+        let cross = CrossUnits::default();
         compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
         let mut service_names: Vec<String> = store
             .entities_by_kind(kinds::SERVICE)
