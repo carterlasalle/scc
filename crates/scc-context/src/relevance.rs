@@ -309,12 +309,13 @@ fn attach_cochange_evidence(
     repo_root: &Path,
     limit: usize,
 ) {
-    let Ok(pairs) = scc_graph::cochange::cochange_pairs(
+    let Ok(history) = scc_graph::cochange::cochange_history(
         repo_root,
         scc_graph::cochange::COCHANGE_MIN_COMMITS,
     ) else {
         return;
     };
+    let pairs = &history.pairs;
     if pairs.is_empty() {
         return;
     }
@@ -329,7 +330,7 @@ fn attach_cochange_evidence(
         if out.len() >= limit {
             return;
         }
-        for pair in &pairs {
+        for pair in pairs {
             let partner = if pair.a == path {
                 Some(pair.b.as_str())
             } else if pair.b == path {

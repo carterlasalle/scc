@@ -228,17 +228,24 @@ fn import_block(
 
 /// Import a GitNexus-style export file. See module docs for the accepted
 /// shapes and the defensive error rules.
+// trace:v1 id=impl.scc-indexer-gitnexus.import-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_gitnexus(store: &Store, path: &Path) -> Result<GitnexusReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("gitnexus: cannot read {}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("gitnexus: invalid JSON in {}: {e}", path.display()))?;
+    import_gitnexus_text(store, &text, &path.to_string_lossy())
+}
+
+/// GitNexus import from already-read text; `source` is persisted as provenance.
+// trace:v1 id=impl.scc-indexer-gitnexus.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_gitnexus_text(store: &Store, text: &str, source: &str) -> Result<GitnexusReport, String> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("gitnexus: invalid JSON in {source}: {e}"))?;
     let root = root
         .as_object()
         .ok_or("gitnexus: top-level JSON must be an object")?;
 
     let version = root.get("version").and_then(Value::as_str);
-    let source = path.to_string_lossy().to_string();
+    let source = source.to_string();
     let mut report = GitnexusReport::default();
 
     if let Some(repos) = root.get("repositories").and_then(Value::as_array) {

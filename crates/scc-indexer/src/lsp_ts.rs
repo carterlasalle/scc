@@ -27,7 +27,7 @@
 //!   callee text inside the source line.
 #![allow(clippy::too_many_arguments)]
 
-use crate::lsp::{uri_to_path, LspResult, REQUEST_TIMEOUT};
+use crate::lsp::{uri_to_path, workspace_relative, LspResult, REQUEST_TIMEOUT};
 use crate::write::{evidence_id, rel_id};
 use scc_core::{resolution::confidence, Evidence, EvidenceType, Provenance, Relationship};
 use scc_store::Store;
@@ -362,6 +362,81 @@ pub fn start_tsserver(workspace_root: &Path) -> Result<TsLspResolver, String> {
     Ok(resolver)
 }
 
+/// LSP language id for a TypeScript/JavaScript source path.
+fn language_id(file: &str) -> &'static str {
+    if file.ends_with(".tsx") {
+        "typescriptreact"
+    } else if file.ends_with(".jsx") {
+        "javascriptreact"
+    } else if file.ends_with(".js") || file.ends_with(".mjs") || file.ends_with(".cjs") {
+        "javascript"
+    } else {
+        "typescript"
+    }
+}
+
+/// Whether a single TS source line contains an import/export binding site
+/// rather than a declaration or an unrelated use of the word. Import/export
+/// declarations may follow another statement on the same line, and CommonJS
+/// `export = value` is a binding site too.
+fn is_binding_line(line: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for keyword in ["import", "export"] {
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find(keyword) {
+            let start = search_from + rel;
+            let end = start + keyword.len();
+            search_from = end;
+            let next = line[end..].chars().next();
+            if next.is_some_and(is_ident_char) {
+                continue;
+            }
+            // The keyword must begin a statement: line start or after a
+            // statement separator (not inside a comment/string/member).
+            let prev_non_ws = line[..start].chars().rev().find(|c| !c.is_whitespace());
+            if !matches!(prev_non_ws, None | Some(';') | Some('}') | Some('{')) {
+                continue;
+            }
+            let after = line[end..].trim_start();
+            if keyword == "import" {
+                if after.is_empty() {
+                    return true;
+                }
+                if after.starts_with('(') || after.starts_with('.') || after.starts_with('=') {
+                    continue;
+                }
+                let first = after.chars().next().unwrap();
+                if matches!(first, '{' | '*' | '\'' | '"') || is_ident_char(first) {
+                    return true;
+                }
+                continue;
+            }
+            // export
+            if after.is_empty()
+                || after.starts_with('=')
+                || after.starts_with('{')
+                || after.starts_with('*')
+            {
+                return true;
+            }
+            if let Some(rest) = after.strip_prefix("default") {
+                if !rest.chars().next().is_some_and(is_ident_char) {
+                    return true;
+                }
+            }
+            if let Some(rest) = after.strip_prefix("type") {
+                if rest.chars().next().is_some_and(|c| c.is_whitespace() || c == '{') {
+                    let rest = rest.trim_start();
+                    if rest.starts_with('{') || rest.starts_with('*') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 // trace:exempt reason=internal-detail
 impl TsLspResolver {
     /// Build a resolver over arbitrary reader/writer transports and run the
@@ -522,7 +597,7 @@ impl TsLspResolver {
                 json!({
                     "textDocument": {
                         "uri": self.file_uri(file),
-                        "languageId": "typescript",
+                        "languageId": language_id(file),
                         "version": 1,
                         "text": content,
                     }
@@ -626,7 +701,8 @@ impl TsLspResolver {
                 if !self.is_binding_site(&target) {
                     break;
                 }
-                match self.query_def(file, target.line, target.char)? {
+                let target_uri = target.uri.clone();
+                match self.query_def_uri(&target_uri, target.line, target.char)? {
                     QueryOutcome::Target(t)
                         if t.uri != target.uri || t.line != target.line =>
                     {
@@ -650,17 +726,27 @@ impl TsLspResolver {
 
     /// Send one definition request and classify the response.
     fn query_def(&mut self, file: &str, qline: u32, qchar: usize) -> Result<QueryOutcome, String> {
+        let uri = self.file_uri(file);
+        self.query_def_uri(&uri, qline, qchar)
+    }
+
+    fn query_def_uri(
+        &mut self,
+        uri: &str,
+        qline: u32,
+        qchar: usize,
+    ) -> Result<QueryOutcome, String> {
         let resp = self.request(
             "textDocument/definition",
             json!({
-                "textDocument": {"uri": self.file_uri(file)},
+                "textDocument": {"uri": uri},
                 "position": {"line": qline, "character": qchar},
             }),
         )?;
         if resp.get("error").is_some() {
             return Ok(QueryOutcome::Error);
         }
-        Ok(parse_definition_target(&resp["result"], qline, &self.file_uri(file))
+        Ok(parse_definition_target(&resp["result"], qline, uri)
             .map(QueryOutcome::Target)
             .unwrap_or(QueryOutcome::Empty))
     }
@@ -673,17 +759,11 @@ impl TsLspResolver {
         };
         let text = std::fs::read_to_string(&abs).unwrap_or_default();
         let line = text.lines().nth(target.line as usize).unwrap_or_default();
-        line.contains("import") || line.contains("export")
+        is_binding_line(line)
     }
 
     fn repo_relative(&self, uri: &str) -> Option<String> {
-        let abs = uri_to_path(uri)?;
-        let ws = self.workspace.to_string_lossy();
-        let rel = abs.strip_prefix(ws.as_ref())?.trim_start_matches('/');
-        if rel.is_empty() {
-            return None;
-        }
-        Some(rel.to_string())
+        workspace_relative(&self.workspace, uri)
     }
 
     /// Upgrade all EXTRACTED `calls` edges whose source path is `file`.
@@ -1234,5 +1314,165 @@ mod tests {
         assert_eq!(ev.extractor.as_deref(), Some(LSP_EXTRACTOR));
         assert_eq!(ev.symbol.as_deref(), Some("helper"));
         assert_eq!(ev.start_line, Some(4));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-binding-site verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_binding_site_matches_only_import_export_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/a.ts"),
+            concat!(
+                "// export helper\n",
+                "const exported = 1;\n",
+                "export { helper } from \"./impl\";\n",
+                "exportData();\n",
+                "const x = 0; export { helper } from \"./impl\";\n",
+                "export = helper;\n",
+                "const y = 0; import(\"./x\");\n",
+            ),
+        )
+        .unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let resolver = TsLspResolver {
+            child: None,
+            writer: Box::new(std::io::sink()),
+            rx,
+            pending: HashMap::new(),
+            next_id: 1,
+            workspace: root.to_path_buf(),
+            ts_version: "test".to_string(),
+            tsserver_path: None,
+            opened: HashSet::new(),
+            stderr_join: None,
+            cold_retries: 0,
+        };
+        let uri = format!("file://{}/src/a.ts", root.display());
+        let target = |line: u32| Target {
+            uri: uri.clone(),
+            line,
+            char: 0,
+        };
+        assert!(!resolver.is_binding_site(&target(0)), "comment is not a binding site");
+        assert!(!resolver.is_binding_site(&target(1)), "identifier containing export is not a binding site");
+        assert!(resolver.is_binding_site(&target(2)), "re-export statement is a binding site");
+        assert!(!resolver.is_binding_site(&target(3)), "call containing export is not a binding site");
+        assert!(
+            resolver.is_binding_site(&target(4)),
+            "same-line re-export is a binding site"
+        );
+        assert!(
+            resolver.is_binding_site(&target(5)),
+            "CommonJS export assignment is a binding site"
+        );
+        assert!(
+            !resolver.is_binding_site(&target(6)),
+            "dynamic import call is not a binding site"
+        );
+        assert!(!is_binding_line("const x = 0; exportData();"));
+        assert!(!is_binding_line("foo(\"export helper\");"));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-language-id verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_language_id_matches_extension() {
+        assert_eq!(language_id("src/a.ts"), "typescript");
+        assert_eq!(language_id("src/a.mts"), "typescript");
+        assert_eq!(language_id("src/a.tsx"), "typescriptreact");
+        assert_eq!(language_id("src/a.js"), "javascript");
+        assert_eq!(language_id("src/a.mjs"), "javascript");
+        assert_eq!(language_id("src/a.jsx"), "javascriptreact");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-barrel-hop verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_barrel_hop_queries_target_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/main.ts"),
+            "import { helper } from \"./barrel\";\nfunction main() { helper(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/barrel.ts"), "export = helper;\n").unwrap();
+        std::fs::write(
+            root.join("src/impl.ts"),
+            "export function helper() {}\n",
+        )
+        .unwrap();
+        let store = seed_store(root);
+        let repo = store.repository().id;
+        let root_owned = root.to_path_buf();
+
+        let (client_reader, server_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server_reader, client_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_reader);
+            let mut writer = server_writer;
+            while let Ok(msg) = crate::lsp::read_frame(&mut reader) {
+                let method = msg.get("method").and_then(Value::as_str);
+                let id = msg.get("id");
+                if method == Some("initialize") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"capabilities": {"definitionProvider": true}},
+                    });
+                    let _ = writer.write_all(&crate::lsp::encode_frame(&resp));
+                } else if method == Some("textDocument/definition") {
+                    let uri = msg["params"]["textDocument"]["uri"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let target = if uri.ends_with("/src/barrel.ts") {
+                        format!("file://{}/lib/util/impl.ts", root_owned.display())
+                    } else {
+                        format!("file://{}/src/barrel.ts", root_owned.display())
+                    };
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "targetUri": target,
+                            "targetRange": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 1, "character": 0},
+                            },
+                            "targetSelectionRange": {
+                                "start": {"line": 0, "character": 16},
+                                "end": {"line": 0, "character": 22},
+                            },
+                        }]
+                    });
+                    let _ = writer.write_all(&crate::lsp::encode_frame(&resp));
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        let mut resolver = TsLspResolver::with_io(
+            root,
+            "9.9.9".to_string(),
+            Box::new(client_reader),
+            Box::new(client_writer),
+            None,
+            None,
+        )
+        .unwrap();
+        let result = resolver
+            .resolve_call_definitions(&store, "src/main.ts")
+            .unwrap();
+        assert_eq!(result.upgraded, 1, "barrel hop must query barrel.ts URI: {result:?}");
+        let target = scc_core::symbol_id(&repo, "lib/util/impl.ts", "helper");
+        let rels = store.all_relationships().unwrap();
+        assert!(
+            rels.iter().any(|r| r.predicate == scc_core::predicates::CALLS
+                && r.object == target
+                && r.provenance == Provenance::Resolved),
+            "expected RESOLVED edge to impl helper"
+        );
     }
 }
