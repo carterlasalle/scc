@@ -268,10 +268,11 @@ pub fn index_and_recompile(root: &Path, config: &Config) -> Result<scc_indexer::
     // language-aware backends (pyright/tsserver) before the derived layer
     // compiles, so flows/atlas see RESOLVED edges.
     if config.index.auto_resolve {
-        let _ = scc_indexer::resolver::resolve_repository(
+        let _ = scc_indexer::resolver::resolve_repository_with_config(
             &store,
             root,
             scc_indexer::resolver::MAX_CALL_SITES,
+            config,
         );
     }
     // No-change fast path (profiler receipt 2026-09-21: a no-change `scc
