@@ -82,13 +82,13 @@ fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-// trace:v1 id=impl.scc-plugin-host.active-plugins work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 /// Resolve the runnable plugin set from discovery + project config.
 ///
 /// Repo-local plugins are deny-by-default: only ids explicitly listed in
 /// `plugins.enabled` are active (an empty list enables nothing). Effective
 /// grants come from project config when present, otherwise the manifest's
 /// declared permissions; unknown grant names surface as diagnostics.
+// trace:v1 id=impl.scc-plugin-host.active-plugins work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn active_plugins(
     repo_root: &Path,
     enabled: &[String],
