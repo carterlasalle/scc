@@ -49,7 +49,6 @@ def try_typecheck(ext_dir: Path) -> None:
             "strict": True,
             "skipLibCheck": True,
             "noEmit": True,
-            # The generated extension uses `process` and `node:*` imports.
             "types": ["node"],
         },
         "include": ["index.ts"],
