@@ -13,6 +13,13 @@ broken v0.2.11 binary. No new behavior beyond what is already on `main`.
 Benchmark-recovery items from #21. Availability, retrieval placement, and
 noise-model fixes — no new features.
 
+- **`scc diagram` is a component graph by default.** The default output
+  drops per-symbol flow subgraphs (opt back in with `--flows` /
+  `export.diagram {"flows":true}`), edges collapse per
+  (from, to, predicate) and carry the composite's `depends_on` call count
+  (`depends_on x12`) instead of one unweighted line per duplicate, the
+  per-source cap keeps the strongest edges, and the SVG lays boxes out in
+  dependency layers with arrowed edges instead of a 4-column strip.
 - **Component clustering scaling.** The greedy merge (`scc-graph`) no longer
   recomputes each cluster pair's linkage from the full `n x n` region matrix
   on every iteration (O(n^5)); each cluster pair keeps its `(max, sum, count)`
@@ -62,6 +69,18 @@ noise-model fixes — no new features.
   keeps non-logging lookalikes and detects class constructors; stack loci
   strip parenthesized wrappers; responsibility arrays feed embeddings,
   BM25, and relevance.
+- **Impact closure, config authority, boundaries, and flow CFG (#64).**
+  `impact_context` now feeds the transitive importer/caller closure into
+  affected components, flows, contracts, invariants, tests, and risk; fails
+  closed on unknown symbol-only queries; includes deleted files in
+  `--diff`; and stops over-matching sibling files in the import-row
+  supplement. Config references emit canonical `configuration ->
+  caller` `configured_by` edges so state authority sees env reads. Native
+  `EXTRACTED` component dependencies produce trust-boundary crossings and
+  `RecompileReport.boundaries` counts crossings. FlowGraph matches
+  `self`/`this`/qualified callees to CFG branch/async evidence in
+  deterministic order, entrypoint store/retry access reaches flows, and
+  branch FlowGraph edges project the `branches` attribute workflows use.
 
 ## [0.2.11] — 2026-10-06
 
