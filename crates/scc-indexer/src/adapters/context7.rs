@@ -5,7 +5,7 @@
 //! The MCP server command is configurable; the default is the official
 //! `@upstash/context7-mcp` package via npx.
 
-use crate::lsp::encode_frame;
+use crate::lsp::{encode_frame, MAX_FRAME_BYTES};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
@@ -21,6 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 ///   this is what the actual Context7 server emits.
 /// - Content-Length framing: header lines then a fixed-size body; this is
 ///   what LSP-style servers and SCC's fake test server emit.
+// trace:exempt reason=internal-detail
 fn read_message<R: BufRead>(reader: &mut R) -> Result<serde_json::Value, String> {
     let mut first = String::new();
     if reader.read_line(&mut first).map_err(|e| format!("read: {e}"))? == 0 {
@@ -50,6 +51,11 @@ fn read_message<R: BufRead>(reader: &mut R) -> Result<serde_json::Value, String>
             parse_header(line);
         }
         let n = content_length.ok_or("content-length missing")?;
+        if n > MAX_FRAME_BYTES {
+            return Err(format!(
+                "content-length {n} exceeds cap of {MAX_FRAME_BYTES} bytes"
+            ));
+        }
         let mut body = vec![0u8; n];
         reader
             .read_exact(&mut body)
@@ -401,5 +407,15 @@ for line in sys.stdin:
         let mut reader = std::io::Cursor::new(format!("{}\n", msg).into_bytes());
         let parsed = read_message(&mut reader).unwrap();
         assert_eq!(parsed["id"], 1);
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn read_message_rejects_oversized_content_length_before_allocating() {
+        let huge = MAX_FRAME_BYTES + 1;
+        let frame = format!("Content-Length: {huge}\r\n\r\n");
+        let mut reader = std::io::Cursor::new(frame.into_bytes());
+        let err = read_message(&mut reader).unwrap_err();
+        assert!(err.contains("exceeds cap"), "{err}");
     }
 }
