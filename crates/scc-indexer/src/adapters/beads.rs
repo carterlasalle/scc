@@ -21,6 +21,7 @@ pub struct BeadsReport {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
+// trace:v1 id=impl.scc-indexer.adapters.beads.issue work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 struct BeadIssue {
     #[serde(default)]
     id: String,

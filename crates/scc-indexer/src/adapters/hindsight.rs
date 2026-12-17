@@ -13,6 +13,7 @@ pub struct HindsightReport {
 
 /// A durable lesson record (accepts the common Hindsight bank shapes).
 #[derive(Debug, Clone, serde::Deserialize)]
+// trace:v1 id=impl.scc-indexer.adapters.hindsight.lesson work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub struct Lesson {
     #[serde(default)]
     pub id: Option<String>,

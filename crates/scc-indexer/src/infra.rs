@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 
 /// Extract infrastructure facts from a non-code file, or an empty extraction
 /// for anything unrecognized. Deterministic: entities sorted by name.
+// trace:v1 id=impl.scc-indexer.infra.extract-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn extract_infra_file(path: &str, content: &str, repo_id: &str) -> ConfigExtraction {
     let mut out = ConfigExtraction::default();
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
