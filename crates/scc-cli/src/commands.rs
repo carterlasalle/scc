@@ -1290,6 +1290,7 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         Some(v) => v.to_string(),
         None => latest_release_tag()?,
     };
+    validate_update_version(&resolved)?;
     // The installer lives next to the release binaries, so it comes from
     // the same release path by construction. A `SCC_DOWNLOAD_BASE` fixture
     // (the contract test layout) resolves the same way — `scc update` and
@@ -1305,17 +1306,124 @@ pub fn cmd_update(version: Option<&str>, dir: Option<&std::path::Path>, dry_run:
         Some(dir) => format!("{dir}/install.sh"),
         None => format!("{trimmed}/install.sh"),
     };
+    let script_bytes = download_installer(&installer_url)?;
+    validate_installer_script(&script_bytes, &installer_url)?;
     let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(format!(
-        "curl -fsSL {url:?} | sh -s -- --version {ver} --dir {dir} {dry}",
-        url = installer_url,
-        ver = resolved,
-        dir = target_dir.display(),
-        dry = if dry_run { "--dry-run" } else { "" },
-    ));
-    let status = cmd.status().map_err(|e| crate::CliError::Other(format!("update failed to launch installer: {e}")))?;
+    cmd.arg("-s")
+        .arg("--")
+        .arg("--version")
+        .arg(&resolved)
+        .arg("--dir")
+        .arg(&target_dir);
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| crate::CliError::Other(format!("update failed to launch installer: {e}")))?;
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&script_bytes),
+        None => Ok(()),
+    };
+    let status = child
+        .wait()
+        .map_err(|e| crate::CliError::Other(format!("update installer wait failed: {e}")))?;
     if !status.success() {
         return Err(crate::CliError::Other(format!("installer exited with status {status}")));
+    }
+    write_result
+        .map_err(|e| crate::CliError::Other(format!("failed to feed installer script: {e}")))?;
+    Ok(())
+}
+
+// trace:exempt reason=internal-detail
+const MAX_INSTALLER_BYTES: usize = 1024 * 1024;
+
+/// Download `install.sh` without a shell and with a hard response-size cap.
+// trace:exempt reason=internal-detail
+fn download_installer(url: &str) -> crate::Result<Vec<u8>> {
+    use std::io::Read;
+    let max = MAX_INSTALLER_BYTES.to_string();
+    let mut child = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "60", "--max-filesize", &max, url])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| crate::CliError::Other(format!("update failed to launch curl: {e}")))?;
+    let mut bytes = Vec::new();
+    let read_result = match child.stdout.take() {
+        Some(stdout) => stdout
+            .take((MAX_INSTALLER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes),
+        None => Ok(0),
+    };
+    if let Err(e) = read_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(crate::CliError::Other(format!(
+            "failed to read installer from {url}: {e}"
+        )));
+    }
+    if bytes.len() > MAX_INSTALLER_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response exceeds {MAX_INSTALLER_BYTES} bytes"
+        )));
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        crate::CliError::Other(format!("failed to wait for curl {url}: {e}"))
+    })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: curl exited with status {}{}",
+            output.status,
+            if detail.is_empty() { String::new() } else { format!(": {detail}") },
+        )));
+    }
+    Ok(bytes)
+}
+
+// trace:exempt reason=internal-detail
+fn validate_installer_script(bytes: &[u8], url: &str) -> crate::Result<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        crate::CliError::Other(format!(
+            "failed to download installer {url}: response is not UTF-8 shell script"
+        ))
+    })?;
+    if text.trim().is_empty() {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: empty script"
+        )));
+    }
+    let first_line = text.lines().next().unwrap_or("");
+    if !first_line.starts_with("#!") || !first_line.to_ascii_lowercase().contains("sh") {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response is not a shell installer script"
+        )));
+    }
+    if !text.to_ascii_lowercase().contains("scc") {
+        return Err(crate::CliError::Other(format!(
+            "failed to download installer {url}: response does not look like the SCC installer"
+        )));
+    }
+    Ok(())
+}
+
+/// Release version validation before it reaches the installer URL/argv.
+// trace:exempt reason=internal-detail
+fn validate_update_version(version: &str) -> crate::Result<()> {
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(crate::CliError::Other(format!(
+            "invalid release version '{version}': expected only ASCII letters, digits, '.', '_' or '-'"
+        )));
     }
     Ok(())
 }
@@ -1733,10 +1841,16 @@ pub fn cmd_runtime_reconcile(root: &Path, json: bool) -> crate::Result<()> {
 }
 
 /// `scc diagram` — SCC-native architecture diagram (SPEC-SCC-VIEWER §1).
-/// L1 nodes plus capped architectural edges plus flow subgraphs, as Mermaid
-/// (default) or dependency-free SVG. Deterministic: same index, same bytes.
+/// L1 nodes plus capped, call-count weighted architectural edges, as Mermaid
+/// (default) or dependency-free SVG; flow subgraphs only with `--flows`.
+/// Deterministic: same index, same bytes.
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-diagram work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
-pub fn cmd_diagram(root: &Path, format: &str, out: Option<&str>) -> crate::Result<()> {
+pub fn cmd_diagram(
+    root: &Path,
+    format: &str,
+    out: Option<&str>,
+    include_flows: bool,
+) -> crate::Result<()> {
     let store = open_store(root)?;
     if store.snapshot_status()?.is_none() {
         return Err(crate::CliError::Other("not indexed yet — run `scc index`".into()));
@@ -1745,7 +1859,7 @@ pub fn cmd_diagram(root: &Path, format: &str, out: Option<&str>) -> crate::Resul
     // parses args, writes files, and prints (spec section 2). The store is
     // already open for the staleness check — derive directly instead of
     // re-entering through invoke (which would reopen it).
-    let v = scc_engine::exports::diagram(&store, format).map_err(engine_err)?;
+    let v = scc_engine::exports::diagram(&store, format, include_flows).map_err(engine_err)?;
     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
     if let Some(path) = out {
         std::fs::write(path, text)?;

@@ -282,6 +282,15 @@ print(json.dumps({"output": {"echo": req["input"].get("text", "")}}))
 EOF
 ```
 
+Plugins are deny-by-default. Discovery alone never runs anything; opt in
+explicitly in `.scc/config.yaml` (or `scc plugin enable acme.echo`). An empty
+`plugins.enabled` list enables no plugin:
+
+```yaml
+plugins:
+  enabled: [acme.echo]
+```
+
 Then:
 
 ```bash
@@ -298,14 +307,29 @@ Rules that bite (stated once, enforced always):
 - `api = "1"` — anything else is skipped at discovery, silently.
 - The command reads one JSON `{input, ...}` request on stdin and prints one
   `{"output": {...}}` on stdout. Anything on stderr becomes diagnostics.
+- Plugin processes only receive a minimal environment allowlist (`PATH`,
+  `HOME`, locale/temp vars, and Windows bootstrap vars); parent secrets are
+  stripped with `env_clear()`.
 - Every plugin value carries `_origin` provenance — rank features surface as
   `plugin_features["<id>.feature"]` with reasons, never as silent score.
 - `runtime = "wasm"` is refused with an actionable error (no WASM host yet —
   see `crates/scc-plugin-api/PLUGIN_WIT`); use `runtime.command`.
-- `state.*` operations need the matching grant; everything else needs only
-  discovery. Grants from project config narrow the manifest's permissions.
+- Effective grants are authoritative: explicit `plugins.grants` entries narrow
+  (and can revoke) manifest permissions. `state.get`/`state.scan` need
+  `state.read`; `state.put`/`state.delete` need `state.write`.
+- Extractors and resolvers need `repo.read`; `evidence-provider` imports need
+  `evidence.contribute`; `plugins.contribute` and `plugins.promote` require an
+  active plugin granted `graph.contribute`. Custom operations run on
+  enablement alone.
 - `evidence.contribute` is an alias for `graph.contribute` (evidence importers
   may request either name; both parse and both narrow identically).
+- Indexer extractor/resolver hooks resolve the same active plugin set from
+  `plugins.enabled`/`plugins.config`/`plugins.grants`; disabled plugins never
+  run during indexing.
+- `.scc/plugins.lock` hashes the manifest command, operations, permissions,
+  config, effective grants, and the sorted bytes of every file under the
+  plugin directory. `scc plugin check` fails on version/artifact drift and on
+  live plugins absent from an existing lockfile.
 
 Plugins can also register rank features, candidate providers, rank-time edges, rank-universe nodes, component signals, criticality/novelty/risk/semantic providers, and rerankers
 via `[extensions] "rank-feature:<id>" = {priority=1}` — see the echo and

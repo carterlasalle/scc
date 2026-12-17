@@ -203,11 +203,20 @@ fn parse_kv_pairs(body: &str) -> Vec<(String, String)> {
 pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("tracelayer: failed to read {}: {e}", path.display()))?;
+    import_tracelayer_text(store, &content, &path.to_string_lossy())
+}
 
-    let markers = parse_markers(&content);
+/// TraceLayer import from already-read text; `path_str` is persisted as provenance.
+// trace:v1 id=impl.scc-indexer-tracelayer.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_tracelayer_text(
+    store: &Store,
+    content: &str,
+    path_str: &str,
+) -> Result<TraceLayerReport, String> {
+    let markers = parse_markers(content);
     let mut report = TraceLayerReport::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let path_str = path.to_string_lossy().to_string();
+    let path_str = path_str.to_string();
 
     // First pass: create entities
     for marker in &markers {

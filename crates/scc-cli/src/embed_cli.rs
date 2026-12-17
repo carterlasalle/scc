@@ -84,6 +84,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc-cli-embed.remote-classification verifies=REQ-SI-503JSBGP exercises=impl.scc-indexer-embed.remote-policy
     fn remote_classification_covers_common_hosts() {
         let mk = |base_url: &str| EmbedConfig {
             base_url: base_url.into(),
@@ -94,10 +95,21 @@ mod tests {
         assert!(!mk("http://127.0.0.1:11434/v1").is_remote());
         assert!(!mk("http://localhost:11434").is_remote());
         assert!(!mk("http://[::1]:11434/v1").is_remote());
-        assert!(!mk("http://0.0.0.0:8080").is_remote());
+        assert!(mk("http://0.0.0.0:8080").is_remote(), "wildcard bind must fail closed");
         assert!(mk("https://api.openai.com/v1").is_remote());
         assert!(mk("https://gateway.example/v1").is_remote());
         assert!(mk("http://192.168.1.10:8080").is_remote());
+        assert!(
+            mk("http://[::ffff:169.254.169.254]/v1").is_remote(),
+            "bracketed IPv6 must not parse as localhost"
+        );
+        assert!(mk("http://[2001:db8::1]:8080/v1").is_remote());
+        assert!(
+            mk("https://localhost:x@remote.example/v1").is_remote(),
+            "userinfo must not spoof a local host"
+        );
+        assert!(mk("ftp://localhost/v1").is_remote(), "non-http(s) scheme must fail closed");
+        assert!(mk("").is_remote(), "empty URL must fail closed");
     }
 
     #[test]
