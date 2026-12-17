@@ -50,7 +50,7 @@ pub fn snap_recipe() -> &'static str {
         "from PIL import Image, ImageDraw, ImageFont\n",
         "import sys\n",
         "COLS, ROW_H, WIDTH = 196, 16, 1568\n",
-        "FONTS = (\"DejaVuSansMono.ttf\", \"/System/Library/Fonts/Supplemental/Courier New.ttf\", \"/System/Library/Fonts/Supplemental/Menlo.ttf\")\n",
+        "FONTS = (\"DejaVuSansMono.ttf\", \"/System/Library/Fonts/Supplemental/Courier New.ttf\", \"/System/Library/Fonts/Menlo.ttc\")\n",
         "def load_font(size=16):\n",
         "    for spec in FONTS:\n",
         "        try:\n",
@@ -61,7 +61,7 @@ pub fn snap_recipe() -> &'static str {
         "def snap(text, out):\n",
         "    font = load_font()\n",
         "    rows = text.splitlines()\n",
-        "    h = ((len(rows) * ROW_H + 27) // 28) * 28\n",
+        "    h = max(28, ((len(rows) * ROW_H + 27) // 28) * 28)\n",
         "    img = Image.new(\"RGB\", (WIDTH, h), \"white\")\n",
         "    d = ImageDraw.Draw(img)\n",
         "    for i, line in enumerate(rows):\n",
@@ -77,7 +77,7 @@ pub fn snap_recipe() -> &'static str {
 // trace:v1 id=impl.crates-scc-cli-src-viewer.token-estimate work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
 pub fn token_estimate(map_chars: usize, rows: usize) -> (usize, usize) {
     let text_tokens = map_chars / 4;
-    let h = (rows * 16).div_ceil(28) * 28;
+    let h = (rows.max(1) * 16).div_ceil(28) * 28;
     let image_tokens = 1568 * h / 750;
     (text_tokens, image_tokens)
 }
@@ -88,6 +88,22 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+// trace:exempt reason=internal-helper
+fn percent_encode_path(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Minimal page shell: no framework, no build step, loopback only.
@@ -135,7 +151,7 @@ pub fn components_page(store: &scc_store::Store) -> crate::Result<String> {
     for c in comps {
         body.push_str(&format!(
             "<li><a href=\"/components/{}\">{} [{}]</a></li>",
-            esc(&c.id),
+            percent_encode_path(&c.id),
             esc(&c.name),
             esc(&c.kind)
         ));
@@ -171,7 +187,7 @@ pub fn flows_page(store: &scc_store::Store) -> crate::Result<String> {
     for f in flows {
         body.push_str(&format!(
             "<li><a href=\"/flows/{}\">{} [{}]</a></li>",
-            esc(&f.id),
+            percent_encode_path(&f.id),
             esc(&f.name),
             esc(crate::flow_kind_str(&f.kind))
         ));
@@ -207,10 +223,30 @@ pub fn flow_detail_page(store: &scc_store::Store, id: &str) -> crate::Result<Opt
 pub fn search_page(store: &scc_store::Store, q: &str) -> crate::Result<String> {
     let mut body = format!("<p>query: {}</p>", esc(q));
     if !q.is_empty() {
-        let entities = store.search_entities(q, 20).unwrap_or_default();
+        let mut entities = store.search_entities(q, 20)?;
+        let mut symbols = store.search_symbols(q, 20)?;
+        if entities.is_empty() && symbols.is_empty() {
+            entities = store.search_entities_like(q, 20)?;
+            symbols = store.search_symbols_like(q, 20)?;
+        }
         body.push_str("<h2>entities</h2><ul>");
-        for e in entities {
-            body.push_str(&format!("<li>{} [{}]</li>", esc(&e.name), esc(&e.kind)));
+        for e in &entities {
+            body.push_str(&format!(
+                "<li>{} [{}]</li>",
+                esc(&e.name),
+                esc(&e.kind)
+            ));
+        }
+        body.push_str("</ul><h2>symbols</h2><ul>");
+        for (name, signature, kind, file, line) in &symbols {
+            body.push_str(&format!(
+                "<li>{} [{}] — {}:{} <code>{}</code></li>",
+                esc(name),
+                esc(kind),
+                esc(file),
+                line,
+                esc(signature)
+            ));
         }
         body.push_str("</ul>");
     }
@@ -252,9 +288,19 @@ pub fn is_viewer_path(url: &str) -> bool {
 }
 
 /// Serve one viewer route: (status, HTML body). Query strings honored on
-/// `/search?q=`; unknown ids yield 404.
+/// `/search?q=`; unknown ids yield 404, render failures 500 with escaped HTML.
 // trace:v1 id=impl.crates-scc-cli-src-viewer.serve-viewer work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
 pub fn serve_viewer(store: &scc_store::Store, url: &str) -> (u16, String) {
+    // trace:exempt reason=internal-helper
+    fn page_or_error(result: crate::Result<String>) -> (u16, String) {
+        match result {
+            Ok(html) => (200, html),
+            Err(e) => (
+                500,
+                page("Error", &format!("<pre>error: {}</pre>", esc(&e.to_string()))),
+            ),
+        }
+    }
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p, q),
         None => (url, ""),
@@ -262,50 +308,78 @@ pub fn serve_viewer(store: &scc_store::Store, url: &str) -> (u16, String) {
     let q = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("q="))
-        .map(percent_decode)
+        .map(percent_decode_query)
         .unwrap_or_default();
     match path {
-        "/" => (200, overview_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/components" => (200, components_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/flows" => (200, flows_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/diagram" => (200, diagram_page(store).unwrap_or_else(|e| format!("error: {e}"))),
-        "/search" => (200, search_page(store, &q).unwrap_or_else(|e| format!("error: {e}"))),
+        "/" => page_or_error(overview_page(store)),
+        "/components" => page_or_error(components_page(store)),
+        "/flows" => page_or_error(flows_page(store)),
+        "/diagram" => page_or_error(diagram_page(store)),
+        "/search" => page_or_error(search_page(store, &q)),
         p if p.starts_with("/components/") => {
-            let id = percent_decode(p.trim_start_matches("/components/"));
+            let id = percent_decode_path(p.trim_start_matches("/components/"));
             match component_detail_page(store, &id) {
                 Ok(Some(html)) => (200, html),
-                _ => (404, page("Not found", "<p>unknown component</p>")),
+                Ok(None) => (404, page("Not found", "<p>unknown component</p>")),
+                Err(e) => page_or_error(Err(e)),
             }
         }
         p if p.starts_with("/flows/") => {
-            let id = percent_decode(p.trim_start_matches("/flows/"));
+            let id = percent_decode_path(p.trim_start_matches("/flows/"));
             match flow_detail_page(store, &id) {
                 Ok(Some(html)) => (200, html),
-                _ => (404, page("Not found", "<p>unknown flow</p>")),
+                Ok(None) => (404, page("Not found", "<p>unknown flow</p>")),
+                Err(e) => page_or_error(Err(e)),
             }
         }
         _ => (404, page("Not found", "<p>no such viewer route</p>")),
     }
 }
 
-/// Minimal percent-decoding for route ids and `q=` values.
+/// Percent-decoding for route ids and `q=` values. Decodes bytes first and
+/// converts to UTF-8 (so `%C3%A9` is `é`), keeps invalid `%` escapes literal
+/// (never NUL), and treats `+` as space only in query values.
 // trace:v1 id=impl.crates-scc-cli-src-viewer.percent-decode work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
-fn percent_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut bytes = s.as_bytes().iter();
-    while let Some(&b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().copied().unwrap_or(b'0');
-            let lo = bytes.next().copied().unwrap_or(b'0');
-            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-            out.push((hex(hi) * 16 + hex(lo)) as char);
-        } else if b == b'+' {
-            out.push(' ');
-        } else {
-            out.push(b as char);
+fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
+    // trace:exempt reason=internal-helper
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
         }
     }
-    out
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        if plus_as_space && b == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// trace:exempt reason=internal-helper
+fn percent_decode_path(s: &str) -> String {
+    percent_decode_with(s, false)
+}
+
+// trace:exempt reason=internal-helper
+fn percent_decode_query(s: &str) -> String {
+    percent_decode_with(s, true)
 }
 
 #[cfg(test)]
@@ -329,6 +403,34 @@ mod tests {
         let unicode = scc_engine::diagram::truncate_label("日本語日本語日本語", 10);
         assert_eq!(unicode, "日本...");
         assert_eq!(esc("<a>&"), "&lt;a&gt;&amp;");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn percent_decode_handles_utf8_and_invalid_escapes() {
+        assert_eq!(percent_decode_path("%C3%A9+%ZZ%"), "é+%ZZ%");
+        assert_eq!(percent_decode_query("a+b%20c"), "a b c");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn path_ids_are_percent_encoded() {
+        assert_eq!(
+            percent_encode_path("web/src:café"),
+            "web%2Fsrc%3Acaf%C3%A9"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn empty_snap_uses_valid_height_and_real_font() {
+        let (text, img) = token_estimate(0, 0);
+        assert_eq!(text, 0);
+        assert_eq!(img, 1568 * 28 / 750);
+        let recipe = snap_recipe();
+        assert!(recipe.contains("/System/Library/Fonts/Menlo.ttc"));
+        assert!(!recipe.contains("/System/Library/Fonts/Supplemental/Menlo.ttf"));
+        assert!(recipe.contains("max(28,"));
     }
 
     #[test]

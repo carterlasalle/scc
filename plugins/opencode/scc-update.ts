@@ -94,7 +94,8 @@ export const SccUpdatePlugin: Plugin = async ({ client, $ }) => {
     event: async ({ event }) => {
       if (event.type !== "session.created") return;
       try {
-        const out = await $`scc --version`.text();
+        const bin = process.env.SCC_BIN || "scc";
+        const out = await $`${bin} --version`.text();
         const installed = out.trim().split(/\s+/)[1] || "";
         if (!installed) return;
         const now = Date.now();

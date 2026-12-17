@@ -287,6 +287,70 @@ fn mcp_unknown_tool_returns_error() {
     assert_eq!(v["result"]["isError"], true, "advanced tools are not exposed");
 }
 
+// trace:v1 id=test.scc-cli-interfaces.mcp-malformed-and-missing-args verifies=REQ-SCC-API exercises=impl.scc.mcp
+#[test]
+fn mcp_handles_malformed_notifications_and_missing_args() {
+    let repo = copy_fixture("http-service-python");
+    let dir = workdir(repo.path());
+    run_ok(&dir, &["index", "--quiet"]);
+    let mut child = Command::new(scc())
+        .arg("mcp")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{{not-json").unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"unknown/notification"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"task_context","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut stdout = String::new();
+    use std::io::Read;
+    child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+    let _ = child.wait();
+    let msgs: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "parse error + tools/call only; unknown notification must not get a reply: {stdout}"
+    );
+    let parse = msgs
+        .iter()
+        .find(|m| m["error"]["code"].as_i64() == Some(-32700))
+        .expect("malformed JSON must return -32700");
+    assert!(parse["id"].is_null(), "parse error id must be null: {parse}");
+    let call = msgs
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(1))
+        .expect("tools/call reply");
+    assert_eq!(
+        call["result"]["isError"], true,
+        "missing required args must be isError: {call}"
+    );
+    assert!(
+        call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("requires a `goal`"),
+        "{call}"
+    );
+}
+
 #[test]
 // trace:v1 id=test.crates-scc-cli-tests-interfaces.context-parity-across-cli-http-mcp work=WORK-wave-15-2-heterogeneous-hierarchy-edges-semantic-scoring-explain-rank-caching
 fn context_parity_across_cli_http_mcp() {

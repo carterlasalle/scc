@@ -111,6 +111,16 @@ fn snap_is_off_by_default_but_prints_recipe() {
 }
 
 #[test]
+fn snap_accepts_zero_max_chars() {
+    let tmp = common::copy_fixture("ts-api-web");
+    let dir = common::workdir(tmp.path());
+    common::run_ok(&dir, &["index", "--quiet"]);
+    let out = common::run_ok(&dir, &["snap", "--max-chars", "0"]);
+    assert!(out.contains("snap: 0 rows"), "{out}");
+    assert!(out.contains("text ~0 tokens"), "{out}");
+}
+
+#[test]
 fn viewer_route_handlers_return_html_statuses() {
     // Route predicates and recipe math live in unit tests (viewer.rs);
     // this binary drives the CLI surface only (integration tests link no lib).

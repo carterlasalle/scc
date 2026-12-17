@@ -58,10 +58,11 @@ struct Tool {
 /// state and input; only `task_context` takes open-world input.
 // trace:v1 id=impl.crates-scc-cli-src-mcp.tool-annotations work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn tool_annotations(name: &str) -> serde_json::Value {
+    let mutates_ledger = matches!(name, "task_context" | "system_context" | "surface_map");
     serde_json::json!({
-        "readOnlyHint": true,
+        "readOnlyHint": !mutates_ledger,
         "destructiveHint": false,
-        "idempotentHint": true,
+        "idempotentHint": !mutates_ledger,
         "openWorldHint": name == "task_context",
     })
 }
@@ -214,17 +215,22 @@ pub fn serve_stdio(root: &Path) -> crate::Result<()> {
         if line.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+        let msg: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                error(&serde_json::Value::Null, -32700, "Parse error");
+                continue;
+            }
         };
         let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
             continue; // response or notification
         };
-        let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or(serde_json::json!({}));
 
         match method {
             "initialize" => {
+                let Some(id) = id else { continue };
                 let requested = params
                     .get("protocolVersion")
                     .and_then(|v| v.as_str());
@@ -238,8 +244,13 @@ pub fn serve_stdio(root: &Path) -> crate::Result<()> {
                 );
             }
             "notifications/initialized" | "notifications/cancelled" => {}
-            "ping" => reply(&id, serde_json::json!({})),
+            "ping" => {
+                if let Some(id) = id {
+                    reply(&id, serde_json::json!({}));
+                }
+            }
             "tools/list" => {
+                let Some(id) = id else { continue };
                 let list: Vec<serde_json::Value> = tools()
                     .iter()
                     .map(|t| {
@@ -254,6 +265,7 @@ pub fn serve_stdio(root: &Path) -> crate::Result<()> {
                 reply(&id, serde_json::json!({"tools": list}));
             }
             "tools/call" => {
+                let Some(id) = id else { continue };
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
                 match call_tool(root, name, &args) {
@@ -270,7 +282,12 @@ pub fn serve_stdio(root: &Path) -> crate::Result<()> {
                     ),
                 }
             }
-            other => error(&id, -32601, &format!("method not found: {other}")),
+            other => {
+                // JSON-RPC notifications never get a response.
+                if let Some(id) = id {
+                    error(&id, -32601, &format!("method not found: {other}"));
+                }
+            }
         }
     }
     Ok(())
@@ -318,7 +335,9 @@ fn call_tool(root: &Path, name: &str, args: &serde_json::Value) -> crate::Result
         "task_context" => {
             let goal = str_arg("goal");
             if goal.is_empty() {
-                return Ok("task_context requires a `goal` string.".to_string());
+                return Err(crate::CliError::Other(
+                    "task_context requires a `goal` string.".to_string(),
+                ));
             }
             let budget = args
                 .get("token_budget")
@@ -341,14 +360,18 @@ fn call_tool(root: &Path, name: &str, args: &serde_json::Value) -> crate::Result
         "component_context" => {
             let id = str_arg("component");
             if id.is_empty() {
-                return Ok("component_context requires a `component` id or name.".to_string());
+                return Err(crate::CliError::Other(
+                    "component_context requires a `component` id or name.".to_string(),
+                ));
             }
             Ok(pack_text(&invoke("context.component", serde_json::json!({"id": id}))?))
         }
         "flow_context" => {
             let id = str_arg("flow");
             if id.is_empty() {
-                return Ok("flow_context requires a `flow` id or name.".to_string());
+                return Err(crate::CliError::Other(
+                    "flow_context requires a `flow` id or name.".to_string(),
+                ));
             }
             Ok(pack_text(&invoke("context.flow", serde_json::json!({"id": id}))?))
         }
@@ -417,13 +440,14 @@ mod tests {
             assert!(t.input_schema.get("properties").is_some());
         }
         assert_eq!(tools().len(), 10, "the ten semantic tools only");
-        // truthful annotations: read-only, non-destructive, idempotent;
-        // only task_context takes open-world input.
+        // truthful annotations: ledger-mutating tools are not read-only or
+        // idempotent; only task_context takes open-world input.
         for t in tools() {
             let a = tool_annotations(t.name);
-            assert_eq!(a["readOnlyHint"], true, "{}", t.name);
+            let mutates = matches!(t.name, "task_context" | "system_context" | "surface_map");
+            assert_eq!(a["readOnlyHint"], !mutates, "{}", t.name);
             assert_eq!(a["destructiveHint"], false, "{}", t.name);
-            assert_eq!(a["idempotentHint"], true, "{}", t.name);
+            assert_eq!(a["idempotentHint"], !mutates, "{}", t.name);
             assert_eq!(
                 a["openWorldHint"],
                 t.name == "task_context",

@@ -135,6 +135,14 @@ pub fn start(command: &str, cwd: &Path) -> Result<Context7Client, String> {
     Ok(client)
 }
 
+/// Handshake probe used by `scc doctor --network`: spawn the configured
+/// command and verify the MCP initialize exchange succeeds.
+// trace:exempt reason=internal-helper
+pub fn probe(command: &str, cwd: &Path) -> Result<(), String> {
+    let _client = start(command, cwd)?;
+    Ok(())
+}
+
 impl Context7Client {
     fn send(
         &mut self,
