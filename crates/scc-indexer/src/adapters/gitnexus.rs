@@ -228,6 +228,7 @@ fn import_block(
 
 /// Import a GitNexus-style export file. See module docs for the accepted
 /// shapes and the defensive error rules.
+// trace:v1 id=impl.scc-indexer-gitnexus.import-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_gitnexus(store: &Store, path: &Path) -> Result<GitnexusReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("gitnexus: cannot read {}: {e}", path.display()))?;

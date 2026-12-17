@@ -207,6 +207,7 @@ pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport,
 }
 
 /// TraceLayer import from already-read text; `path_str` is persisted as provenance.
+// trace:v1 id=impl.scc-indexer-tracelayer.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_tracelayer_text(
     store: &Store,
     content: &str,

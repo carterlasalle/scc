@@ -84,6 +84,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc-cli-embed.remote-classification verifies=REQ-SI-503JSBGP exercises=impl.scc-indexer-embed.remote-policy
     fn remote_classification_covers_common_hosts() {
         let mk = |base_url: &str| EmbedConfig {
             base_url: base_url.into(),
