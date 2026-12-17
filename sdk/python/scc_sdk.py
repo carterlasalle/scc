@@ -428,13 +428,16 @@ class SCC:
     def selectionPreview(
         self,
         ranked: list[dict[str, Any]],
-        budget: int = 0,
+        budget: int | None = None,
         quotas: list[dict[str, Any]] | None = None,
         lam: float | None = None,
     ) -> dict[str, Any]:
         """Selection-effects introspection (§123.14): per-stage survivors
         (after_mmr, after_quotas, after_budget) over caller-supplied rows
-        ``[{id, value, token_cost, kind, group}]``. Default math only."""
+        ``[{id, value, token_cost, kind, group}]``. Default math only;
+        omitting ``budget`` admits every row."""
+        if budget is None:
+            budget = sum(int(row.get("token_cost") or 0) for row in ranked)
         req: dict[str, Any] = {"ranked": ranked, "budget": budget}
         if quotas is not None:
             req["quotas"] = quotas
@@ -467,7 +470,9 @@ class SCC:
         ``[{kind, fraction}]``. Rank order preserved, unknown kinds
         uncapped; plugin quota overrides merged first (one math path)."""
         return self.invoke("selection.quotas", {
-            "ranked": ranked, "budget": 0, "quotas": quotas,
+            "ranked": ranked,
+            "budget": sum(int(row.get("token_cost") or 0) for row in ranked),
+            "quotas": quotas,
         })
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.ranking-entry work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
@@ -543,9 +548,10 @@ class SCC:
     ) -> dict[str, Any]:
         """Budget-optimizer stage (§124 item 27) over caller rows
         ``[{id, value, token_cost, group}]``: value-density knapsack
-        (value/token_cost desc). At most one plugin declarer replaces
-        it with the full selected id list."""
-        return self.invoke("selection.optimize", {"ranked": ranked, "budget": 0})
+        (value/token_cost desc), unrestricted over the supplied rows. At
+        most one plugin declarer replaces it with the full selected id list."""
+        budget = sum(int(row.get("token_cost") or 0) for row in ranked)
+        return self.invoke("selection.optimize", {"ranked": ranked, "budget": budget})
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.selection-required work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     def selectionRequired(

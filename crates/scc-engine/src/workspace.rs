@@ -222,7 +222,8 @@ impl Engine<'_> {
 
     // trace:exempt reason=internal-detail
     pub fn invoke(&self, operation: &str, input: serde_json::Value) -> crate::Result<serde_json::Value> {
-        crate::invoke::invoke(&self.store.root, operation, input)
+        let config = load_config(&self.store.root)?;
+        crate::invoke::invoke_with(&self.store.root, self.store, &config, operation, input)
     }
 
     // trace:exempt reason=internal-detail
@@ -247,7 +248,7 @@ impl Engine<'_> {
                 drifted.join(", ")
             )));
         }
-        crate::invoke::invoke(&self.store.root, operation, input)
+        crate::invoke::invoke_with(&self.store.root, self.store, &config, operation, input)
     }
 }
 

@@ -158,7 +158,7 @@ pub fn enrich_task_pack(
     hook: bool,
     scorer: Option<&dyn scc_context::rank::SemanticScorer>,
     reranker: Option<&dyn scc_context::rank::Reranker>,
-) -> EnrichedPack {
+) -> crate::Result<EnrichedPack> {
     let mut pack = engine.ctx().task_context_with_rankers(
         goal,
         files,
@@ -188,7 +188,8 @@ pub fn enrich_task_pack(
             }
         }
     }
-    let sections = crate::plugins::context_sections(root, config, goal, files, symbols);
+    let (sections, notes) = crate::plugins::context_sections(root, config, goal, files, symbols)?;
+    pack.warnings.extend(notes);
     let base = pack.content.clone();
     pack.content.push_str(&sections);
     pack.content.push_str(&beads);
@@ -198,7 +199,7 @@ pub fn enrich_task_pack(
     // fold into base so assemble() keeps them under budget accounting.
     let mut base_with_sections = base;
     base_with_sections.push_str(&sections);
-    EnrichedPack { pack, base: base_with_sections, beads, hindsight }
+    Ok(EnrichedPack { pack, base: base_with_sections, beads, hindsight })
 }
 
 /// THE one complete task artifact builder. Transports pass the opened
@@ -214,7 +215,7 @@ pub fn build_task_context(
     scorer: Option<&dyn scc_context::rank::SemanticScorer>,
     reranker: Option<&dyn scc_context::rank::Reranker>,
 ) -> crate::Result<TaskContextArtifact> {
-    let mut ep = enrich_task_pack(engine, config, root, &req.goal, &req.files, &req.symbols, req.budget, req.hook, scorer, reranker);
+    let mut ep = enrich_task_pack(engine, config, root, &req.goal, &req.files, &req.symbols, req.budget, req.hook, scorer, reranker)?;
     let hard_cap: Option<usize> = if req.hook { Some(req.budget.unwrap_or(1500).min(1500)) } else { req.budget };
     let ctx = engine.ctx();
     let ledger_store = scc_context::context_ledger::ContextLedgerStore::new(engine.store);
@@ -282,7 +283,7 @@ pub fn build_enriched_task_pack(
     scorer: Option<&dyn scc_context::rank::SemanticScorer>,
     reranker: Option<&dyn scc_context::rank::Reranker>,
 ) -> crate::Result<scc_context::ContextPack> {
-    Ok(enrich_task_pack(engine, config, root, &req.goal, &req.files, &req.symbols, req.budget, req.hook, scorer, reranker).pack)
+    Ok(enrich_task_pack(engine, config, root, &req.goal, &req.files, &req.symbols, req.budget, req.hook, scorer, reranker)?.pack)
 }
 
 #[cfg(test)]
