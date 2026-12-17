@@ -36,7 +36,8 @@ pub struct ResolveReport {
     pub remaining_candidates: usize,
     /// Backends that were available and used.
     pub backends_used: Vec<String>,
-    /// Backends unavailable (not installed) — degraded, not fatal.
+    /// Backends unavailable (binary or runtime not installed: no pyright,
+    /// no usable TypeScript for tsserver) — degraded, not fatal.
     pub backends_missing: Vec<String>,
 }
 
@@ -94,9 +95,20 @@ pub fn resolve_repository(
     }
 
     let is_ts = |f: &str| {
-        f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx")
+        f.ends_with(".ts")
+            || f.ends_with(".tsx")
+            || f.ends_with(".mts")
+            || f.ends_with(".cts")
+            || f.ends_with(".js")
+            || f.ends_with(".jsx")
+            || f.ends_with(".mjs")
+            || f.ends_with(".cjs")
     };
-    let py_files: Vec<&str> = files.iter().filter(|(f, _)| f.ends_with(".py")).map(|(f, _)| f.as_str()).collect();
+    let py_files: Vec<&str> = files
+        .iter()
+        .filter(|(f, _)| f.ends_with(".py") || f.ends_with(".pyi"))
+        .map(|(f, _)| f.as_str())
+        .collect();
     let ts_files: Vec<&str> = files.iter().filter(|(f, _)| is_ts(f)).map(|(f, _)| f.as_str()).collect();
 
     let mut run_backend = |backend: &str, file_list: &[&str]| -> Result<(), String> {
@@ -118,7 +130,11 @@ pub fn resolve_repository(
                 let r = crate::lsp_ts::start_tsserver(root);
                 match r {
                     Ok(r) => Box::new(r),
-                    Err(e) if e.contains("tsserver not found") => {
+                    Err(e)
+                        if e.contains("tsserver not found")
+                            || e.contains("Could not find a valid TypeScript installation")
+                            || e.contains("no other valid TypeScript installation was found") =>
+                    {
                         report.backends_missing.push("tsserver".into());
                         return Ok(());
                     }
@@ -377,7 +393,7 @@ impl SemanticResolver for PluginResolver {
 /// this blanket impl avoids changing those public types.
 impl SemanticResolver for crate::lsp::LspResolver {
     fn supports(&self, file: &str) -> bool {
-        file.ends_with(".py")
+        file.ends_with(".py") || file.ends_with(".pyi")
     }
 
     fn resolve(&mut self, store: &Store, file: &str) -> Result<LspResult, String> {
@@ -389,8 +405,12 @@ impl SemanticResolver for crate::lsp_ts::TsLspResolver {
     fn supports(&self, file: &str) -> bool {
         file.ends_with(".ts")
             || file.ends_with(".tsx")
+            || file.ends_with(".mts")
+            || file.ends_with(".cts")
             || file.ends_with(".js")
             || file.ends_with(".jsx")
+            || file.ends_with(".mjs")
+            || file.ends_with(".cjs")
     }
 
     fn resolve(&mut self, store: &Store, file: &str) -> Result<LspResult, String> {
@@ -425,10 +445,19 @@ mod tests {
         // itself is covered by the CLI integration tests
         assert!(is_ts_helper("src/a.ts"));
         assert!(is_ts_helper("src/b.jsx"));
-        assert!(!is_ts_helper("src/c.py"));
+        assert!(is_ts_helper("src/c.mjs"));
+        assert!(is_ts_helper("src/d.cjs"));
+        assert!(!is_ts_helper("src/e.py"));
     }
 
     fn is_ts_helper(f: &str) -> bool {
-        f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js") || f.ends_with(".jsx")
+        f.ends_with(".ts")
+            || f.ends_with(".tsx")
+            || f.ends_with(".mts")
+            || f.ends_with(".cts")
+            || f.ends_with(".js")
+            || f.ends_with(".jsx")
+            || f.ends_with(".mjs")
+            || f.ends_with(".cjs")
     }
 }

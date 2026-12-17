@@ -77,11 +77,16 @@ jobs:
       # continue-on-error. The gate fails CI when verification fails.
       - name: Install TraceLayer (pinned)
         # tracelayer 0.2.40 declares `tree-sitter-language-pack>=0.3` with no
-        # upper bound; pack 2.x dropped the top-level `get_parser` export, so
-        # `trace verify` dies with ImportError at tracelayer/symbols/base.py:19
-        # (via engine.py:368 `_process_file`) on the first file it sees. Hold
-        # the pack below 2.0 so the gate can actually run.
-        run: uv tool install --with 'tree-sitter-language-pack<2' tracelayer==0.2.40
+        # upper bound, and both ends of that range break the gate:
+        #   * 2.x dropped the top-level `get_parser` export -> ImportError at
+        #     tracelayer/symbols/base.py:19 (via engine.py:368) on the first
+        #     file indexed;
+        #   * 1.x ships a rust grammar that folds a doc comment into the
+        #     item's span, so a marker between the doc comment and its `fn` is
+        #     no longer "before" that symbol -> TL003 for 84 markers in
+        #     crates/scc-indexer/src/resolve.rs.
+        # 0.13.0 satisfies the declared requirement and attaches every marker.
+        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==0.13.0
       - name: Trace policy gate
         run: |
           export PATH="$HOME/.local/bin:$PATH"

@@ -356,6 +356,7 @@ pub fn build_regions(
 /// service weights). See the module docs for the signal list.
 // trace:v1 id=impl.scc.clustering.merge work=WORK-SCC-005 satisfies=REQ-SCC-IR
 // trace:v1 id=impl.scc.clustering.sizecap work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+// trace:v1 id=impl.scc.clustering.prod-test-split work=WORK-SI-MMMJA4G6 satisfies=REQ-SCC-IR
 pub fn cluster_components(
     graph: &RealityGraph,
     store: &Store,
@@ -745,6 +746,44 @@ pub fn cluster_components(
         }
         if set.len() >= 2 {
             add_pair_weight(&mut w, &idx, &set, crate::archetype::PRIOR_WEIGHT);
+        }
+    }
+
+    // ---- production/test hard split: a region holding production files
+    // never merges with a region holding no production file (and vice
+    // versa). Test suites import the code they verify — the strongest
+    // signal two things are *different* (the code never imports the
+    // test) — so without this the call/flow/co-change weight between a
+    // suite and its subject glues them into one component and `impact`
+    // answers everything. Unlike the cross-unit soft constraint this is
+    // absolute: the pair's weight is zeroed, so neither pass-1 max-linkage
+    // nor pass-2 sum-linkage can ever merge them. Mixed regions (a flat
+    // package module riding along with its test files) keep merging
+    // normally — only clean-cut cases split. Deterministic: region index
+    // order, and `is_production_path` is a pure path-segment match. ----
+    let mut is_prod_region: Vec<bool> = vec![true; n];
+    for (rname, files) in &files_in_region {
+        let Some(&ri) = idx.get(rname.as_str()) else { continue };
+        let mut has_prod = false;
+        for fid in files {
+            let prod = graph
+                .entities
+                .get(fid)
+                .map(|e| crate::components::is_production_path(&e.name))
+                .unwrap_or(true);
+            if prod {
+                has_prod = true;
+                break;
+            }
+        }
+        is_prod_region[ri] = has_prod;
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if is_prod_region[i] != is_prod_region[j] {
+                w[i][j] = 0;
+                w[j][i] = 0;
+            }
         }
     }
 
@@ -1368,6 +1407,49 @@ fn hier_rel(parts: &[&str]) -> String {
     format!("{HIER_RELPREFIX}{}", &h.finalize().to_hex()[..12])
 }
 
+/// Short deterministic name for a SERVICE cluster with no single shared
+/// deployment unit: longest common directory prefix of its member component
+/// names, else the dominant top-level path segment (most members,
+/// lexicographic tie-break), never a `+`-joined member path list. The id
+/// input stays short and bounded; full membership lives in `attributes.members`.
+// trace:exempt reason=internal-detail
+fn service_fallback_name(members: &[usize], comps: &[scc_core::Entity]) -> String {
+    let mut names: Vec<&str> = members.iter().map(|i| comps[*i].name.as_str()).collect();
+    names.sort_unstable();
+    let segs: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').collect()).collect();
+    let mut common: Vec<&str> = Vec::new();
+    if let Some(first) = segs.first() {
+        'outer: for (k, &seg) in first.iter().enumerate() {
+            for other in segs.iter().skip(1) {
+                if other.get(k) != Some(&seg) {
+                    break 'outer;
+                }
+            }
+            common.push(seg);
+        }
+    }
+    if !common.is_empty() {
+        return common.join("/");
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in &names {
+        if let Some(seg) = name.split('/').next() {
+            *counts.entry(seg).or_insert(0) += 1;
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for (seg, count) in counts {
+        if best.is_none_or(|(bseg, bcount)| {
+            count > bcount || (count == bcount && seg < bseg)
+        }) {
+            best = Some((seg, count));
+        }
+    }
+    best.map(|(seg, _)| seg.to_string())
+        .or_else(|| names.first().map(|n| (*n).to_string()))
+        .unwrap_or_else(|| "service".to_string())
+}
+
 /// Pass-2 service compilation: components (pass-1 clusters) merge again by
 /// sum-linkage at SERVICE_THRESHOLD into SERVICE containers. The flat
 /// component list is untouched — services are extra entities of kind
@@ -1394,23 +1476,23 @@ pub fn compile_services(
         unions.entry(dsu.find(i)).or_default().push(i);
     }
     let repo = &store.repo_id;
+    let mut taken: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for members in unions.values() {
         if members.len() < 2 {
             continue;
         }
-        // shared deployment unit -> the unit's name; else sorted names
+        // shared deployment unit -> the unit's name; else a short prefix name
         let dus: BTreeSet<&String> = members
             .iter()
             .filter_map(|i| parent_per_comp.get(comps[*i].name.as_str()))
             .collect();
-        let name = if dus.len() == 1 {
+        let base = if dus.len() == 1 {
             dus.into_iter().next().unwrap().clone()
         } else {
-            let mut names: Vec<String> =
-                members.iter().map(|i| comps[*i].name.clone()).collect();
-            names.sort();
-            names.join("+")
+            service_fallback_name(members, comps)
         };
+        let name = dedup_cluster_name(&taken, &base, &[]);
+        taken.insert(name.clone(), Vec::new());
         let id = scc_core::entity_id(repo, kinds::SERVICE, &name);
         let mut e = scc_core::Entity::new(id.clone(), kinds::SERVICE, name.clone());
         e.attr("layer", json!(LAYER_SERVICE));
@@ -1762,6 +1844,168 @@ mod tests {
             "merged component keeps both dirs as priors"
         );
         assert_eq!(merged.attributes["layer"], serde_json::json!(LAYER_COMPONENT));
+    }
+    #[test]
+    // trace:v1 id=test.scc.clustering.prod-test-split verifies=REQ-SCC-IR exercises=impl.scc.clustering.prod-test-split
+    fn test_region_never_merges_into_production_region() {
+        // #24: a test suite importing the code it verifies must not merge
+        // into the production component — the call (+2) plus shared store
+        // writes (+4) reach MERGE_THRESHOLD, but the one-way test->prod
+        // coupling is the strongest signal two things are *different*.
+        let (store, _t) = store_for();
+        let repo = store.repo_id.clone();
+        let sa = insert_file_with_symbols(&store, "src/app.py", &["create_app"]);
+        let sb = insert_file_with_symbols(&store, "tests/test_app.py", &["test_app"]);
+        let mut te = Entity::new(
+            entity_id(&repo, kinds::TEST, "tests/test_app.py::test_app"),
+            kinds::TEST,
+            "test_app",
+        );
+        te.attr("file", serde_json::json!("tests/test_app.py"));
+        store
+            .insert_entity(&te, &["tests/test_app.py".into()])
+            .unwrap();
+        // shared store writes: app + test write the same store (+4)
+        let db = entity_id(&repo, kinds::DATA_STORE, "db");
+        store
+            .insert_entity(&Entity::new(db.clone(), kinds::DATA_STORE, "db"), &["src/app.py".into()])
+            .unwrap();
+        for (i, sym) in [sa[0].clone(), sb[0].clone()].iter().enumerate() {
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("rel:w:{i}"),
+                        sym.clone(),
+                        predicates::WRITES,
+                        db.clone(),
+                        Provenance::Extracted,
+                    ),
+                    "src/app.py",
+                )
+                .unwrap();
+        }
+        // test_app -> create_app (the suite imports its subject, +2)
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:call",
+                    sb[0].clone(),
+                    predicates::CALLS,
+                    sa[0].clone(),
+                    Provenance::Extracted,
+                ),
+                "tests/test_app.py",
+            )
+            .unwrap();
+        let comps = compile(&store);
+        let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
+        assert!(
+            names.contains(&"src"),
+            "production region stays its own component: {names:?}"
+        );
+        assert!(
+            names.contains(&"tests"),
+            "test region stays its own component: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains('+')),
+            "no glued component despite weight 6: {names:?}"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn service_names_are_short_prefixes_not_joined_member_paths() {
+        // #80: a service with no single shared deployment unit must not name
+        // itself by joining member component paths with '+'.
+        let (store, _t) = store_for();
+        let repo = store.repo_id.clone();
+        let names = [
+            ".trace",
+            "crates/scc-cli/Cargo.toml",
+            "crates/scc-graph",
+            "npm/cli",
+            "root",
+            "fixtures",
+            "fixtures/ts-facts-service",
+        ];
+        let comps: Vec<Entity> = names
+            .iter()
+            .map(|name| {
+                let e = Entity::new(scc_core::component_id(&repo, name), kinds::COMPONENT, *name);
+                store.insert_entity(&e, &[]).unwrap();
+                e
+            })
+            .collect();
+        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        for (a, b) in [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (5, 6),
+        ] {
+            w[a][b] = SERVICE_THRESHOLD;
+            w[b][a] = SERVICE_THRESHOLD;
+        }
+        let cross = vec![vec![false; comps.len()]; comps.len()];
+        compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
+
+        let services = store.entities_by_kind(kinds::SERVICE).unwrap();
+        let service_names: BTreeSet<&str> = services.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            service_names.contains("crates"),
+            "dominant prefix: {service_names:?}"
+        );
+        assert!(
+            service_names.contains("fixtures"),
+            "common prefix: {service_names:?}"
+        );
+        assert!(
+            services
+                .iter()
+                .all(|e| !e.name.contains('+') && e.name.len() <= 20),
+            "short names only: {service_names:?}"
+        );
+        let crates = services.iter().find(|e| e.name == "crates").unwrap();
+        assert_eq!(
+            crates.attributes["members"].as_array().unwrap().len(),
+            5,
+            "full membership stays in attributes.members"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn service_name_collisions_get_a_deterministic_suffix() {
+        // Two distinct service clusters deriving the same short prefix must
+        // keep distinct ids instead of overwriting each other.
+        let (store, _t) = store_for();
+        let repo = store.repo_id.clone();
+        let names = ["lib/a", "lib/b", "lib/c", "lib/d"];
+        let comps: Vec<Entity> = names
+            .iter()
+            .map(|name| {
+                let e = Entity::new(scc_core::component_id(&repo, name), kinds::COMPONENT, *name);
+                store.insert_entity(&e, &[]).unwrap();
+                e
+            })
+            .collect();
+        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        for (a, b) in [(0, 1), (2, 3)] {
+            w[a][b] = SERVICE_THRESHOLD;
+            w[b][a] = SERVICE_THRESHOLD;
+        }
+        let cross = vec![vec![false; comps.len()]; comps.len()];
+        compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
+        let mut service_names: Vec<String> = store
+            .entities_by_kind(kinds::SERVICE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        service_names.sort();
+        assert_eq!(service_names, vec!["lib".to_string(), "lib~2".to_string()]);
     }
 
     #[test]
