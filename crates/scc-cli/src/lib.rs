@@ -115,10 +115,12 @@ pub fn open_store(root: &Path) -> Result<Store> {
     Ok(Store::open(&db_path(root), root)?)
 }
 
-/// Ensure `.scc/` is gitignored so the index cache never pollutes the
-/// repo's own git status or gets committed — except committable project
-/// files (`intent.yaml`, `plugins.toml`, `plugins.lock`). Delegates to the
-/// engine; the preserved-file list lives there.
+/// Ensure `.scc/` is ignored so the index cache never pollutes the repo's
+/// git status or gets committed — except committable project files
+/// (`intent.yaml`, `plugins.toml`, `plugins.lock`). In a git checkout the
+/// rules go to the untracked `<git-dir>/info/exclude`, so `init`/`index`
+/// never leave the working tree modified. Delegates to the engine; the
+/// target resolution and preserved-file list live there.
 // trace:v1 id=impl.crates-scc-cli-src-lib.ensure-scc-ignored work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn ensure_scc_ignored(root: &Path) {
     scc_engine::workspace::ensure_scc_ignored(root)

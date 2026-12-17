@@ -27,6 +27,12 @@ noise-model fixes — no new features.
   meaningful paragraph only, and caps at 500 chars.
 - **Python public API.** Module-level `test_*` functions are no longer
   emitted as `PublicExport` (they are already `TEST` entities).
+- **`init`/`index` leave the worktree clean.** The `.scc/` ignore rules
+  (`.scc/*` plus the `!` re-includes) now go to the untracked
+  `<git-dir>/info/exclude` — the shared git dir for linked worktrees —
+  instead of rewriting the tracked `.gitignore`, so a fresh checkout stays
+  clean and the first recorded revision is a bare `<sha>`, not
+  `<sha>-dirty` (#33).
 
 ## [0.2.11] — 2026-10-06
 
