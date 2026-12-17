@@ -82,6 +82,15 @@ fn entity_id_role(view: &TrustedGraphView, id: &str) -> &'static str {
         .unwrap_or("production")
 }
 
+/// Invocation surfaces built from trusted relationships and stale-path
+/// filtered entities (raw `invocation_surfaces(graph)` sees stale facts).
+// trace:exempt reason=internal-detail
+fn trusted_invocation_surfaces(
+    view: &TrustedGraphView,
+) -> Vec<scc_core::InvocationSurface> {
+    scc_graph::flows::invocation_surfaces_trusted(view)
+}
+
 /// Scope-filtered entity iteration: architecture sections use this
 /// instead of `view.entities_of_kind`. Structural kinds are never
 /// filtered by callers (components/files list every role, labeled).
@@ -221,7 +230,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
                     .find(|r| {
                         matches!(
                             r.get("provenance").and_then(|p| p.as_str()),
-                            Some("Declared") | Some("Resolved")
+                            Some("DECLARED") | Some("RESOLVED")
                         )
                     })
                     .or_else(|| a.first())
@@ -502,7 +511,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
         .iter()
         .map(|e| (e.name.clone(), e.kind.clone()))
         .collect();
-    for s in scc_graph::flows::invocation_surfaces(view.graph) {
+    for s in trusted_invocation_surfaces(view) {
         if scope == AtlasScope::Production && entity_id_role(view, &s.symbol) != "production" {
             *scoped_out.entry("entrypoints".into()).or_default() += 1;
             continue;
@@ -519,7 +528,12 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
             symbol: s.symbol.clone(),
         });
     }
-    entrypoints.sort_by(|a, b| a.name.cmp(&b.name));
+    entrypoints.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
 
     // ---- contracts (Wave 9: first-class, typed) ----
     let mut contracts: Vec<scc_core::Contract> = Vec::new();
@@ -628,13 +642,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
             continue;
         }
         if scope == AtlasScope::Production {
-            let self_prod = t
-                .attributes
-                .get("file")
-                .and_then(|v| v.as_str())
-                .and_then(scc_graph::components::path_role)
-                .map(|r| r == "production")
-                .unwrap_or(false);
+            let self_prod = matches!(placed_role(view, t), Some("production"));
             let parts_prod = participants_production(view, &participant_ids).unwrap_or(true);
             if !self_prod && !parts_prod {
                 *scoped_out.entry("contracts".into()).or_default() += 1;
@@ -660,13 +668,7 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
     // CONFIGURED_BY; consumers = READS edges + the configured-by symbols)
     for c in view.entities_of_kind(scc_core::kinds::CONFIGURATION) {
         if scope == AtlasScope::Production {
-            let self_prod = c
-                .attributes
-                .get("file")
-                .and_then(|v| v.as_str())
-                .and_then(scc_graph::components::path_role)
-                .map(|r| r == "production")
-                .unwrap_or(false);
+            let self_prod = matches!(placed_role(view, c), Some("production"));
             if !self_prod {
                 let mut party: Vec<String> = view
                     .out_pred(&c.id, scc_core::predicates::CONFIGURED_BY)
@@ -959,6 +961,18 @@ pub fn build_atlas_scoped(ctx: &ContextCompiler, scope: AtlasScope) -> SystemAtl
     let mut async_boundaries: BTreeSet<String> = BTreeSet::new();
     for g in store.flow_graphs().unwrap_or_default() {
         if g.kind != scc_core::FlowKind::Sequence {
+            continue;
+        }
+        let stale = g
+            .nodes
+            .iter()
+            .any(|n| n.evidence.iter().any(|ev| view.is_stale_evidence(ev)))
+            || g.edges
+                .iter()
+                .any(|e| e.evidence.iter().any(|ev| view.is_stale_evidence(ev)))
+            || g.nodes.iter().any(|n| view.is_stale_actor(&n.actor));
+        if stale {
+            *scoped_out.entry("flows".into()).or_default() += 1;
             continue;
         }
         if !keep_flow(
@@ -1722,7 +1736,7 @@ fn compute_coverage(ctx: &ContextCompiler) -> BTreeMap<String, String> {
     );
 
     // ---- invocation surfaces ----
-    let surfaces = scc_graph::flows::invocation_surfaces(view.graph);
+    let surfaces = trusted_invocation_surfaces(view);
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     for s in &surfaces {
         *by_kind.entry(s.kind.as_str()).or_insert(0) += 1;
@@ -1856,7 +1870,17 @@ pub fn render_atlas(
                     let n = seen_ep_names.entry(key).or_insert(0);
                     *n += 1;
                     let label = if *n > 1 {
-                        let file = e.symbol.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("");
+                        let file = ctx
+                            .view
+                            .entity(&e.symbol)
+                            .and_then(|s| s.attributes.get("file"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                let rest = e.symbol.split_once("/symbol/")?.1;
+                                rest.rsplit_once('/').map(|(f, _)| f.to_string())
+                            })
+                            .unwrap_or_default();
                         format!("{} ({})", e.name, file)
                     } else {
                         e.name.clone()
@@ -3653,6 +3677,273 @@ mod tests {
         assert!(
             !ops.contains(&"test_serve"),
             "test export filtered: {ops:?}"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.atlas-purpose-provenance verifies=REQ-SCC-CTX exercises=impl.scc.atlas-scoped
+    fn atlas_purpose_prefers_declared_claims_and_keeps_production_topics() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+
+        let comp_id = scc_core::component_id(&repo, "svc");
+        let mut comp = Entity::new(comp_id, kinds::COMPONENT, "svc");
+        comp.attr(
+            "responsibility",
+            serde_json::json!([
+                {"text": "inferred guess", "provenance": "INFERRED", "confidence": 1.0},
+                {"text": "declared purpose", "provenance": "DECLARED", "confidence": 1.0}
+            ]),
+        );
+        comp.attr(
+            "implementation",
+            serde_json::json!({"paths": ["api/app.py"], "symbols": []}),
+        );
+        store.replace_components(&[comp]).unwrap();
+
+        let topic_id = entity_id(&repo, kinds::TOPIC, "orders.created");
+        let mut topic = Entity::new(topic_id.clone(), kinds::TOPIC, "orders.created");
+        topic.attr("file", serde_json::json!("api/app.py"));
+        store.insert_entity(&topic, &["api/app.py".into()]).unwrap();
+        let pub_id = symbol_id(&repo, "fixtures/foo/app.py", "publish_order");
+        let mut pub_sym = Entity::new(pub_id.clone(), kinds::SYMBOL, "publish_order");
+        pub_sym.attr("file", serde_json::json!("fixtures/foo/app.py"));
+        store.insert_entity(&pub_sym, &["fixtures/foo/app.py".into()]).unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:publish",
+                    pub_id,
+                    predicates::PUBLISHES,
+                    topic_id,
+                    Provenance::Extracted,
+                ),
+                "fixtures/foo/app.py",
+            )
+            .unwrap();
+
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let atlas = build_atlas(&ctx);
+        let svc = atlas
+            .components
+            .iter()
+            .find(|c| c.name == "svc")
+            .expect("component");
+        assert_eq!(svc.purpose, "declared purpose");
+        assert!(
+            atlas
+                .contracts
+                .iter()
+                .any(|c| c.kind == "event" && c.operations.iter().any(|o| o == "orders.created")),
+            "production topic with fixture publisher must stay: {:?}",
+            atlas.contracts
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.atlas-duplicate-entrypoints verifies=REQ-SCC-CTX exercises=impl.scc.atlas.render
+    fn atlas_duplicate_entrypoints_label_their_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        for path in ["api/app.py", "web/app.py"] {
+            let sid = symbol_id(&repo, path, "handler");
+            let mut s = Entity::new(sid, kinds::SYMBOL, "handler");
+            s.attr("file", serde_json::json!(path));
+            s.attr("kind", serde_json::json!("function"));
+            s.attr("entrypoints", serde_json::json!(["main-guard"]));
+            store.insert_entity(&s, &[path.to_string()]).unwrap();
+        }
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let atlas = build_atlas(&ctx);
+        let rendered = render_atlas(&ctx, &atlas, 100_000, false);
+        let handlers: Vec<_> = atlas
+            .entrypoints
+            .iter()
+            .filter(|e| e.name == "handler" && e.kind == "entrypoint")
+            .collect();
+        assert_eq!(handlers.len(), 2, "both handlers must be entrypoints: {handlers:?}");
+        let file_of = |symbol: &str| {
+            ctx.view
+                .entity(symbol)
+                .and_then(|s| s.attributes.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let first_file = file_of(&handlers[0].symbol);
+        let second_file = file_of(&handlers[1].symbol);
+        assert_ne!(first_file, second_file, "handlers must live in distinct files");
+        assert!(
+            rendered
+                .content
+                .contains(&format!("handler ({second_file})")),
+            "duplicate entrypoint must be labeled with its own file {second_file}: {}",
+            rendered.content
+        );
+        assert!(
+            !rendered
+                .content
+                .contains(&format!("handler ({first_file})")),
+            "duplicate entrypoint must not be labeled with the first handler's file {first_file}: {}",
+            rendered.content
+        );
+        assert!(
+            !rendered.content.contains("handler (handler)"),
+            "symbol name must not be used as file label: {}",
+            rendered.content
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.atlas-stale-records verifies=REQ-SCC-CTX exercises=impl.scc.atlas-scoped,impl.scc.flows.surfaces
+    fn atlas_excludes_stale_flow_graphs_and_invocation_surfaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        store
+            .insert_evidence(&scc_core::Evidence::source("ev:stale", "src/stale.py"))
+            .unwrap();
+        store
+            .insert_evidence(&scc_core::Evidence::source("ev:rel", "src/rel_stale.py"))
+            .unwrap();
+
+        let comp_id = scc_core::component_id(&repo, "svc");
+        let mut comp = Entity::new(comp_id.clone(), kinds::COMPONENT, "svc");
+        comp.attr(
+            "implementation",
+            serde_json::json!({"paths": ["src/actor_stale.py"], "symbols": []}),
+        );
+        let fresh_comp_id = scc_core::component_id(&repo, "fresh-svc");
+        let mut fresh_comp = Entity::new(fresh_comp_id.clone(), kinds::COMPONENT, "fresh-svc");
+        fresh_comp.attr(
+            "implementation",
+            serde_json::json!({"paths": ["src/fresh.py"], "symbols": []}),
+        );
+        store.replace_components(&[comp, fresh_comp]).unwrap();
+
+        // Stale path without stale entity evidence still hides the symbol.
+        let stale_sym_id = symbol_id(&repo, "src/stale.py", "handler");
+        let mut stale_sym = Entity::new(stale_sym_id.clone(), kinds::SYMBOL, "handler");
+        stale_sym.attr("file", serde_json::json!("src/stale.py"));
+        stale_sym.attr("kind", serde_json::json!("function"));
+        stale_sym.attr("exported", serde_json::json!(true));
+        store
+            .insert_entity(&stale_sym, &["src/stale.py".into()])
+            .unwrap();
+
+        // Fresh symbol whose invocation relationship carries stale evidence.
+        let queued_sym_id = symbol_id(&repo, "src/fresh.py", "queued");
+        let mut queued_sym = Entity::new(queued_sym_id.clone(), kinds::SYMBOL, "queued");
+        queued_sym.attr("file", serde_json::json!("src/fresh.py"));
+        queued_sym.attr("kind", serde_json::json!("function"));
+        store
+            .insert_entity(&queued_sym, &["src/fresh.py".into()])
+            .unwrap();
+        let topic_id = entity_id(&repo, kinds::TOPIC, "jobs");
+        let mut topic = Entity::new(topic_id.clone(), kinds::TOPIC, "jobs");
+        topic.attr("file", serde_json::json!("src/fresh.py"));
+        store
+            .insert_entity(&topic, &["src/fresh.py".into()])
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:sub",
+                    queued_sym_id.clone(),
+                    predicates::SUBSCRIBES,
+                    topic_id,
+                    Provenance::Extracted,
+                )
+                .with_evidence(vec!["ev:rel".into()]),
+                "src/fresh.py",
+            )
+            .unwrap();
+
+        let actor_flow = scc_core::FlowGraph {
+            id: "flow:actor-stale".into(),
+            kind: scc_core::FlowKind::Sequence,
+            name: "actor-stale-flow".into(),
+            trigger: None,
+            nodes: vec![scc_core::FlowNode {
+                id: 0,
+                actor: comp_id,
+                operation: "handle".into(),
+                evidence: Vec::new(),
+            }],
+            edges: Vec::new(),
+            entrypoints: vec![0],
+            exits: Vec::new(),
+            provenance_summary: Default::default(),
+        };
+        let fresh_flow = scc_core::FlowGraph {
+            id: "flow:fresh".into(),
+            kind: scc_core::FlowKind::Sequence,
+            name: "fresh-flow".into(),
+            trigger: None,
+            nodes: vec![scc_core::FlowNode {
+                id: 0,
+                actor: fresh_comp_id,
+                operation: "handle".into(),
+                evidence: Vec::new(),
+            }],
+            edges: Vec::new(),
+            entrypoints: vec![0],
+            exits: Vec::new(),
+            provenance_summary: Default::default(),
+        };
+        store.replace_flow_graphs(&[actor_flow, fresh_flow]).unwrap();
+
+        let loaded = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = ContextCompiler::new(
+            &store,
+            &loaded,
+            crate::ContextSettings::default(),
+            vec![
+                "src/stale.py".into(),
+                "src/rel_stale.py".into(),
+                "src/actor_stale.py".into(),
+            ],
+        );
+        let atlas = build_atlas(&ctx);
+        assert!(
+            atlas.flows.iter().any(|f| f.name == "fresh-flow"),
+            "fresh control flow missing: {:?}",
+            atlas.flows
+        );
+        assert!(
+            !atlas.flows.iter().any(|f| f.name == "actor-stale-flow"),
+            "stale actor flow graph leaked: {:?}",
+            atlas.flows
+        );
+        assert!(
+            !atlas.entrypoints.iter().any(|e| e.symbol == stale_sym_id),
+            "stale-path symbol leaked as invocation surface: {:?}",
+            atlas.entrypoints
+        );
+        assert!(
+            !atlas.entrypoints.iter().any(|e| e.symbol == queued_sym_id),
+            "stale relationship seeded invocation surface: {:?}",
+            atlas.entrypoints
         );
     }
 }
