@@ -1140,7 +1140,7 @@ impl<'a> Writer<'a> {
                         let data_id = entity_id(
                             self.repo_id,
                             kinds::DATA_ENTITY,
-                            &format!("{}.{}", binding_key, target),
+                            &format!("{}.{}.{}", sr.store, target, binding_key),
                         );
                         let mut de = scc_core::Entity::new(data_id.clone(), kinds::DATA_ENTITY, target.clone());
                         de.attr("store", serde_json::json!(binding_key.clone()));

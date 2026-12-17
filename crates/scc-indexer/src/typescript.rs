@@ -471,6 +471,10 @@ impl LanguageExtractor for TypeScriptExtractor {
         // and amqplib `channel.consume(...)` — store refs with SUBSCRIBES
         // semantics, so the atlas seeds Queue invocation surfaces.
         out.store_refs.extend(queue_consumers(&root, src, &out.imports));
+        // Imported store objects (`import { prisma } from "../shared/db"`)
+        // share one identity across every file that imports the same module
+        // export; locals without an import key stay scoped by the writer.
+        assign_import_store_keys(&mut out, &file.path);
 
         // Module-level mutable globals (`let x = ...`) are STATE facts owned
         // by the module symbol (file stem). Ensure that symbol exists unless
@@ -3477,6 +3481,70 @@ fn chain_parts(function: &Node, src: &[u8]) -> Option<(ChainRoot, Vec<String>)> 
     }
 }
 
+/// Canonical module key for a relative TS import (`api/../shared/db` →
+/// `shared/db`) so independent files importing the same module share it.
+fn canonical_ts_module(path: &str, module: &str) -> String {
+    if !module.starts_with('.') {
+        return module.to_string();
+    }
+    let base = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = if base.is_empty() {
+        Vec::new()
+    } else {
+        base.split('/').collect()
+    };
+    for seg in module.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let mut out = parts.join("/");
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+        if let Some(stripped) = out.strip_suffix(ext) {
+            out = stripped.to_string();
+            break;
+        }
+    }
+    if let Some(stripped) = out.strip_suffix("/index") {
+        out = stripped.to_string();
+    }
+    out
+}
+
+fn assign_import_store_keys(out: &mut ExtractedFile, path: &str) {
+    for sr in &out.store_refs {
+        let fp = crate::model::store_ref_fingerprint(sr);
+        if out.store_keys.contains_key(&fp) {
+            continue;
+        }
+        let Some(imp) = out.imports.iter().find(|imp| {
+            imp.names
+                .iter()
+                .any(|(local, _)| local == &sr.store)
+        }) else {
+            continue;
+        };
+        let Some((_, imported)) = imp
+            .names
+            .iter()
+            .find(|(local, _)| local == &sr.store)
+        else {
+            continue;
+        };
+        let module = canonical_ts_module(path, &imp.module);
+        let key = if imported == "*" {
+            format!("ts:import:{module}:*")
+        } else {
+            format!("ts:import:{module}:{imported}")
+        };
+        out.store_keys.insert(fp, key);
+    }
+}
+
 fn store_ref(function: &Node, call: &Node, src: &[u8], ctx: &Ctx) -> Option<(StoreRef, String)> {
     let (root, mut segments) = chain_parts(function, src)?;
     // `this.db.query(...)`: unwrap the instance prefix; the store is the
@@ -4641,6 +4709,47 @@ async function w() {
             .cloned()
             .unwrap();
         assert_eq!(fk0, fk1, "this.db shares key across methods");
+    }
+
+    #[test]
+    fn imported_store_refs_share_key_across_files() {
+        let key = |ef: &ExtractedFile| {
+            ef.store_keys
+                .get(&crate::model::store_ref_fingerprint(&ef.store_refs[0]))
+                .cloned()
+                .unwrap()
+        };
+        let api = extract(
+            "api/routes.ts",
+            r#"import { prisma } from "../shared/db";
+async function h() {
+  const record = await prisma.transcript.findUnique({ where: { id: 1 } });
+  return record;
+}
+"#,
+        );
+        let worker = extract(
+            "worker/indexer.ts",
+            r#"import { prisma } from "../shared/db";
+async function w() {
+  const record = await prisma.transcript.findUnique({ where: { id: 1 } });
+  return record;
+}
+"#,
+        );
+        assert_eq!(key(&api), "ts:import:shared/db:prisma");
+        assert_eq!(key(&worker), "ts:import:shared/db:prisma");
+
+        let other = extract(
+            "api/other.ts",
+            r#"import { prisma } from "../other/db";
+async function o() {
+  const record = await prisma.transcript.findUnique({ where: { id: 1 } });
+  return record;
+}
+"#,
+        );
+        assert_ne!(key(&api), key(&other));
     }
 
     #[test]
