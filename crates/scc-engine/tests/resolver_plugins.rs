@@ -3,6 +3,17 @@
 //! RESOLVED through the same validate-then-commit path as LSP backends.
 
 // trace:exempt reason=test-helper
+fn enable_plugins(root: &std::path::Path, ids: &[&str]) {
+    let dir = root.join(".scc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = ids.iter().map(|id| format!("    - {id}\n")).collect::<String>();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!("schema: 1\nplugins:\n  enabled:\n{list}"),
+    ).unwrap();
+}
+
+// trace:exempt reason=test-helper
 fn write_resolver_plugin(root: &std::path::Path) {
     let plugdir = root.join(".scc").join("plugins").join("acme.resolve");
     std::fs::create_dir_all(&plugdir).unwrap();
@@ -65,6 +76,9 @@ fn plugin_resolver_upgrades_extracted_edges() {
         .unwrap();
     drop(store);
     write_resolver_plugin(&root);
+    assert!(scc_indexer::resolver::PluginResolver::all(&root).is_empty(), "disabled resolver must not load");
+    enable_plugins(&root, &["acme.resolve"]);
+    assert_eq!(scc_indexer::resolver::PluginResolver::all(&root).len(), 1);
     let store = scc_engine::workspace::open_store(&root).unwrap();
     let files = scc_indexer::resolver::files_with_candidate_edges(&store, 500).unwrap();
     assert!(!files.is_empty(), "candidate file present");
@@ -158,6 +172,7 @@ fn plugin_invented_target_fails_file_cleanly() {
         b"import json, sys\nreq = json.load(sys.stdin)\nups = [dict(subject=c[\"subject\"], object=c[\"object\"], line=c[\"line\"], evidence=c[\"evidence\"], target=\"repo://nowhere/symbol/ghost\") for c in req[\"input\"][\"calls\"]]\nprint(json.dumps({\"output\": {\"upgrades\": ups}}))\n",
     )
     .unwrap();
+    enable_plugins(&root, &["acme.bad"]);
     let store = scc_engine::workspace::open_store(&root).unwrap();
     let files = scc_indexer::resolver::files_with_candidate_edges(&store, 500).unwrap();
     assert!(!files.is_empty(), "candidate file present");

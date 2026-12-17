@@ -654,8 +654,14 @@ struct ScipDoc {
 pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("scip: cannot read {}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("scip: invalid JSON in {}: {e}", path.display()))?;
+    import_scip_text(store, &text, &path.to_string_lossy())
+}
+
+/// SCIP import from already-read text; `source` is persisted as provenance.
+// trace:v1 id=impl.scc.indexer.adapters.import-scip-text work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<ImportReport, String> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("scip: invalid JSON in {source}: {e}"))?;
     let root = root
         .as_object()
         .ok_or("scip: top-level JSON must be an object")?;
@@ -677,7 +683,7 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
     let mut call_edges: HashSet<(String, String)> = HashSet::new();
     let mut import_edges: HashSet<(String, String)> = HashSet::new();
     let mut external_created: HashSet<String> = HashSet::new();
-    let source = path.to_string_lossy().to_string();
+    let source = source.to_string();
 
     let documents = root
         .get("documents")
@@ -927,8 +933,14 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
 pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("ccg: cannot read {}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("ccg: invalid JSON in {}: {e}", path.display()))?;
+    import_ccg_text(store, &text, &path.to_string_lossy())
+}
+
+/// CCG import from already-read text; `source` is persisted as provenance.
+// trace:v1 id=impl.scc.indexer.adapters.import-ccg-text work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<ImportReport, String> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("ccg: invalid JSON in {source}: {e}"))?;
     let root = root
         .as_object()
         .ok_or("ccg: top-level JSON must be an object")?;
@@ -937,7 +949,7 @@ pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
     atomic_import(store, "ccg", || {
     let mut report = ImportReport::default();
     let mut persisted = false;
-    let source = path.to_string_lossy().to_string();
+    let source = source.to_string();
     let layers = root
         .get("layers")
         .and_then(Value::as_object)

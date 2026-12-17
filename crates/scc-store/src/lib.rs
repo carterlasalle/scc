@@ -2526,11 +2526,12 @@ impl Store {
         if doomed.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let sp = self.nest()?;
         for id in &doomed {
-            tx.execute("DELETE FROM relationships WHERE id = ?1", [id])?;
+            self.conn
+                .execute("DELETE FROM relationships WHERE id = ?1", [id])?;
         }
-        tx.commit()?;
+        sp.commit()?;
         Ok(doomed.len() as u64)
     }
 

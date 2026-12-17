@@ -359,7 +359,6 @@ pub struct StageCounts {
     pub boundaries: usize,
 }
 
-// trace:exempt reason=internal-detail
 impl<'a> CompilationPipeline<'a> {
     // trace:exempt reason=internal-detail
     pub fn new(store: &'a Store) -> CompilationPipeline<'a> {
@@ -376,7 +375,7 @@ impl<'a> CompilationPipeline<'a> {
         self
     }
 
-    // trace:exempt reason=internal-detail
+    // trace:v1 id=impl.scc-graph.compilation-pipeline-run work=WORK-SCC-004 satisfies=REQ-SCC-IR
     pub fn run(self) -> Result<RecompileReport> {
         // invalidate epoch-keyed context caches before any derived write
         self.store
@@ -420,6 +419,11 @@ impl<'a> CompilationPipeline<'a> {
         let symbol_comp = symbol_component_map(&graph);
         let graphs = flowgraph::compile_flow_graphs(&graph, self.store, &intent, &symbol_comp)?;
         self.store.replace_flow_graphs(&graphs)?;
+        // Canonical FlowGraph branch edges are the branch evidence for the
+        // workflow projection: project them onto the stored sequence flows as
+        // the "branches" attribute workflow::compile_workflows consumes.
+        flowgraph::project_branches(&graphs, &mut all);
+        self.store.replace_flows(&all)?;
         let graph = RealityGraph::load(self.store)?;
         let mut lifecycles = lifecycle::compile_lifecycles(&graph, self.store)?;
         let mut workflows = workflow::compile_workflows(&graph, self.store)?;
@@ -446,6 +450,7 @@ impl<'a> CompilationPipeline<'a> {
         // STAGE 6: trust-boundary crossings (derived facts).
         let graph = RealityGraph::load(self.store)?;
         let crossings = boundaries::compile_boundaries(&graph, self.store)?;
+        let boundary_count = crossings.len();
         for (rel, src) in crossings {
             self.store.insert_relationship(&rel, &src)?;
         }
@@ -464,7 +469,7 @@ impl<'a> CompilationPipeline<'a> {
             flows: all.len(),
             invariants: invs.len(),
             drift: findings.len(),
-            boundaries: stored_comps.len(),
+            boundaries: boundary_count,
         })
     }
 }
@@ -656,6 +661,156 @@ mod tests {
         let p = dir.join(name);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn pipeline_projects_flowgraph_branch_evidence_to_workflow() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        for path in ["app.py", "svc.py"] {
+            store
+                .insert_entity(
+                    &Entity::new(
+                        scc_core::entity_id(&repo, scc_core::kinds::FILE, path),
+                        scc_core::kinds::FILE,
+                        path,
+                    ),
+                    &[path.to_string()],
+                )
+                .unwrap();
+        }
+        let main_id = scc_core::symbol_id(&repo, "app.py", "Svc.run");
+        let mut main = Entity::new(main_id.clone(), scc_core::kinds::SYMBOL, "Svc.run");
+        main.attr("file", serde_json::json!("app.py"));
+        main.attr("entrypoints", serde_json::json!(["main-guard"]));
+        main.attr("call_order", serde_json::json!({"self.save": 0}));
+        main.attr("call_blocks", serde_json::json!({"self.save": "if"}));
+        store.insert_entity(&main, &["app.py".to_string()]).unwrap();
+        let save_id = scc_core::symbol_id(&repo, "svc.py", "Svc.save");
+        let mut save = Entity::new(save_id.clone(), scc_core::kinds::SYMBOL, "Svc.save");
+        save.attr("file", serde_json::json!("svc.py"));
+        store.insert_entity(&save, &["svc.py".to_string()]).unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "call-save",
+                    main_id,
+                    scc_core::predicates::CALLS,
+                    save_id,
+                    scc_core::Provenance::Extracted,
+                ),
+                "app.py",
+            )
+            .unwrap();
+
+        CompilationPipeline::new(&store).run().unwrap();
+        let flows = store.flows().unwrap();
+        let seq = flows
+            .iter()
+            .find(|f| f.kind == scc_core::FlowKind::Sequence && f.name == "Svc.run")
+            .unwrap_or_else(|| panic!("missing sequence flow: {flows:?}"));
+        assert!(
+            seq.attributes
+                .get("branches")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("Svc.save")))
+                .unwrap_or(false),
+            "sequence flow must carry canonical branches attr: {:?}",
+            seq.attributes
+        );
+        let wf = flows
+            .iter()
+            .find(|f| f.kind == scc_core::FlowKind::Workflow && f.name == "Svc.run-workflow")
+            .unwrap_or_else(|| panic!("missing branch workflow: {flows:?}"));
+        assert_eq!(wf.attributes.get("branches"), seq.attributes.get("branches"));
+    }
+
+    #[test]
+    fn recompile_report_counts_boundary_crossings() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        for (path, sym) in [
+            ("services/web/app.py", "web_main"),
+            ("services/api/app.py", "api_main"),
+        ] {
+            let fid = scc_core::entity_id(&repo, scc_core::kinds::FILE, path);
+            store
+                .insert_entity(
+                    &Entity::new(fid.clone(), scc_core::kinds::FILE, path),
+                    &[path.to_string()],
+                )
+                .unwrap();
+            let sid = scc_core::symbol_id(&repo, path, sym);
+            let mut se = Entity::new(sid.clone(), scc_core::kinds::SYMBOL, sym);
+            se.attr("file", serde_json::json!(path));
+            store.insert_entity(&se, &[path.to_string()]).unwrap();
+            store
+                .insert_relationship(
+                    &Relationship::new(
+                        format!("contains-{path}"),
+                        fid,
+                        scc_core::predicates::CONTAINS,
+                        sid,
+                        scc_core::Provenance::Extracted,
+                    ),
+                    path,
+                )
+                .unwrap();
+        }
+        store
+            .replace_intent_claims(&[
+                (
+                    "component".to_string(),
+                    serde_json::json!({"name": "web", "paths": ["services/web"]}),
+                ),
+                (
+                    "component".to_string(),
+                    serde_json::json!({"name": "api", "paths": ["services/api"]}),
+                ),
+            ])
+            .unwrap();
+        for (name, dir_path) in [("web", "services/web"), ("api", "services/api")] {
+            let mut u = Entity::new(
+                scc_core::entity_id(&repo, scc_core::kinds::DEPLOYMENT_UNIT, name),
+                scc_core::kinds::DEPLOYMENT_UNIT,
+                name,
+            );
+            u.attr("build_context", serde_json::json!(dir_path));
+            store.insert_entity(&u, &[]).unwrap();
+        }
+        let web_sym = scc_core::symbol_id(&repo, "services/web/app.py", "web_main");
+        let api_sym = scc_core::symbol_id(&repo, "services/api/app.py", "api_main");
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "call-api",
+                    web_sym,
+                    scc_core::predicates::CALLS,
+                    api_sym,
+                    scc_core::Provenance::Extracted,
+                ),
+                "services/web/app.py",
+            )
+            .unwrap();
+
+        let rep = CompilationPipeline::new(&store).run().unwrap();
+        let stored_crossings = store
+            .all_relationships()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.predicate == scc_core::predicates::CROSSES_BOUNDARY)
+            .count();
+        assert!(stored_crossings >= 1, "native crossing must be compiled");
+        assert_eq!(
+            rep.boundaries, stored_crossings,
+            "report.boundaries must be crossing count, not component count"
+        );
     }
 
     #[test]

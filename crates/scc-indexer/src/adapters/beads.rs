@@ -114,10 +114,16 @@ fn parse_records(text: &str) -> Vec<BeadIssue> {
 
 /// Import beads records from a file (`.beads/issues.jsonl` or a `bd --json`
 /// capture).
-// trace:v1 id=impl.scc-indexer.adapters.beads.import work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+// trace:v1 id=impl.scc-indexer-beads.import-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_beads(store: &Store, path: &std::path::Path) -> Result<BeadsReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("beads: {e}"))?;
-    let issues = parse_records(&text);
+    import_beads_text(store, &text)
+}
+
+/// Beads import from already-read text.
+// trace:v1 id=impl.scc-indexer-beads.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_beads_text(store: &Store, text: &str) -> Result<BeadsReport, String> {
+    let issues = parse_records(text);
     super::atomic_import(store, "beads", || {
     let mut report = BeadsReport {
         tasks: issues.len(),

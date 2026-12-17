@@ -43,10 +43,16 @@ impl Lesson {
 
 /// Import a hindsight bank export: a JSONL file (one lesson per line) or a
 /// JSON array. Stored as entities kind=lesson with INFERRED provenance.
-// trace:v1 id=impl.scc-indexer.adapters.hindsight.import work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+// trace:v1 id=impl.scc-indexer-hindsight.import-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<HindsightReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("hindsight: {e}"))?;
-    let lessons = parse_lessons(&text);
+    import_hindsight_text(store, &text)
+}
+
+/// Hindsight import from already-read text.
+// trace:v1 id=impl.scc-indexer-hindsight.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_hindsight_text(store: &Store, text: &str) -> Result<HindsightReport, String> {
+    let lessons = parse_lessons(text);
     super::atomic_import(store, "hindsight", || {
     let mut report = HindsightReport {
         lessons: lessons.len(),
