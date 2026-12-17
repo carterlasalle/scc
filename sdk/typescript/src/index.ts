@@ -10,8 +10,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 
-// trace:v1 id=impl.scc.sdk.typescript work=WORK-SCC-014 satisfies=REQ-SCC-IR
-
 // trace:exempt reason=internal-detail
 const MAX_RPC_STDERR_BYTES = 64 * 1024;
 // trace:exempt reason=internal-detail
@@ -50,6 +48,7 @@ function appendBounded(current: Buffer, chunk: Buffer, limit: number): Buffer {
   return Buffer.concat([current, chunk]).subarray(current.length + chunk.length - limit);
 }
 
+// trace:v1 id=impl.scc.sdk.typescript work=WORK-SCC-014 satisfies=REQ-SCC-IR
 /** A compiled context pack emitted by the scc CLI. */
 // trace:v1 id=impl.sdk-typescript-src-index.context-pack work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
 export interface ContextPack {
