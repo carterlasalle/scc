@@ -166,6 +166,15 @@ fn merge_extracted_rows(ef: &mut ExtractedFile, out: &serde_json::Value) {
                 obj.insert("cli_flags".into(), serde_json::Value::Object(flags));
             }
         }
+        if let (Some(b), Some(x)) = (obj.get("store_keys"), out.get("store_keys")) {
+            if let (Some(b), Some(x)) = (b.as_object(), x.as_object()) {
+                let mut keys = b.clone();
+                for (k, v) in x {
+                    keys.insert(k.clone(), v.clone());
+                }
+                obj.insert("store_keys".into(), serde_json::Value::Object(keys));
+            }
+        }
         if let Ok(back) = serde_json::from_value::<ExtractedFile>(ef_json) {
             *ef = back;
         }
@@ -478,6 +487,15 @@ impl Indexer {
         &self.config
     }
     pub fn index(&self) -> Result<IndexReport, IndexError> {
+        // Binding-keyed store identities changed the extracted entity shape;
+        // force one re-extraction of unchanged code files on upgraded DBs so
+        // old label-keyed stores do not survive beside the new identities.
+        const STORE_BINDING_IDENTITY_VERSION: &str = "2";
+        let force_store_reextract = self
+            .store
+            .meta_get("store_binding_identity_version")?
+            .as_deref()
+            != Some(STORE_BINDING_IDENTITY_VERSION);
         // Upgrade pre-fix caller->configuration rows (including unchanged
         // files skipped by the incremental writer) before scanning.
         configrefs::migrate_legacy_configured_by(&self.store)
@@ -507,6 +525,16 @@ impl Indexer {
         for p in existing.keys() {
             if !scanned.iter().any(|f| &f.path == p) {
                 removed.push(p.clone());
+            }
+        }
+        if force_store_reextract {
+            for f in &scanned {
+                if extracts_code_id(f.language.as_str())
+                    && existing.contains_key(&f.path)
+                    && !changed.iter().any(|c| c.path == f.path)
+                {
+                    changed.push(f.clone());
+                }
             }
         }
 
@@ -795,6 +823,8 @@ impl Indexer {
         }
 
         self.store.finish_snapshot(snapshot_id, report.indexed)?;
+        self.store
+            .meta_set("store_binding_identity_version", STORE_BINDING_IDENTITY_VERSION)?;
         self.store.cache_clear()?;
         // Revision recording happens in the caller AFTER recompile: the
         // revision must include derived facts (components, boundaries,

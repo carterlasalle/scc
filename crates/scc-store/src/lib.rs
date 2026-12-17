@@ -1349,9 +1349,9 @@ impl Store {
         // handled below from their live occurrences; OCCURRENCE rows are
         // handled from `occ_ids`.
         let removed_evidence: HashSet<&str> = ev_ids.iter().map(String::as_str).collect();
-        let source_members: Vec<(String, String, String)> = {
+        let source_members: Vec<(String, String, String, String, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, sources, evidence FROM entities
+                "SELECT id, kind, name, attributes, sources, evidence FROM entities
                  WHERE instr(sources, ?1) > 0 AND kind NOT IN (?2, ?3, ?4)",
             )?;
             let rows = stmt.query_map(
@@ -1366,18 +1366,50 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
-        for (id, sources_json, evidence_json) in source_members {
+        for (id, kind, name, attrs_json, sources_json, evidence_json) in source_members {
             let mut remaining: Vec<String> =
                 serde_json::from_str(&sources_json).unwrap_or_default();
             remaining.retain(|s| s != path);
             if remaining.is_empty() {
                 self.purge_entity_row(&id)?;
             } else {
+                let mut attrs: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&attrs_json).unwrap_or_default();
+                let mut name = name;
+                let mut updated_attrs: Option<String> = None;
+                if let Some(v) = attrs.get_mut("labels_by_path") {
+                    if let Ok(mut by_path) = serde_json::from_value::<
+                        std::collections::BTreeMap<String, Vec<String>>,
+                    >(v.clone())
+                    {
+                        by_path.remove(path);
+                        let mut labels: Vec<String> =
+                            by_path.values().flatten().cloned().collect();
+                        labels.sort();
+                        labels.dedup();
+                        if kind == scc_core::kinds::DATA_STORE {
+                            if let Some(first) = labels.first() {
+                                name = first.clone();
+                            }
+                        }
+                        *v = serde_json::to_value(&by_path)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        attrs.insert(
+                            "labels".to_string(),
+                            serde_json::to_value(&labels)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        );
+                        updated_attrs = Some(serde_json::to_string(&attrs)?);
+                    }
+                }
                 match strip_evidence_ids(&evidence_json, &removed_evidence) {
                     Some(evidence) => {
                         self.conn.execute(
@@ -1395,6 +1427,20 @@ impl Store {
                             params![serde_json::to_string(&remaining)?, id],
                         )?;
                     }
+                }
+                if let Some(attrs_json) = updated_attrs {
+                    self.conn.execute(
+                        "UPDATE entities SET name = ?1, attributes = ?2 WHERE id = ?3",
+                        params![name, attrs_json.clone(), id],
+                    )?;
+                    self.conn.execute(
+                        "DELETE FROM entities_fts WHERE id = ?1",
+                        params![id],
+                    )?;
+                    self.conn.execute(
+                        "INSERT INTO entities_fts (id, kind, name, attributes) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, kind, name, attrs_json],
+                    )?;
                 }
             }
         }

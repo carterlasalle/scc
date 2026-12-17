@@ -43,7 +43,10 @@ impl LanguageExtractor for JavaExtractor {
         let Some(tree) = parser.parse(&file.content, None) else {
             return ExtractedFile::default();
         };
-        let mut ctx = Ctx::default();
+        let mut ctx = Ctx {
+            path: file.path.clone(),
+            ..Default::default()
+        };
         self.walk(tree.root_node(), &mut ctx, src);
         ctx.into_extracted()
         }
@@ -443,6 +446,10 @@ struct Ctx {
     type_binds: Vec<TypeBind>,
     /// Superclass + interfaces for CHA (`IERS_B` → `["IERS"]`).
     class_bases: Vec<(String, Vec<String>)>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
+    /// Store binding keys keyed by StoreRef fingerprint.
+    store_keys: std::collections::BTreeMap<String, String>,
 }
 
 // trace:exempt reason=internal-detail
@@ -503,6 +510,7 @@ impl Ctx {
             routes: Vec::new(),
             tests: Vec::new(),
             store_refs: self.store_refs,
+            store_keys: self.store_keys,
             retries: self.retries,
             entrypoints: self.entrypoints,
             cli_flags: std::collections::BTreeMap::new(),
@@ -1449,14 +1457,12 @@ impl JavaExtractor {
                 None
             };
             let Some(store) = store else { continue };
-            ctx.store_refs.push(StoreRef {
-                caller: Some(format!("{class}.{method}")),
-                store: store.to_string(),
-                technology: Some(store.to_string()),
-                op: StoreOp::Subscribe,
-                target: annotation_string_arg(node, src, &simple),
-                line,
-            });
+            ctx.store_refs.push(StoreRef { caller: Some(format!("{class}.{method}")),
+            store: store.to_string(),
+            technology: Some(store.to_string()),
+            op: StoreOp::Subscribe,
+            target: annotation_string_arg(node, src, &simple),
+            line, });
         }
     }
 
@@ -1571,13 +1577,23 @@ impl JavaExtractor {
         if segs.len() < 2 {
             return;
         }
-        if segs[0] == "this" {
+        let is_field = matches!(segs[0].as_str(), "this" | "super");
+        if is_field {
             segs.remove(0);
         }
         let store = segs[0].clone();
         if !STORE_RECEIVERS.contains(&store.as_str()) {
             return;
         }
+        let field_key = if is_field {
+            let class = ctx
+                .caller()
+                .and_then(|c| c.split_once('.').map(|(k, _)| k.to_string()))
+                .unwrap_or_else(|| "this".to_string());
+            format!("java:{}:field:{}:{}", ctx.path, class, store)
+        } else {
+            String::new()
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(mut op) = classify_op(&op_name) else {
             return;
@@ -1599,14 +1615,18 @@ impl JavaExtractor {
                 target = sniff_target;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
+        let caller = ctx.caller();
+        crate::model::push_store_ref(
+            &mut ctx.store_refs,
+            &mut ctx.store_keys,
+            StoreRef { caller,
             technology: technology_for(&store),
             store,
             op,
             target,
-            line: node.start_position().row as u32 + 1,
-        });
+            line: node.start_position().row as u32 + 1, },
+            field_key,
+        );
     }
 
     fn record_import(&self, node: Node, ctx: &mut Ctx, src: &[u8]) {
@@ -2338,6 +2358,27 @@ public class Service {
         let q = &ef.store_refs[2];
         assert_eq!(q.op, StoreOp::Query);
         assert_eq!(q.target.as_deref(), Some("orders"));
+
+        let fields = extract(
+            r#"
+public class Service {
+    public void a() { this.db.query("SELECT 1"); }
+    public void b() { this.db.query("SELECT 2"); }
+}
+"#,
+        );
+        assert_eq!(fields.store_refs.len(), 2, "{:?}", fields.store_refs);
+        let fk0 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "this.db shares key across methods");
     }
 
     #[test]
