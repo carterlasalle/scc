@@ -382,7 +382,8 @@ pub fn invoke(
         }
         "export.diagram" | "diagram.render" => {
             let format = input.get("format").and_then(|v| v.as_str()).unwrap_or("mermaid");
-            crate::exports::diagram(&store, format)?
+            let include_flows = input.get("flows").and_then(|v| v.as_bool()).unwrap_or(false);
+            crate::exports::diagram(&store, format, include_flows)?
         }
         "index.watch" => {
             return Err(crate::EngineError::Other("index.watch is a streaming filesystem watch, not a request/response operation; run `scc watch`".into()));

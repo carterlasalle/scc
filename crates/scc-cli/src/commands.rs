@@ -1733,10 +1733,16 @@ pub fn cmd_runtime_reconcile(root: &Path, json: bool) -> crate::Result<()> {
 }
 
 /// `scc diagram` — SCC-native architecture diagram (SPEC-SCC-VIEWER §1).
-/// L1 nodes plus capped architectural edges plus flow subgraphs, as Mermaid
-/// (default) or dependency-free SVG. Deterministic: same index, same bytes.
+/// L1 nodes plus capped, call-count weighted architectural edges, as Mermaid
+/// (default) or dependency-free SVG; flow subgraphs only with `--flows`.
+/// Deterministic: same index, same bytes.
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-diagram work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
-pub fn cmd_diagram(root: &Path, format: &str, out: Option<&str>) -> crate::Result<()> {
+pub fn cmd_diagram(
+    root: &Path,
+    format: &str,
+    out: Option<&str>,
+    include_flows: bool,
+) -> crate::Result<()> {
     let store = open_store(root)?;
     if store.snapshot_status()?.is_none() {
         return Err(crate::CliError::Other("not indexed yet — run `scc index`".into()));
@@ -1745,7 +1751,7 @@ pub fn cmd_diagram(root: &Path, format: &str, out: Option<&str>) -> crate::Resul
     // parses args, writes files, and prints (spec section 2). The store is
     // already open for the staleness check — derive directly instead of
     // re-entering through invoke (which would reopen it).
-    let v = scc_engine::exports::diagram(&store, format).map_err(engine_err)?;
+    let v = scc_engine::exports::diagram(&store, format, include_flows).map_err(engine_err)?;
     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
     if let Some(path) = out {
         std::fs::write(path, text)?;

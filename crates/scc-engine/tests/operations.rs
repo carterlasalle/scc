@@ -245,7 +245,21 @@ fn export_diagram_renders_from_engine() {
             assert!(text.starts_with("<svg"), "{text:?}");
         }
         assert!(v.get("nodes").and_then(|n| n.as_u64()).is_some(), "{v}");
+        assert_eq!(
+            v.get("flows").and_then(|n| n.as_u64()),
+            Some(0),
+            "flows are opt-in; default export must not carry them: {v}"
+        );
     }
+    let with_flows = scc_engine::invoke(
+        &root,
+        "export.diagram",
+        serde_json::json!({"format": "mermaid", "flows": true}),
+    )
+    .unwrap();
+    let text = with_flows.get("text").and_then(|t| t.as_str()).unwrap();
+    let n = with_flows.get("flows").and_then(|n| n.as_u64()).unwrap_or(0);
+    assert_eq!(text.contains("subgraph"), n > 0, "flow count must match the render");
     assert!(scc_engine::ops::describe("export.diagram").is_some(), "registered");
     let bad = scc_engine::invoke(&root, "export.diagram", serde_json::json!({"format": "dot"}));
     assert!(bad.is_err(), "unknown format must fail, not silently default");
