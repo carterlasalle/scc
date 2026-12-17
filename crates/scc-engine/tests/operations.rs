@@ -5,6 +5,27 @@
 
 use serde_json::json;
 
+// trace:exempt reason=test-helper
+fn enable_plugins(root: &std::path::Path, ids: &[&str]) {
+    use serde_yaml::Value;
+    let dir = root.join(".scc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    let mut doc: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_yaml::from_str(&t).ok())
+        .unwrap_or_else(|| Value::Mapping(Default::default()));
+    let map = doc.as_mapping_mut().expect("config mapping");
+    if !map.contains_key(Value::String("plugins".into())) {
+        map.insert(Value::String("plugins".into()), Value::Mapping(Default::default()));
+    }
+    if let Some(Value::Mapping(pmap)) = map.get_mut(Value::String("plugins".into())) {
+        let enabled: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        pmap.insert(Value::String("enabled".into()), serde_yaml::to_value(enabled).unwrap());
+    }
+    std::fs::write(&path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+}
+
 // trace:v1 id=test.scc-engine-operations.fixture work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-exports.model-get
 fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -13,6 +34,96 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     std::fs::write(root.join("main.py"), "def hello():\n    return 1\n").unwrap();
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     (dir, root)
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-operations.path-containment verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained,impl.scc-engine-systems.stitch-contained,impl.scc-engine-workspace.open-contained-file
+fn imports_and_stitch_reject_paths_outside_repository_root() {
+    let (_dir, root) = fixture();
+    let outside = tempfile::TempDir::new().unwrap();
+    let outside_file = outside.path().join("lessons.jsonl");
+    std::fs::write(&outside_file, "{\"id\":\"l1\",\"text\":\"outside\"}\n").unwrap();
+    for op in ["import.hindsight", "import.scip", "import.beads"] {
+        let err = scc_engine::invoke(
+            &root,
+            op,
+            json!({"file": outside_file.to_string_lossy()}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("escapes repository root"),
+            "{op}: {err}"
+        );
+    }
+    let err = scc_engine::invoke(
+        &root,
+        "system.stitch",
+        json!({"members": [outside.path().to_string_lossy()]}),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("escapes repository root"),
+        "system.stitch: {err}"
+    );
+
+    let inside_file = root.join("lessons.jsonl");
+    std::fs::write(&inside_file, "{\"id\":\"l1\",\"text\":\"inside\"}\n").unwrap();
+    let ok = scc_engine::invoke(&root, "import.hindsight", json!({"file": "lessons.jsonl"})).unwrap();
+    assert_eq!(ok["symbols"], json!(1), "{ok}");
+    let repo_id = scc_engine::workspace::open_store(&root).unwrap().repo_id;
+    let ok = scc_engine::invoke(
+        &root,
+        "system.stitch",
+        json!({"members": [root.to_string_lossy()]}),
+    )
+    .unwrap();
+    let members = ok["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("system.stitch members missing: {ok}"));
+    assert!(
+        members.iter().any(|m| m.as_str() == Some(repo_id.as_str())),
+        "in-root member {repo_id} missing from stitch result: {ok}"
+    );
+
+    // The explicit CLI/engine helper still stitches separately indexed
+    // checkouts outside the current repository root.
+    std::fs::write(outside.path().join("main.py"), "def other():\n    return 1\n").unwrap();
+    scc_engine::index::full(outside.path(), &scc_indexer::Config::default()).unwrap();
+    let outside_repo_id = scc_engine::workspace::open_store(outside.path()).unwrap().repo_id;
+    let (stitched, _) =
+        scc_engine::systems::stitch(&[outside.path().to_path_buf()]).unwrap();
+    assert_eq!(stitched.len(), 1, "separate checkout must stitch");
+    assert_eq!(stitched[0].repo_id, outside_repo_id);
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-operations.import-provenance verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.import-contained
+fn relative_import_provenance_stays_repo_relative() {
+    let (_dir, root) = fixture();
+    let nested = root.join("imports");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(
+        nested.join("index.scip"),
+        r#"{"documents":[{"relative_path":"a.py","symbols":[],"occurrences":[]}]}"#,
+    )
+    .unwrap();
+    let out = scc_engine::invoke(&root, "import.scip", json!({"file": "imports/index.scip"})).unwrap();
+    assert_eq!(out["symbols"], json!(0), "{out}");
+    let store = scc_engine::workspace::open_store(&root).unwrap();
+    let sources: Vec<String> = store
+        .all_entities()
+        .unwrap()
+        .iter()
+        .flat_map(|e| store.entity_sources(&e.id).unwrap_or_default())
+        .collect();
+    assert!(
+        sources.iter().any(|s| s == "imports/index.scip"),
+        "relative provenance expected, got {sources:?}"
+    );
+    assert!(
+        sources.iter().all(|s| !std::path::Path::new(s).is_absolute()),
+        "absolute checkout path leaked into provenance: {sources:?}"
+    );
 }
 
 #[test]
@@ -192,6 +303,7 @@ fn selection_required_unions_engine_and_plugin() {
     ).unwrap();
     std::fs::write(plugdir.join("plugin.py"),
         "import json, sys\nprint(json.dumps({\"output\": {\"required\": [\"entry:acme\"]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.cov"]);
     let out = scc_engine::invoke(&root, "selection.required",
         serde_json::json!({"goal": "hello"})).unwrap();
     assert!(out["required"].as_array().unwrap().iter().any(|x| x == "entry:acme"), "{out}");
@@ -245,7 +357,21 @@ fn export_diagram_renders_from_engine() {
             assert!(text.starts_with("<svg"), "{text:?}");
         }
         assert!(v.get("nodes").and_then(|n| n.as_u64()).is_some(), "{v}");
+        assert_eq!(
+            v.get("flows").and_then(|n| n.as_u64()),
+            Some(0),
+            "flows are opt-in; default export must not carry them: {v}"
+        );
     }
+    let with_flows = scc_engine::invoke(
+        &root,
+        "export.diagram",
+        serde_json::json!({"format": "mermaid", "flows": true}),
+    )
+    .unwrap();
+    let text = with_flows.get("text").and_then(|t| t.as_str()).unwrap();
+    let n = with_flows.get("flows").and_then(|n| n.as_u64()).unwrap_or(0);
+    assert_eq!(text.contains("subgraph"), n > 0, "flow count must match the render");
     assert!(scc_engine::ops::describe("export.diagram").is_some(), "registered");
     let bad = scc_engine::invoke(&root, "export.diagram", serde_json::json!({"format": "dot"}));
     assert!(bad.is_err(), "unknown format must fail, not silently default");
@@ -518,7 +644,15 @@ fn extensions_section_preserves_plugin_facts() {
         "relationships": [],
         "evidence": [{"id": "plugin:acme.demo/ev1", "type": "test", "path": "main.py"}],
     });
-    // Validation requires evidence ids present; commit via the op.
+    // Validation requires evidence ids present; commit via an active,
+    // graph.contribute-granted plugin.
+    let plugdir = root.join(".scc").join("plugins").join("acme.demo");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[permissions]\ngraph_contribute = true\n",
+    ).unwrap();
+    enable_plugins(&root, &["acme.demo"]);
     let v = scc_engine::invoke(&root, "plugins.contribute",
         serde_json::json!({"plugin": "acme.demo", "batch": batch})).unwrap();
     assert!(v.get("entities").is_some(), "{v}");

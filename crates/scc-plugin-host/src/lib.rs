@@ -8,7 +8,7 @@
 
 use scc_plugin_api::{Permission, PluginManifest, PluginRequest, PluginResponse};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // trace:exempt reason=internal-detail
 pub const MANIFEST_FILE: &str = "scc-plugin.toml";
@@ -49,7 +49,7 @@ pub enum HostError {
 }
 
 // trace:v1 id=impl.crates-scc-plugin-host-src-lib.discover work=WORK-SI-MMMJA4G6 implements=PLAN-SI-SYKFPBEC
-pub fn discover(repo_root: &std::path::Path) -> Vec<LoadedPlugin> {
+pub fn discover(repo_root: &Path) -> Vec<LoadedPlugin> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -68,8 +68,8 @@ pub fn discover(repo_root: &std::path::Path) -> Vec<LoadedPlugin> {
             let Ok(manifest) = PluginManifest::from_toml(&text) else { continue; };
             if manifest.check_api_compatible().is_err() { continue; }
             if !seen.insert(manifest.id.clone()) { continue; }
-            // Grants come from project config; discovery defaults to the
-            // manifest-declared permissions (explicit grants narrow them).
+            // Default grants come from the manifest; apply_grants narrows
+            // them from project config before any plugin can run.
             out.push(LoadedPlugin { manifest, dir: path, config: serde_json::json!({}), grants: Vec::new() });
         }
     }
@@ -80,6 +80,47 @@ pub fn discover(repo_root: &std::path::Path) -> Vec<LoadedPlugin> {
 // trace:exempt reason=internal-detail
 fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Resolve the runnable plugin set from discovery + project config.
+///
+/// Repo-local plugins are deny-by-default: only ids explicitly listed in
+/// `plugins.enabled` are active (an empty list enables nothing). Effective
+/// grants come from project config when present, otherwise the manifest's
+/// declared permissions; unknown grant names surface as diagnostics.
+// trace:v1 id=impl.scc-plugin-host.active-plugins work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn active_plugins(
+    repo_root: &Path,
+    enabled: &[String],
+    configs: &BTreeMap<String, serde_json::Value>,
+    grants: &BTreeMap<String, Vec<String>>,
+) -> (Vec<LoadedPlugin>, Vec<PluginDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    let mut plugins = discover(repo_root);
+    plugins.retain(|p| enabled.iter().any(|id| id == &p.manifest.id));
+    for p in &mut plugins {
+        if let Some(c) = configs.get(&p.manifest.id) {
+            p.config = c.clone();
+        }
+    }
+    let mut parsed_grants: BTreeMap<String, Vec<Permission>> = BTreeMap::new();
+    for (k, v) in grants {
+        let mut perms = Vec::new();
+        for s in v {
+            match Permission::parse(s) {
+                Ok(p) => perms.push(p),
+                Err(e) => diagnostics.push(PluginDiagnostic {
+                    plugin: k.clone(),
+                    operation: "grants".into(),
+                    error: e,
+                    action: "skipped".into(),
+                }),
+            }
+        }
+        parsed_grants.insert(k.clone(), perms);
+    }
+    apply_grants(&mut plugins, &parsed_grants);
+    (plugins, diagnostics)
 }
 
 // trace:exempt reason=internal-detail
@@ -205,9 +246,33 @@ pub fn provider_for<'a>(plugins: &'a [LoadedPlugin], operation: &str) -> Result<
     found.ok_or_else(|| HostError::NoProvider(operation.into()))
 }
 
+// trace:exempt reason=internal-detail
+fn capability_matches(granted: &Permission, need: &Permission) -> bool {
+    granted == need
+        || matches!(
+            (granted, need),
+            (Permission::GraphContribute, Permission::EvidenceContribute)
+                | (Permission::EvidenceContribute, Permission::GraphContribute)
+        )
+}
+
+// trace:exempt reason=internal-detail
+pub fn has_permission(plugin: &LoadedPlugin, need: &Permission) -> bool {
+    plugin.grants.iter().any(|g| capability_matches(g, need))
+}
+
+// trace:v1 id=impl.scc-plugin-host.require-permission work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn require_permission(plugin: &LoadedPlugin, need: Permission) -> Result<(), HostError> {
+    if has_permission(plugin, &need) {
+        Ok(())
+    } else {
+        Err(HostError::Denied(plugin.manifest.id.clone(), need.as_str().into()))
+    }
+}
+
 /// Execute one plugin operation in a spawned child (crash-isolated).
-/// Grants are enforced: state read/write ops need the matching grant;
-/// everything else needs at least discovery (the plugin is enabled).
+/// Effective grants are enforced per operation before spawn; the child
+/// receives a scrubbed environment allowlist rather than the parent's.
 // trace:exempt reason=internal-detail
 pub fn call(plugin: &LoadedPlugin, operation: &str, input: serde_json::Value, timeout_override_ms: Option<u64>) -> Result<serde_json::Value, HostError> {
     require_grant(plugin, operation)?;
@@ -220,9 +285,16 @@ pub fn call(plugin: &LoadedPlugin, operation: &str, input: serde_json::Value, ti
     let req = PluginRequest { operation: operation.into(), input, config: plugin.config.clone() };
     let body = serde_json::to_string(&req).map_err(|e| HostError::Failed(plugin.manifest.id.clone(), e.to_string()))?;
     let timeout = std::time::Duration::from_millis(timeout_override_ms.unwrap_or(plugin.manifest.timeout_ms));
-    let mut child = std::process::Command::new(&plugin.manifest.command[0])
-        .args(&plugin.manifest.command[1..])
+    let mut cmd = std::process::Command::new(&plugin.manifest.command[0]);
+    cmd.args(&plugin.manifest.command[1..])
         .current_dir(&plugin.dir)
+        .env_clear();
+    for key in ENV_ALLOWLIST {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -241,20 +313,52 @@ pub fn call(plugin: &LoadedPlugin, operation: &str, input: serde_json::Value, ti
 }
 
 // trace:exempt reason=internal-detail
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "TZ",
+    // Windows process/bootstrap essentials.
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+// trace:v1 id=impl.scc-plugin-host.require-grant work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn require_grant(plugin: &LoadedPlugin, operation: &str) -> Result<(), HostError> {
-    // Custom namespaced ops (acme.foo) run on enablement alone. State ops
-    // stay gated: a plugin without the matching grant cannot touch state.
+    // State ops are gated on effective grants only: project grants narrow
+    // manifest defaults, so a removed permission must deny even when the
+    // manifest requested it. `delete` mutates state and needs StateWrite.
     if operation.starts_with("state.") {
-        let need = if operation.contains("write") || operation.contains("put") {
-            Permission::StateWrite
-        } else {
-            Permission::StateRead
-        };
-        if !plugin.grants.contains(&need) && !plugin.manifest.permissions.contains(&need) {
-            return Err(HostError::Denied(plugin.manifest.id.clone(), need.as_str().into()));
-        }
+        let write = operation.ends_with(".put")
+            || operation.ends_with(".write")
+            || operation.ends_with(".delete");
+        let need = if write { Permission::StateWrite } else { Permission::StateRead };
+        return require_permission(plugin, need);
     }
-    Ok(())
+    // Custom namespaced ops (acme.foo) run on enablement alone; built-in
+    // content/contribution paths enforce their capability grants.
+    match operation {
+        "plugins.contribute" | "plugins.promote" => {
+            require_permission(plugin, Permission::GraphContribute)
+        }
+        "evidence.import" => require_permission(plugin, Permission::EvidenceContribute),
+        "extraction.extract" | "resolution.resolve" => {
+            require_permission(plugin, Permission::RepoRead)
+        }
+        "graph.query" | "graph.read" => require_permission(plugin, Permission::GraphRead),
+        _ => Ok(()),
+    }
 }
 
 // trace:exempt reason=internal-detail
@@ -283,13 +387,77 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Durati
         }
     }
 }
+
+// trace:exempt reason=internal-detail
+fn hash_plugin_tree(dir: &Path, h: &mut blake3::Hasher) {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, bool)>) {
+        let Ok(entries) = std::fs::read_dir(cur) else { return; };
+        let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        items.sort();
+        for path in items {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue; };
+            if meta.file_type().is_symlink() {
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                out.push((rel, path, true));
+            } else if meta.is_dir() {
+                walk(root, &path, out);
+            } else if meta.is_file() {
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                out.push((rel, path, false));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path, is_symlink) in files {
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        if is_symlink {
+            let target = std::fs::read_link(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            h.update(b"symlink\0");
+            h.update(target.as_bytes());
+        } else {
+            h.update(b"file\0");
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    h.update(&(bytes.len() as u64).to_le_bytes());
+                    h.update(&bytes);
+                }
+                Err(_) => {
+                    h.update(b"<unreadable>");
+                }
+            }
+        }
+        h.update(b"\0");
+    }
+}
+
 // trace:exempt reason=internal-detail
 pub fn lock_entry(p: &LoadedPlugin) -> serde_json::Value {
     let mut h = blake3::Hasher::new();
     h.update(p.manifest.id.as_bytes());
+    h.update(b"\0");
     h.update(p.manifest.version.as_bytes());
+    h.update(b"\0");
     h.update(p.manifest.api.as_bytes());
+    h.update(b"\0");
     h.update(format!("{:?}", p.manifest.runtime).as_bytes());
+    h.update(b"\0");
+    for arg in &p.manifest.command {
+        h.update(arg.as_bytes());
+        h.update(b"\0");
+    }
+    for op in &p.manifest.operations {
+        h.update(op.as_bytes());
+        h.update(b"\0");
+    }
+    let mut perms: Vec<&str> = p.manifest.permissions.iter().map(|x| x.as_str()).collect();
+    perms.sort();
+    for perm in &perms {
+        h.update(perm.as_bytes());
+        h.update(b"\0");
+    }
     let extensions: Vec<serde_json::Value> = p.manifest.extensions.iter().map(|e| {
         h.update(e.canonical_id().as_bytes());
         h.update(e.priority.to_string().as_bytes());
@@ -302,12 +470,15 @@ pub fn lock_entry(p: &LoadedPlugin) -> serde_json::Value {
     // serde_json::Map is BTree-backed, so to_string is canonical.
     let config_str = serde_json::to_string(&p.config).unwrap_or_default();
     h.update(config_str.as_bytes());
+    h.update(b"\0");
     let mut grants: Vec<&str> = p.grants.iter().map(|x| x.as_str()).collect();
     grants.sort();
     for g in &grants {
         h.update(g.as_bytes());
         h.update(b"\0");
     }
+    // Plugin artifact bytes: a swapped script/binary must change the hash.
+    hash_plugin_tree(&p.dir, &mut h);
     serde_json::json!({
         "id": p.manifest.id,
         "version": p.manifest.version,
@@ -331,12 +502,12 @@ pub fn lock_entry(p: &LoadedPlugin) -> serde_json::Value {
 /// is atomic (temp + rename); read returns an empty set when absent (fresh
 /// checkout, no plugins pinned yet).
 // trace:v1 id=impl.scc-plugin-host.lockfile work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub fn lockfile_path(repo_root: &std::path::Path) -> PathBuf {
+pub fn lockfile_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".scc").join("plugins.lock")
 }
 
 // trace:exempt reason=internal-detail
-pub fn write_lockfile(repo_root: &std::path::Path, plugins: &[LoadedPlugin]) -> Result<PathBuf, String> {
+pub fn write_lockfile(repo_root: &Path, plugins: &[LoadedPlugin]) -> Result<PathBuf, String> {
     let path = lockfile_path(repo_root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -351,25 +522,35 @@ pub fn write_lockfile(repo_root: &std::path::Path, plugins: &[LoadedPlugin]) -> 
 }
 
 // trace:exempt reason=internal-detail
-pub fn read_lockfile(repo_root: &std::path::Path) -> Result<Vec<serde_json::Value>, String> {
+pub fn read_lockfile(repo_root: &Path) -> Result<Vec<serde_json::Value>, String> {
     let path = lockfile_path(repo_root);
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()); };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
     let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(doc.get("plugins").and_then(|v| v.as_array()).cloned().unwrap_or_default())
 }
 
 /// Verify the live plugin set against the lockfile: version or artifact
 /// drift fails loudly with the drifted ids named — never silently answers
-/// from a moved plugin set.
+/// from a moved plugin set. An existing lockfile must pin every live
+/// plugin; unlocked additions drift too.
 // trace:v1 id=impl.scc-plugin-host.lockfile-check work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub fn check_lockfile(repo_root: &std::path::Path, plugins: &[LoadedPlugin]) -> Result<(), String> {
-    let locked = read_lockfile(repo_root)?;
-    if locked.is_empty() {
+pub fn check_lockfile(repo_root: &Path, plugins: &[LoadedPlugin]) -> Result<(), String> {
+    let path = lockfile_path(repo_root);
+    if !path.exists() {
         return Ok(());
     }
+    let locked = read_lockfile(repo_root)?;
     let live: std::collections::BTreeMap<String, serde_json::Value> = plugins
         .iter()
         .map(|p| (p.manifest.id.clone(), lock_entry(p)))
+        .collect();
+    let locked_ids: std::collections::BTreeSet<String> = locked
+        .iter()
+        .filter_map(|e| e.get("id").and_then(|v| v.as_str()).map(str::to_string))
         .collect();
     let mut drifted = Vec::new();
     for entry in &locked {
@@ -385,6 +566,11 @@ pub fn check_lockfile(repo_root: &std::path::Path, plugins: &[LoadedPlugin]) -> 
             }
         }
     }
+    for id in live.keys() {
+        if !locked_ids.contains(id) {
+            drifted.push(format!("{id} (unlocked)"));
+        }
+    }
     if drifted.is_empty() {
         Ok(())
     } else {
@@ -394,6 +580,21 @@ pub fn check_lockfile(repo_root: &std::path::Path, plugins: &[LoadedPlugin]) -> 
 
 #[cfg(test)]
 mod tests {
+// trace:exempt reason=internal-detail
+    fn plugin_with(perms: Vec<scc_plugin_api::Permission>, grants: Vec<scc_plugin_api::Permission>) -> super::LoadedPlugin {
+        super::LoadedPlugin {
+            manifest: scc_plugin_api::PluginManifest {
+                id: "x".into(), name: "X".into(), version: "1".into(), api: "1".into(),
+                operations: vec!["acme.echo".into()], permissions: perms, timeout_ms: 50,
+                runtime: Default::default(), failure_policy: "warn".into(),
+                deterministic: true, command: vec!["true".into()], extensions: vec![],
+            },
+            dir: std::path::PathBuf::from("."),
+            config: serde_json::json!({}),
+            grants,
+        }
+    }
+
     #[test]
 // trace:exempt reason=unit-test
     fn no_provider_is_not_ambiguous() {
@@ -415,5 +616,93 @@ mod tests {
             grants: vec![],
         };
         assert!(super::call(&p, "state.get", serde_json::json!({}), None).is_err());
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn effective_grants_revoke_manifest_permissions() {
+        use scc_plugin_api::Permission;
+        let p = plugin_with(
+            vec![Permission::StateRead, Permission::StateWrite],
+            vec![Permission::StateRead],
+        );
+        assert!(super::call(&p, "state.put", serde_json::json!({}), None).is_err());
+        assert!(super::call(&p, "state.delete", serde_json::json!({}), None).is_err());
+        // operation permissions accept only effective grants, never manifest fallback
+        let p = plugin_with(vec![Permission::GraphContribute], vec![]);
+        assert!(super::call(&p, "plugins.contribute", serde_json::json!({}), None).is_err());
+        assert!(super::call(&p, "evidence.import", serde_json::json!({}), None).is_err());
+        assert!(super::call(&p, "resolution.resolve", serde_json::json!({}), None).is_err());
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn delete_requires_state_write_and_alias_covers_contribution() {
+        use scc_plugin_api::Permission;
+        let read_only = plugin_with(vec![], vec![Permission::StateRead]);
+        assert!(super::call(&read_only, "state.delete", serde_json::json!({}), None).is_err());
+        let evidence_only = plugin_with(vec![], vec![Permission::EvidenceContribute]);
+        assert!(super::require_permission(&evidence_only, Permission::GraphContribute).is_ok());
+        let graph_only = plugin_with(vec![], vec![Permission::GraphContribute]);
+        assert!(super::require_permission(&graph_only, Permission::EvidenceContribute).is_ok());
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn artifact_hash_covers_command_operations_and_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let plugdir = root.join(".scc").join("plugins").join("acme.echo");
+        std::fs::create_dir_all(&plugdir).unwrap();
+        let manifest = "[plugin]\nid = \"acme.echo\"\nname = \"Echo\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.echo\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n";
+        std::fs::write(plugdir.join("scc-plugin.toml"), manifest).unwrap();
+        std::fs::write(plugdir.join("plugin.py"), "print(1)\n").unwrap();
+        let gp = |id: &str| super::active_plugins(
+            root,
+            &[id.to_string()],
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+        ).0.remove(0);
+        let h1 = super::lock_entry(&gp("acme.echo"))["artifact_hash"].clone();
+        std::fs::write(plugdir.join("plugin.py"), "print(2)\n").unwrap();
+        let h2 = super::lock_entry(&gp("acme.echo"))["artifact_hash"].clone();
+        assert_ne!(h1, h2, "plugin file bytes must change artifact_hash");
+        let m2 = manifest.replace("[\"python3\", \"plugin.py\"]", "[\"python3\", \"-u\", \"plugin.py\"]");
+        std::fs::write(plugdir.join("scc-plugin.toml"), m2).unwrap();
+        let h3 = super::lock_entry(&gp("acme.echo"))["artifact_hash"].clone();
+        assert_ne!(h2, h3, "command must change artifact_hash");
+        let m3 = manifest.replace("[\"acme.echo\"]", "[\"acme.echo\", \"acme.extra\"]");
+        std::fs::write(plugdir.join("scc-plugin.toml"), m3).unwrap();
+        let h4 = super::lock_entry(&gp("acme.echo"))["artifact_hash"].clone();
+        assert_ne!(h1, h4, "operations must change artifact_hash");
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn lockfile_rejects_unlocked_plugins_and_io_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let plugdir = root.join(".scc").join("plugins").join("acme.echo");
+        std::fs::create_dir_all(&plugdir).unwrap();
+        std::fs::write(
+            plugdir.join("scc-plugin.toml"),
+            "[plugin]\nid = \"acme.echo\"\nname = \"Echo\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.echo\"]\n\n[runtime]\ncommand = [\"true\"]\n",
+        ).unwrap();
+        let p = super::active_plugins(
+            root,
+            &["acme.echo".to_string()],
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+        ).0.remove(0);
+        // An existing empty lockfile must not approve live plugins.
+        std::fs::write(root.join(".scc").join("plugins.lock"), "{\"version\":1,\"plugins\":[]}").unwrap();
+        let err = super::check_lockfile(root, std::slice::from_ref(&p)).unwrap_err();
+        assert!(err.contains("acme.echo") && err.contains("unlocked"), "{err}");
+        super::write_lockfile(root, &[p]).unwrap();
+        assert!(super::check_lockfile(root, &[]).is_err(), "missing locked plugin drifts");
+        // I/O error is propagated, not treated as an absent lockfile.
+        std::fs::remove_file(root.join(".scc").join("plugins.lock")).unwrap();
+        std::fs::create_dir(root.join(".scc").join("plugins.lock")).unwrap();
+        assert!(super::read_lockfile(root).is_err());
     }
 }

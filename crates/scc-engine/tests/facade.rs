@@ -114,6 +114,11 @@ fn ranking_symbols_runs_plugin_hooks() {
         "import json, sys\nreq = json.load(sys.stdin)\nsym = req['input'].get('symbol', '')\nscore = 1.0 if 'alpha' in sym else 0.0\nprint(json.dumps({'output': {'score': score, 'weight': 100.0, 'reason': 'acme-boost'}}))\n",
     )
     .unwrap();
+    std::fs::write(
+        root.join(".scc").join("config.yaml"),
+        "schema: 1\nplugins:\n  enabled:\n    - acme.feat\n",
+    )
+    .unwrap();
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let engine = scc_engine::facade::SccEngine::open(&root).unwrap();
     let out = engine.ranking_symbols("zeta", 10, true).unwrap();

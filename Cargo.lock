@@ -1626,6 +1626,7 @@ name = "scc-engine"
 version = "0.2.12"
 dependencies = [
  "blake3",
+ "libc",
  "parking_lot",
  "scc-api",
  "scc-context",
@@ -1694,6 +1695,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "ureq",
+ "url",
 ]
 
 [[package]]

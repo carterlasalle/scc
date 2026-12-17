@@ -16,41 +16,33 @@ pub struct ActivePlugins {
     pub diagnostics: Vec<scc_plugin_host::PluginDiagnostic>,
 }
 
-// trace:exempt reason=internal-detail
+// trace:v1 id=impl.scc-engine-plugins.active work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn active(root: &Path, config: &scc_indexer::Config) -> ActivePlugins {
-    let mut ap = ActivePlugins { plugins: Vec::new(), diagnostics: Vec::new() };
-    let mut plugins = scc_plugin_host::discover(root);
-    // Project allow-list: only `plugins.enabled` run when non-empty.
-    if !config.plugins.enabled.is_empty() {
-        plugins.retain(|p| config.plugins.enabled.contains(&p.manifest.id));
-    }
-    // Per-plugin config from the project file.
-    for p in &mut plugins {
-        if let Some(c) = config.plugins.config.get(&p.manifest.id) {
-            p.config = c.clone();
-        }
-    }
-    // Grants: explicit project grants narrow manifest defaults. Unknown
-    // grant names are diagnostics (fail-loud: a typo must not silently
-    // narrow the grant set and misdirect the later denied error).
-    let mut grants: std::collections::BTreeMap<String, Vec<scc_plugin_api::Permission>> =
-        std::collections::BTreeMap::new();
-    for (k, v) in &config.plugins.grants {
-        let mut perms = Vec::new();
-        for s in v {
-            match scc_plugin_api::Permission::parse(s) {
-                Ok(p) => perms.push(p),
-                Err(e) => ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
-                    plugin: k.clone(), operation: "grants".into(),
-                    error: e, action: "skipped".into(),
-                }),
-            }
-        }
-        grants.insert(k.clone(), perms);
-    }
-    scc_plugin_host::apply_grants(&mut plugins, &grants);
-    ap.plugins = plugins;
-    ap
+    let (plugins, diagnostics) = scc_plugin_host::active_plugins(
+        root,
+        &config.plugins.enabled,
+        &config.plugins.config,
+        &config.plugins.grants,
+    );
+    ActivePlugins { plugins, diagnostics }
+}
+
+/// Resolve an active plugin and enforce an operation capability before a
+/// graph/state mutation touches the model.
+// trace:exempt reason=internal-detail
+pub fn require_active_permission(
+    root: &Path,
+    config: &scc_indexer::Config,
+    plugin_id: &str,
+    need: scc_plugin_api::Permission,
+) -> crate::Result<scc_plugin_host::LoadedPlugin> {
+    let ap = active(root, config);
+    let plug = ap.plugins.iter().find(|p| p.manifest.id == plugin_id).cloned().ok_or_else(|| {
+        crate::EngineError::Other(format!("plugin '{plugin_id}' is not active (add it to plugins.enabled)"))
+    })?;
+    scc_plugin_host::require_permission(&plug, need)
+        .map_err(|e| crate::EngineError::Other(e.to_string()))?;
+    Ok(plug)
 }
 
 // trace:exempt reason=internal-detail

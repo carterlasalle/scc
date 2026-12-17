@@ -2,12 +2,15 @@
 //! docs/openapi.yaml + filesystem watcher with debounced incremental
 //! re-indexing.
 //!
-//! Security: binds to 127.0.0.1 by default (config.security.listen). All
-//! endpoints are repository read-only except `/v1/index` and
-//! `/v1/runtime/traces` (documented mutation class).
+//! Security: binds to 127.0.0.1 by default (config.security.listen),
+//! validates Host/Origin/Sec-Fetch-Site, requires application/json on POST,
+//! and rejects non-read generic operations. All endpoints are repository
+//! read-only except `/v1/index` and `/v1/runtime/traces` (documented
+//! mutation class).
 
 use scc_store::Store;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -75,6 +78,20 @@ fn handle_request(
     mut request: tiny_http::Request,
     addr: &str,
 ) -> crate::Result<()> {
+    if let Err((status, msg)) = validate_request(&request, addr) {
+        let payload = serde_json::to_string(&serde_json::json!({"error": msg}))?;
+        let response = tiny_http::Response::from_string(payload)
+            .with_status_code(status)
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"application/json"[..],
+                )
+                .unwrap(),
+            );
+        let _ = request.respond(response);
+        return Ok(());
+    }
     let url = request.url().to_string();
     let method = request.method().clone();
     let mut body = String::new();
@@ -93,8 +110,172 @@ fn handle_request(
     let _ = request.respond(response);
     Ok(())
 }
-// trace:v1 id=impl.scc.http work=WORK-SCC-001 satisfies=REQ-SCC-API
 
+/// Reject DNS-rebinding Hosts, cross-site Origin/Sec-Fetch-Site requests,
+/// and non-JSON POST bodies before route dispatch.
+// trace:v1 id=impl.crates-scc-cli-src-httpd.validate-request work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+fn validate_request(request: &tiny_http::Request, addr: &str) -> Result<(), (u16, String)> {
+    let host = header_value(request, "host")
+        .ok_or_else(|| (400, "missing Host header".to_string()))?;
+    if !host_allowed(host, addr) {
+        return Err((403, format!("Host '{host}' is not allowed")));
+    }
+    if let Some(origin) = header_value(request, "origin") {
+        if !origin_allowed(origin, addr) {
+            return Err((
+                403,
+                format!("cross-origin request rejected (Origin: {origin})"),
+            ));
+        }
+    }
+    if let Some(site) = header_value(request, "sec-fetch-site") {
+        let site = site.trim();
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return Err((
+                403,
+                format!("cross-site request rejected (Sec-Fetch-Site: {site})"),
+            ));
+        }
+    }
+    if request.method() == &tiny_http::Method::Post
+        && !header_value(request, "content-type")
+            .map(is_json_content_type)
+            .unwrap_or(false)
+    {
+        return Err((
+            415,
+            "POST requests require Content-Type: application/json".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// trace:exempt reason=internal-detail
+fn header_value<'a>(request: &'a tiny_http::Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| {
+            h.field
+                .as_str()
+                .as_bytes()
+                .eq_ignore_ascii_case(name.as_bytes())
+        })
+        .map(|h| {
+            let value: &str = h.value.as_ref();
+            value
+        })
+}
+
+// trace:exempt reason=internal-detail
+fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (host, port_part) = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            Some(_) => return None,
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port_part {
+        None => None,
+        Some(p) => Some(p.parse::<u16>().ok()?),
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+// trace:exempt reason=internal-detail
+fn host_is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+// trace:exempt reason=internal-detail
+fn host_matches(req_host: &str, bound_host: &str) -> bool {
+    if req_host == bound_host {
+        return true;
+    }
+    if host_is_loopback(bound_host) {
+        return host_is_loopback(req_host);
+    }
+    if matches!(bound_host, "0.0.0.0" | "::") {
+        return host_is_loopback(req_host);
+    }
+    false
+}
+
+// trace:exempt reason=internal-detail
+fn host_allowed(host_header: &str, addr: &str) -> bool {
+    let Some((req_host, req_port)) = split_authority(host_header) else {
+        return false;
+    };
+    let Some((bound_host, bound_port)) = split_authority(addr) else {
+        return false;
+    };
+    let req_port = req_port.unwrap_or(80);
+    let bound_port = bound_port.unwrap_or(80);
+    if req_port != bound_port {
+        return false;
+    }
+    host_matches(&req_host, &bound_host)
+}
+
+// trace:exempt reason=internal-detail
+fn origin_allowed(origin: &str, addr: &str) -> bool {
+    let Some(rest) = origin.trim().strip_prefix("http://") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#']) {
+        return false;
+    }
+    let Some((req_host, req_port)) = split_authority(rest) else {
+        return false;
+    };
+    let Some((bound_host, bound_port)) = split_authority(addr) else {
+        return false;
+    };
+    let req_port = req_port.unwrap_or(80);
+    let bound_port = bound_port.unwrap_or(80);
+    req_port == bound_port && host_matches(&req_host, &bound_host)
+}
+
+// trace:exempt reason=internal-detail
+fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false)
+}
+
+// trace:v1 id=impl.scc.http work=WORK-SCC-001 satisfies=REQ-SCC-API
 // trace:v1 id=impl.crates-scc-cli-src-httpd.route
 // trace:v1 id=impl.crates-scc-cli-src-httpd.decode-component-id satisfies=REQ-SCC-API
 fn route(
@@ -299,6 +480,16 @@ fn route(
         }
         ("POST", p) if p.starts_with("/v1/operations/") => {
             let id = p.trim_start_matches("/v1/operations/");
+            if let Some(desc) = scc_engine::ops::describe(id) {
+                if desc.mutation != scc_engine::ops::MutationClass::Read {
+                    return json_err(
+                        403,
+                        format!(
+                            "operation '{id}' mutates state or session state and is not allowed over the unauthenticated HTTP daemon; use the CLI"
+                        ),
+                    );
+                }
+            }
             let input: serde_json::Value = if body.trim().is_empty() {
                 serde_json::json!({})
             } else {
@@ -488,6 +679,30 @@ mod tests {
     use crate::benchctx::{copy_fixture, locate_fixtures_dir};
 
     #[test]
+    // trace:v1 id=test.scc.cli.request-guard verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-cli-src-httpd.validate-request
+    fn request_guard_checks_host_origin_and_content_type() {
+        let addr = "127.0.0.1:7777";
+        assert!(host_allowed("127.0.0.1:7777", addr));
+        assert!(host_allowed("localhost:7777", addr));
+        assert!(!host_allowed("localhost", addr));
+        assert!(!host_allowed("evil.example", addr));
+        assert!(!host_allowed("127.0.0.1:9999", addr));
+        assert!(!host_allowed("localhost@evil.example:7777", addr));
+        assert!(host_allowed("localhost", "127.0.0.1:80"));
+        assert!(host_allowed("localhost:7777", "0.0.0.0:7777"));
+        assert!(!host_allowed("192.168.1.10:7777", "0.0.0.0:7777"));
+        assert!(!host_allowed("evil.example:7777", "0.0.0.0:7777"));
+        assert!(origin_allowed("http://localhost:7777", addr));
+        assert!(origin_allowed("http://127.0.0.1:7777", addr));
+        assert!(!origin_allowed("http://evil.example", addr));
+        assert!(!origin_allowed("http://localhost:9999", addr));
+        assert!(!origin_allowed("https://localhost:7777", addr));
+        assert!(is_json_content_type("application/json"));
+        assert!(is_json_content_type("Application/JSON; charset=utf-8"));
+        assert!(!is_json_content_type("text/plain"));
+    }
+
+    #[test]
     // trace:v1 id=test.scc.cli.remote-listen-gate verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-cli-src-httpd.require-remote-opt-in
     fn remote_listen_fails_closed_without_opt_in() {
         assert!(require_remote_opt_in("127.0.0.1:7777").is_ok());
@@ -608,12 +823,17 @@ mod tests {
         std::fs::create_dir_all(&plugdir).unwrap();
         std::fs::write(
             plugdir.join("scc-plugin.toml"),
-            "[plugin]\nid = \"acme.echo\"\nname = \"E\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.echo\", \"evidence.import\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"evidence-provider:acme.echo\" = {priority=1}\n\n[permissions]\nrepo_read = true\n",
+            "[plugin]\nid = \"acme.echo\"\nname = \"E\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.echo\", \"evidence.import\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"evidence-provider:acme.echo\" = {priority=1}\n\n[permissions]\nrepo_read = true\nevidence_contribute = true\n",
         )
         .unwrap();
         std::fs::write(
             plugdir.join("plugin.py"),
             "import json, sys\nreq = json.load(sys.stdin)\nop = req.get('operation', '')\nout = {'echo': req['input'].get('text', '')} if op == 'acme.echo' else {'batch': {'entities': [], 'relationships': [], 'evidence': []}}\nprint(json.dumps({'output': out}))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".scc").join("config.yaml"),
+            "schema: 1\nplugins:\n  enabled:\n    - acme.echo\n",
         )
         .unwrap();
         let (status, _, body) = route(

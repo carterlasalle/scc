@@ -102,12 +102,13 @@ pub fn ci_check(
 
 // trace:exempt reason=internal-detail
 pub fn cochange(root: &std::path::Path, min_commits: u32) -> crate::Result<(Vec<scc_graph::cochange::CochangePair>, usize)> {
-    let pairs = scc_graph::cochange::cochange_pairs(root, min_commits)
+    let history = scc_graph::cochange::cochange_history(root, min_commits)
         .map_err(crate::EngineError::Other)?;
+    let pairs = history.pairs.clone();
     let mut enriched = 0usize;
     if crate::workspace::db_path(root).exists() {
         let store = crate::workspace::open_store(root)?;
-        enriched = scc_graph::cochange::enrich_components(&store, &pairs)
+        enriched = scc_graph::cochange::enrich_components_with_history(&store, &history)
             .map_err(crate::EngineError::Other)?;
     }
     Ok((pairs, enriched))
