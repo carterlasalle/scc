@@ -80,6 +80,8 @@ pub struct LspResolver {
     pyright_version: String,
     opened: HashSet<String>,
     stderr_join: Option<JoinHandle<()>>,
+    /// Per-process cancellation directory created for this pyright instance.
+    cancel_dir: Option<PathBuf>,
 }
 
 // trace:exempt reason=internal-detail
@@ -89,6 +91,9 @@ impl Drop for LspResolver {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(dir) = self.cancel_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -177,6 +182,24 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Path inside `workspace` for an LSP `file://` URI, comparing path
+/// components (so `/tmp/repo-evil` is not inside `/tmp/repo`).
+pub(crate) fn workspace_relative(workspace: &Path, uri: &str) -> Option<String> {
+    let abs = uri_to_path(uri)?;
+    let rel = Path::new(&abs).strip_prefix(workspace).ok()?;
+    let rel = rel.to_string_lossy();
+    if rel.is_empty() {
+        return None;
+    }
+    // On Unix a backslash is a valid filename character; only Windows paths
+    // use it as a separator.
+    #[cfg(windows)]
+    let rel = rel.replace('\\', "/");
+    #[cfg(not(windows))]
+    let rel = rel.into_owned();
+    Some(rel)
+}
+
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -227,13 +250,19 @@ pub fn start_pyright(workspace_root: &Path) -> Result<LspResolver, String> {
         .unwrap_or_else(|_| workspace_root.to_path_buf());
 
     // Without a cancellation folder pyright never creates its background
-    // analysis worker, leaving binding-dependent features unusable.
-    let cancel_dir = std::env::temp_dir().join("scc-lsp-pyright");
-    std::fs::create_dir_all(&cancel_dir)
-        .map_err(|e| format!("cannot create pyright cancellation dir: {e}"))?;
+    // analysis worker, leaving binding-dependent features unusable. Each
+    // resolver needs its own directory: a fixed /tmp path collides across
+    // concurrent runs/processes.
+    let mut cancel_guard = CancelDirGuard::new(unique_cancel_dir()?);
 
     let mut cmd = Command::new("pyright-langserver");
-    cmd.args(["--stdio", &format!("--cancellationReceive=file:{}", cancel_dir.display())])
+    cmd.args([
+        "--stdio",
+        &format!(
+            "--cancellationReceive=file:{}",
+            cancel_guard.path().display()
+        ),
+    ])
         .current_dir(&workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -270,7 +299,64 @@ pub fn start_pyright(workspace_root: &Path) -> Result<LspResolver, String> {
         Some(child),
     )?;
     resolver.stderr_join = Some(stderr_join);
+    resolver.cancel_dir = Some(cancel_guard.disarm());
     Ok(resolver)
+}
+
+/// Removes the per-invocation cancellation directory unless ownership has
+/// been transferred to an active resolver.
+struct CancelDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl CancelDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("disarmed cancel dir guard")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.path.take().expect("disarmed cancel dir guard")
+    }
+}
+
+impl Drop for CancelDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Create a fresh per-invocation pyright cancellation directory.
+fn unique_cancel_dir() -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..100 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "scc-lsp-pyright-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("cannot create pyright cancellation dir: {e}"))
+            }
+        }
+    }
+    Err("cannot create unique pyright cancellation dir".to_string())
 }
 
 // trace:exempt reason=internal-detail
@@ -317,6 +403,7 @@ impl LspResolver {
             pyright_version: version,
             opened: HashSet::new(),
             stderr_join: None,
+            cancel_dir: None,
         };
         resolver.initialize()?;
         Ok(resolver)
@@ -510,13 +597,7 @@ impl LspResolver {
     }
 
     fn repo_relative(&self, uri: &str) -> Option<String> {
-        let abs = uri_to_path(uri)?;
-        let ws = self.workspace.to_string_lossy();
-        let rel = abs.strip_prefix(ws.as_ref())?.trim_start_matches('/');
-        if rel.is_empty() {
-            return None;
-        }
-        Some(rel.to_string())
+        workspace_relative(&self.workspace, uri)
     }
 
     /// Upgrade all EXTRACTED `calls` edges whose source path is `file`.
@@ -636,8 +717,11 @@ fn parse_definition_target(
     query_uri: &str,
 ) -> Option<Target> {
     fn pick(v: &Value) -> Option<(&str, u64)> {
-        let uri = v.get("uri")?.as_str()?;
-        let range = v.get("range").or_else(|| v.get("targetRange"))?;
+        let uri = v.get("uri").or_else(|| v.get("targetUri"))?.as_str()?;
+        let range = v
+            .get("targetSelectionRange")
+            .or_else(|| v.get("range"))
+            .or_else(|| v.get("targetRange"))?;
         let start = range.get("start")?;
         let line = start.get("line")?.as_u64()?;
         Some((uri, line))
@@ -975,5 +1059,82 @@ mod tests {
         let ev = store.get_evidence(&found.evidence[0]).unwrap().unwrap();
         assert_eq!(ev.extractor.as_deref(), Some(LSP_EXTRACTOR));
         assert_eq!(ev.start_line, Some(5));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp.issue65-location-link verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
+    fn issue65_parse_location_link_target_uri() {
+        let result = json!([{
+            "targetUri": "file:///tmp/repo/lib/a.py",
+            "targetRange": {
+                "start": {"line": 0, "character": 0},
+                "end": {"line": 1, "character": 0},
+            },
+            "targetSelectionRange": {
+                "start": {"line": 0, "character": 4},
+                "end": {"line": 0, "character": 10},
+            },
+        }]);
+        let target = parse_definition_target(&result, 1, "file:///tmp/repo/b.py")
+            .expect("LocationLink targetUri must be read");
+        assert_eq!(target.uri, "file:///tmp/repo/lib/a.py");
+        assert_eq!(target.line, 0);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp.issue65-repo-relative verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
+    fn issue65_repo_relative_respects_path_components() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let resolver = LspResolver {
+            child: None,
+            writer: Box::new(std::io::sink()),
+            rx,
+            pending: HashMap::new(),
+            next_id: 1,
+            workspace: PathBuf::from("/tmp/repo"),
+            pyright_version: "test".to_string(),
+            opened: HashSet::new(),
+            stderr_join: None,
+            cancel_dir: None,
+        };
+        assert_eq!(
+            resolver.repo_relative("file:///tmp/repo-evil/a.py"),
+            None,
+            "sibling prefix must not be treated as inside the workspace"
+        );
+        assert_eq!(
+            resolver.repo_relative("file:///tmp/repo/a.py").as_deref(),
+            Some("a.py")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            workspace_relative(
+                Path::new("/tmp/repo"),
+                "file:///tmp/repo/a%5Cb.py"
+            )
+            .as_deref(),
+            Some("a\\b.py"),
+            "Unix filenames may contain literal backslashes"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp.issue65-cancel-unique verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
+    fn issue65_pyright_cancel_dirs_are_unique() {
+        let a = unique_cancel_dir().unwrap();
+        let b = unique_cancel_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp.issue65-cancel-guard verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp.lsp-resolver
+    fn issue65_cancel_dir_guard_cleans_up_on_drop() {
+        let path = unique_cancel_dir().unwrap();
+        assert!(path.is_dir());
+        drop(CancelDirGuard::new(path.clone()));
+        assert!(!path.exists(), "failed startup must not leave cancel dir");
     }
 }

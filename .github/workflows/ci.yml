@@ -79,7 +79,7 @@ jobs:
       # get_parser (TraceLayer import crash), and newer 1.x changed Rust
       # symbol spans so markers after doc comments detach (TL003).
       - name: Install TraceLayer (pinned)
-        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==1.0.0
+        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==0.13.0
       - name: Trace policy gate
         run: |
           export PATH="$HOME/.local/bin:$PATH"

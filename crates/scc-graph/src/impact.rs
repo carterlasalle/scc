@@ -35,6 +35,16 @@ pub struct Impact {
     /// Never merged into `components` / `flows` / `contracts` / `data`.
     #[serde(default)]
     pub forgotten_partners: Vec<ForgottenPartner>,
+    /// True when co-change history older than `cochange_max_commits` was
+    /// omitted from the analysis.
+    #[serde(default)]
+    pub cochange_truncated: bool,
+    /// Number of newest commits included in the co-change history scan.
+    #[serde(default)]
+    pub cochange_scanned_commits: usize,
+    /// History cap applied to the co-change history scan.
+    #[serde(default)]
+    pub cochange_max_commits: usize,
 }
 
 /// A file that historically changes with an affected file but is not in
@@ -229,7 +239,17 @@ pub fn compute_impact(
     // unknown).
     let all_symbols = graph.entities_of_kind(kinds::SYMBOL);
     let import_rows = store.all_imports().unwrap_or_default();
-    let pairs = crate::cochange::cached_cochange_pairs(store).unwrap_or_default();
+    let cochange_history = crate::cochange::cached_cochange_history(store).unwrap_or_default();
+    imp.cochange_truncated = cochange_history.truncated;
+    imp.cochange_scanned_commits = cochange_history.scanned_commits;
+    imp.cochange_max_commits = cochange_history.max_commits;
+    if cochange_history.truncated {
+        imp.notes.push(format!(
+            "co-change history truncated: scanned newest {} commits (limit {})",
+            cochange_history.scanned_commits, cochange_history.max_commits
+        ));
+    }
+    let pairs = &cochange_history.pairs;
     let has_cochange = files.iter().any(|f| {
         pairs.iter().any(|p| p.a == **f || p.b == **f)
     });
@@ -652,7 +672,7 @@ pub fn compute_impact(
         ));
     }
 
-    imp.forgotten_partners = forgotten_cochange_partners(&pairs, &imp.files);
+    imp.forgotten_partners = forgotten_cochange_partners(pairs.as_slice(), &imp.files);
     if !imp.forgotten_partners.is_empty() {
         imp.notes.push(format!(
             "{} forgotten co-change partner(s) — historical, not EXTRACTED impact",

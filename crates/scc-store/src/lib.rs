@@ -977,6 +977,17 @@ impl Store {
         Ok(v)
     }
 
+    /// Delete every meta row whose key starts with `prefix`, keeping `keep`.
+    /// Returns the number of deleted rows.
+    // trace:exempt reason=internal-detail
+    pub fn meta_prune_prefix(&self, prefix: &str, keep: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1 AND key <> ?2",
+            params![prefix, keep],
+        )?;
+        Ok(n)
+    }
+
     /// Bump one model-epoch generation. Called by every mutation path that
     /// changes system truth (index completion, LSP promotion, adapter
     /// import, intent load, runtime ingestion, derived recompilation).
