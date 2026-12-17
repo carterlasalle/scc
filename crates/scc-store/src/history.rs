@@ -108,7 +108,7 @@ impl Store {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let tx = self.conn.unchecked_transaction()?;
+        let _sp = self.nest()?;
         let rev_row = GraphRevision {
             rev: base + 1,
             base_rev: base,
@@ -122,7 +122,7 @@ impl Store {
             file_count,
         };
         {
-            let mut ins_rev = tx.prepare(
+            let mut ins_rev = self.conn.prepare(
                 "INSERT INTO graph_revisions
                  (rev, base_rev, created_at, source_hash, extractor_version,
                   semantic_config_hash, graph_content_hash,
@@ -141,7 +141,7 @@ impl Store {
                 rev_row.rel_count as i64,
                 rev_row.file_count as i64,
             ])?;
-            let mut ins_mem = tx.prepare(
+            let mut ins_mem = self.conn.prepare(
                 "INSERT INTO revision_members (rev, kind, id, row_json)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
@@ -162,7 +162,7 @@ impl Store {
                 ])?;
             }
         }
-        tx.commit()?;
+        _sp.commit()?;
         Ok(rev_row)
     }
 
@@ -215,23 +215,37 @@ impl Store {
         if cutoff < 1 {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM revision_members WHERE rev < ?1", [cutoff + 1])?;
-        let r = tx.execute("DELETE FROM graph_revisions WHERE rev < ?1", [cutoff + 1])?;
-        tx.commit()?;
+        let _sp = self.nest()?;
+        self.conn
+            .execute("DELETE FROM revision_members WHERE rev < ?1", [cutoff + 1])?;
+        let r = self
+            .conn
+            .execute("DELETE FROM graph_revisions WHERE rev < ?1", [cutoff + 1])?;
+        _sp.commit()?;
         // C3 freelist reclaim: pruned snapshots leave their pages on the
         // freelist (the 88%-empty 9.8G db). A full VACUUM would block the
         // hook path for seconds, so reclaim incrementally: when the
         // freelist exceeds 25% of pages, release up to 10k pages back to
         // the OS now; the rest follows on subsequent prunes. Best-effort:
-        // failures (read-only handle, old SQLite) never fail the index.
-        let _ = self.reclaim_freelist();
+        // failures (read-only handle, old SQLite) are logged and never fail
+        // the index.
+        if self.batch_depth.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if let Err(e) = self.reclaim_freelist() {
+                eprintln!("warning: scc store freelist reclaim failed: {e}");
+            }
+        }
         Ok(r)
     }
 
-    /// Release freelist pages back to the OS when fragmentation is
-    /// materially large (C3). Bounded work per call (10k pages ≈ 40MB at
-    /// 4K pages); returns pages freed.
+    /// Release at most 10k freelist pages back to the OS when the freelist
+    /// is materially large (>=25% of pages). Bounded work per call
+    /// (10k pages ≈ 40MB at 4K pages); returns pages actually freed.
+    ///
+    /// Only databases created with `auto_vacuum = INCREMENTAL` can reclaim
+    /// incrementally. Legacy databases return 0 here instead of triggering
+    /// a blocking full rewrite on the pruning/indexing path; convert them
+    /// explicitly from maintenance tooling with
+    /// [`Store::convert_to_incremental_vacuum`].
     // trace:v1 id=impl.history-freelist-reclaim work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn reclaim_freelist(&self) -> Result<usize, StoreError> {
         let (pages, free): (i64, i64) = self
@@ -243,11 +257,39 @@ impl Store {
         if pages <= 0 || free * 4 < pages {
             return Ok(0);
         }
-        let freed: i64 = self
+        let auto_vacuum: i64 = self
             .conn
-            .query_row("PRAGMA incremental_vacuum(10000)", [], |r| r.get(0))
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap_or(0);
-        Ok(freed.max(0) as usize)
+        if auto_vacuum != 2 {
+            return Ok(0);
+        }
+        self.conn
+            .execute_batch("PRAGMA incremental_vacuum(10000)")?;
+        let remaining: i64 = self
+            .conn
+            .query_row("SELECT freelist_count FROM pragma_freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(free.saturating_sub(remaining) as usize)
+    }
+
+    /// One-time maintenance conversion for legacy databases created before
+    /// incremental auto-vacuum was enabled: rewrite the file once via full
+    /// `VACUUM` so the header adopts `auto_vacuum = INCREMENTAL`. Blocking
+    /// and temporary-disk heavy — never call this from the indexing/pruning
+    /// path. Returns `true` when the database was converted.
+    // trace:exempt reason=internal-detail
+    pub fn convert_to_incremental_vacuum(&self) -> Result<bool, StoreError> {
+        let auto_vacuum: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum == 2 {
+            return Ok(false);
+        }
+        self.conn
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM")?;
+        Ok(true)
     }
 
     /// Member id sets at a revision: the representative historical view.
@@ -396,7 +438,7 @@ impl Store {
             h = h.wrapping_mul(PRIME);
         };
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, attributes, evidence FROM entities ORDER BY kind, name",
+            "SELECT id, kind, name, attributes, evidence FROM entities ORDER BY kind, name, id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import queue
 import subprocess
 import threading
 from typing import Any
@@ -25,46 +26,223 @@ class SCCError(Exception):
     """Raised when the ``scc`` CLI exits with a non-zero status."""
 
 
+# trace:exempt reason=internal-detail
+_MAX_STDERR_CHARS = 64 * 1024
+# trace:exempt reason=internal-detail
+_DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+# trace:exempt reason=internal-detail
+class _FrameError:
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+
+# trace:exempt reason=internal-detail
+class _ProcState:
+    __slots__ = (
+        "proc",
+        "frames",
+        "stdout_thread",
+        "stderr_thread",
+        "stderr_lock",
+        "stderr_parts",
+        "stderr_size",
+    )
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.frames: queue.Queue[Any] = queue.Queue()
+        self.stdout_thread: threading.Thread | None = None
+        self.stderr_thread: threading.Thread | None = None
+        self.stderr_lock = threading.Lock()
+        self.stderr_parts: list[str] = []
+        self.stderr_size = 0
+
+
 # trace:v1 id=impl.sdk-python-scc-sdk.scc work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
 class SCC:
     """Client for the ``scc`` CLI (thin subprocess wrapper)."""
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.init work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
-    def __init__(self, bin: str | None = None, cwd: str | None = None) -> None:
+    def __init__(
+        self,
+        bin: str | None = None,
+        cwd: str | None = None,
+        *,
+        timeout: float | None = 60.0,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ) -> None:
         self._bin = bin or os.environ.get("SCC_BIN") or "scc"
-        self._cwd = cwd or os.getcwd()
+        self._cwd = os.path.abspath(cwd or os.getcwd())
+        self._timeout = timeout
+        self._max_response_bytes = max(1, int(max_response_bytes))
         self._ids = itertools.count(1)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._states: dict[int, _ProcState] = {}
 
     # trace:exempt reason=internal-detail
-    def _rpc(self) -> subprocess.Popen:
-        """Lazily spawn the persistent ``scc rpc --stdio`` child."""
-        if self._proc is None:
-            try:
-                self._proc = subprocess.Popen(
-                    [self._bin, "rpc", "--stdio"],
-                    cwd=self._cwd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                )
-            except OSError as e:
-                raise SCCError(f"failed to spawn {self._bin}: {e}")
-        assert self._proc is not None
-        return self._proc
+    def _pump_stderr(self, state: _ProcState) -> None:
+        try:
+            while True:
+                chunk = state.proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    text = chunk
+                else:
+                    text = chunk.decode("utf-8", "replace")
+                with state.stderr_lock:
+                    state.stderr_parts.append(text)
+                    state.stderr_size += len(text)
+                    while (
+                        state.stderr_size > _MAX_STDERR_CHARS
+                        and len(state.stderr_parts) > 1
+                    ):
+                        dropped = state.stderr_parts.pop(0)
+                        state.stderr_size -= len(dropped)
+                    if state.stderr_size > _MAX_STDERR_CHARS:
+                        state.stderr_parts[0] = state.stderr_parts[0][
+                            -_MAX_STDERR_CHARS:
+                        ]
+                        state.stderr_size = _MAX_STDERR_CHARS
+        except (OSError, ValueError):
+            pass
 
     # trace:exempt reason=internal-detail
-    def close(self) -> None:
-        """Terminate the RPC child (also runs via :meth:`__del__`)."""
-        proc, self._proc = self._proc, None
-        if proc is not None:
+    def _pump_stdout(self, state: _ProcState) -> None:
+        buffer = bytearray()
+        try:
+            while True:
+                chunk = state.proc.stdout.read(4096)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                buffer.extend(chunk)
+                while True:
+                    nl = buffer.find(b"\n")
+                    if nl < 0:
+                        break
+                    line = bytes(buffer[:nl])
+                    del buffer[: nl + 1]
+                    if len(line) > self._max_response_bytes:
+                        state.frames.put(
+                            _FrameError(
+                                f"{self._bin} rpc response exceeds "
+                                f"{self._max_response_bytes} bytes"
+                            )
+                        )
+                        return
+                    state.frames.put(line)
+                if len(buffer) > self._max_response_bytes:
+                    state.frames.put(
+                        _FrameError(
+                            f"{self._bin} rpc response exceeds "
+                            f"{self._max_response_bytes} bytes"
+                        )
+                    )
+                    return
+        except (OSError, ValueError):
+            pass
+        finally:
+            state.frames.put(None)
+
+    # trace:exempt reason=internal-detail
+    def _stderr_text(self, state: _ProcState) -> str:
+        with state.stderr_lock:
+            return "".join(state.stderr_parts)
+
+    # trace:exempt reason=internal-detail
+    def _retire(self, proc: subprocess.Popen, *, terminate: bool) -> None:
+        with self._state_lock:
+            if self._proc is proc:
+                self._proc = None
+            state = self._states.pop(id(proc), None)
+        if state is None:
+            return
+        if terminate:
             try:
                 proc.terminate()
             except OSError:
                 pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        except OSError:
+            pass
+        for thread in (state.stdout_thread, state.stderr_thread):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+
+    # trace:exempt reason=internal-detail
+    def _rpc(self) -> tuple[subprocess.Popen, _ProcState]:
+        """Lazily spawn the persistent ``scc rpc --stdio`` child."""
+        with self._lock:
+            with self._state_lock:
+                proc = self._proc
+            if proc is not None and proc.poll() is not None:
+                self._retire(proc, terminate=False)
+                proc = None
+            if proc is None:
+                try:
+                    proc = subprocess.Popen(
+                        [self._bin, "--root", self._cwd, "rpc", "--stdio"],
+                        cwd=self._cwd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
+                except OSError as e:
+                    raise SCCError(f"failed to spawn {self._bin}: {e}")
+                state = _ProcState(proc)
+                with self._state_lock:
+                    self._proc = proc
+                    self._states[id(proc)] = state
+                if proc.stderr is not None:
+                    state.stderr_thread = threading.Thread(
+                        target=self._pump_stderr, args=(state,), daemon=True
+                    )
+                    state.stderr_thread.start()
+                if proc.stdout is not None:
+                    state.stdout_thread = threading.Thread(
+                        target=self._pump_stdout, args=(state,), daemon=True
+                    )
+                    state.stdout_thread.start()
+                return proc, state
+            with self._state_lock:
+                state = self._states.get(id(proc))
+            if state is None:
+                raise SCCError(f"{self._bin} rpc state missing")
+            return proc, state
+
+    # trace:exempt reason=internal-detail
+    def close(self) -> None:
+        """Terminate the RPC child (also runs via :meth:`__del__`).
+
+        Does not take the request lock, so it can interrupt a hung invoke.
+        """
+        with self._state_lock:
+            proc = self._proc
+        if proc is not None:
+            self._retire(proc, terminate=True)
 
     # trace:exempt reason=internal-detail
     def __del__(self) -> None:  # pragma: no cover - GC timing
@@ -74,35 +252,61 @@ class SCC:
             pass
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.invoke work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
-    def invoke(self, operation: str, input: dict[str, Any] | None = None) -> Any:
+    def invoke(
+        self,
+        operation: str,
+        input: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         """Call any registered engine operation (including plugin ops).
 
         Returns the operation's structured ``output`` verbatim — real token
         counts, real ids, never synthesized placeholders.
         """
-        proc = self._rpc()
-        assert proc.stdin is not None and proc.stdout is not None
-        rid = next(self._ids)
-        frame = json.dumps({"id": rid, "operation": operation, "input": input or {}})
+        wait_timeout = self._timeout if timeout is None else timeout
         with self._lock:
+            proc, state = self._rpc()
+            assert proc.stdin is not None
+            rid = next(self._ids)
+            frame = json.dumps({"id": rid, "operation": operation, "input": input or {}})
             try:
-                proc.stdin.write(frame + "\n")
+                proc.stdin.write((frame + "\n").encode("utf-8"))
                 proc.stdin.flush()
             except (OSError, ValueError) as e:
-                raise SCCError(f"{self._bin} rpc write failed: {e}")
-            line = proc.stdout.readline()
-        if not line:
-            err = (proc.stderr.read() if proc.stderr else "") or f"{self._bin} rpc exited"
-            raise SCCError(err.strip())
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise SCCError(f"{self._bin} rpc invalid JSON: {e}")
-        if msg.get("id") != rid:
-            raise SCCError(f"{self._bin} rpc id mismatch: {line.strip()[:200]}")
-        if "error" in msg:
-            raise SCCError(str(msg["error"]))
-        return msg.get("output")
+                err = self._stderr_text(state).strip()
+                self._retire(proc, terminate=True)
+                detail = f"{self._bin} rpc write failed: {e}"
+                raise SCCError(f"{detail}: {err}" if err else detail)
+            try:
+                if wait_timeout is None:
+                    item = state.frames.get()
+                elif wait_timeout <= 0:
+                    item = state.frames.get_nowait()
+                else:
+                    item = state.frames.get(timeout=wait_timeout)
+            except queue.Empty:
+                self._retire(proc, terminate=True)
+                raise SCCError(f"{self._bin} rpc timed out after {wait_timeout:g}s")
+            if item is None:
+                err = self._stderr_text(state).strip() or f"{self._bin} rpc exited"
+                self._retire(proc, terminate=True)
+                raise SCCError(err)
+            if isinstance(item, _FrameError):
+                self._retire(proc, terminate=True)
+                raise SCCError(item.message)
+            line = item
+            try:
+                msg = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                self._retire(proc, terminate=True)
+                raise SCCError(f"{self._bin} rpc invalid JSON: {e}")
+            if msg.get("id") != rid:
+                self._retire(proc, terminate=True)
+                raise SCCError(f"{self._bin} rpc id mismatch: {line[:200]!r}")
+            if "error" in msg:
+                raise SCCError(str(msg["error"]))
+            return msg.get("output")
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.system-overview work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
     def systemOverview(self) -> dict[str, Any]:
@@ -277,9 +481,8 @@ class SCC:
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.context-startup work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
     def contextStartup(self, budget: int | None = None) -> dict[str, Any]:
-        """Compile the fused session-startup artifact (text + budget + artifact)."""
-        out = self.invoke("context.startup", {"budget": budget})
-        return {"kind": "startup", "content": out.get("text", ""), "budget": out.get("budget", budget or 0), "artifact": out.get("artifact")}
+        """Compile the fused session-startup artifact (verbatim ``{text, budget, artifact}``)."""
+        return self.invoke("context.startup", {"budget": budget})
 
     # trace:v1 id=impl.sdk-python-scc-sdk-scc.surface-map work=WORK-task-context-transport-parity satisfies=REQ-SCC-IR
     def surfaceMap(
