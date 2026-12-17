@@ -59,8 +59,8 @@ pub fn scan_config_refs(content: &str, language: &str) -> Vec<ConfigRefHit> {
 
 /// Apply `hits` for one file into the store: ensure each referenced
 /// configuration entity exists (name-only; never values), then create or
-/// refresh a `configured_by` relationship from the calling symbol (or the
-/// file when no symbol is known) to the configuration entity, backed by a
+/// refresh a `configured_by` relationship from the configuration entity to
+/// the calling symbol (or the file when no symbol is known), backed by a
 /// `config` evidence row. Idempotent: the same hit always maps to the same
 /// relationship and evidence ids. Returns the number of hits applied.
 // trace:v1 id=impl.crates-scc-indexer-src-configrefs.apply-config-refs work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
@@ -145,11 +145,18 @@ pub fn apply_config_refs(
         }
         store.insert_evidence(&ev).map_err(|e| e.to_string())?;
 
+        let canonical_id = rel_id(&["configured_by", &config_id, &subject]);
+        let legacy_id = rel_id(&["configured_by", &subject, &config_id]);
+        if legacy_id != canonical_id {
+            store
+                .delete_relationship(&legacy_id)
+                .map_err(|e| e.to_string())?;
+        }
         let rel = Relationship::new(
-            rel_id(&["configured_by", &subject, &config_id]),
-            subject,
-            scc_core::predicates::CONFIGURED_BY,
+            canonical_id,
             config_id,
+            scc_core::predicates::CONFIGURED_BY,
+            subject,
             Provenance::Extracted,
         )
         .with_evidence(vec![ev.id.clone()]);
@@ -159,6 +166,101 @@ pub fn apply_config_refs(
         applied += 1;
     }
     Ok(applied)
+}
+
+/// Source path preserved across the legacy-edge rewrite: prefer the config
+/// evidence path, then the caller symbol/file entity, then its sources.
+// trace:exempt reason=internal-detail
+fn relationship_source_path(
+    store: &Store,
+    rel: &Relationship,
+    caller_id: &str,
+) -> Result<String, String> {
+    for ev_id in &rel.evidence {
+        if let Ok(Some(ev)) = store.get_evidence(ev_id) {
+            if let Some(path) = ev.path {
+                if !path.is_empty() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    if let Ok(Some(e)) = store.get_entity(caller_id) {
+        if e.kind == kinds::FILE {
+            return Ok(e.name);
+        }
+        if let Some(path) = e.attributes.get("file").and_then(|v| v.as_str()) {
+            return Ok(path.to_string());
+        }
+    }
+    if let Ok(sources) = store.entity_sources(caller_id) {
+        if let Some(path) = sources.into_iter().find(|p| !p.is_empty()) {
+            return Ok(path);
+        }
+    }
+    Ok(String::new())
+}
+
+/// Migrate pre-fix `caller -> configuration` `configured_by` rows into the
+/// canonical `configuration -> caller` orientation with the canonical
+/// content-derived id, preserving evidence/provenance/confidence/source.
+/// Covers unchanged files skipped by incremental writers; idempotent.
+// trace:v1 id=impl.crates-scc-indexer-src-configrefs.migrate-legacy-edges work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn migrate_legacy_configured_by(store: &Store) -> Result<usize, String> {
+    let mut migrated = 0usize;
+    let relationships = store.all_relationships().map_err(|e| e.to_string())?;
+    for rel in relationships {
+        if rel.predicate != scc_core::predicates::CONFIGURED_BY {
+            continue;
+        }
+        let Some(object) = store
+            .get_entity(&rel.object)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        if object.kind != kinds::CONFIGURATION {
+            continue;
+        }
+        let Some(subject_entity) = store
+            .get_entity(&rel.subject)
+            .map_err(|e| e.to_string())?
+        else {
+            // Caller entity vanished (deleted/purged file): drop stale row.
+            store
+                .delete_relationship(&rel.id)
+                .map_err(|e| e.to_string())?;
+            migrated += 1;
+            continue;
+        };
+        if subject_entity.kind == kinds::CONFIGURATION {
+            continue;
+        }
+        let config_id = rel.object.clone();
+        let caller_id = rel.subject.clone();
+        let source_path = relationship_source_path(store, &rel, &caller_id)?;
+        let canonical_id = rel_id(&["configured_by", &config_id, &caller_id]);
+        let mut canonical = Relationship::new(
+            canonical_id.clone(),
+            config_id,
+            scc_core::predicates::CONFIGURED_BY,
+            caller_id,
+            rel.provenance,
+        )
+        .with_confidence(rel.confidence)
+        .with_evidence(rel.evidence.clone());
+        canonical.verified_at = rel.verified_at.clone();
+        store
+            .insert_relationship(&canonical, &source_path)
+            .map_err(|e| e.to_string())?;
+        if rel.id != canonical_id {
+            store
+                .delete_relationship(&rel.id)
+                .map_err(|e| e.to_string())?;
+        }
+        migrated += 1;
+    }
+    Ok(migrated)
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +735,7 @@ def helper():
         assert_eq!(cfgs[0].name, "API_KEY");
         assert!(cfgs[0].attributes.is_empty());
 
-        // configured_by rel: symbol -> configuration, EXTRACTED, confidence 1.0
+        // configured_by rel: configuration -> symbol, EXTRACTED, confidence 1.0
         let cfg_rels: Vec<_> = store
             .all_relationships()
             .unwrap()
@@ -642,11 +744,11 @@ def helper():
             .collect();
         assert_eq!(cfg_rels.len(), 1);
         let rel = &cfg_rels[0];
-        assert_eq!(rel.subject, sym_id);
         assert_eq!(
-            rel.object,
+            rel.subject,
             scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "API_KEY")
         );
+        assert_eq!(rel.object, sym_id);
         assert_eq!(rel.provenance, scc_core::Provenance::Extracted);
         assert_eq!(rel.confidence, 1.0);
         assert_eq!(rel.evidence.len(), 1);
@@ -691,7 +793,11 @@ def helper():
             .into_iter()
             .find(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
             .expect("configured_by rel");
-        assert_eq!(rel.subject, scc_core::entity_id(&store.repo_id, kinds::FILE, file));
+        assert_eq!(
+            rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "TOP_LEVEL")
+        );
+        assert_eq!(rel.object, scc_core::entity_id(&store.repo_id, kinds::FILE, file));
     }
 
     #[test]
@@ -741,7 +847,11 @@ def helper():
             .into_iter()
             .find(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
             .expect("configured_by rel");
-        assert_eq!(rel.subject, sym_id, "bare __init__ attaches to Api.__init__");
+        assert_eq!(rel.object, sym_id, "bare __init__ attaches to Api.__init__");
+        assert_eq!(
+            rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "K")
+        );
     }
 
     #[test]
@@ -763,7 +873,74 @@ def helper():
             .expect("configured_by rel");
         assert_eq!(
             rel.subject,
+            scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "K")
+        );
+        assert_eq!(
+            rel.object,
             scc_core::entity_id(&store.repo_id, kinds::FILE, file)
         );
+    }
+
+    #[test]
+    // trace:v1 id=test.crates-scc-indexer-src-configrefs.migrate-legacy-edges work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-configrefs.migrate-legacy-edges
+    fn migrate_legacy_caller_to_config_edges() {
+        let (store, _t) = store_for();
+        let file = "src/app.py";
+        let sym_id = scc_core::symbol_id(&store.repo_id, file, "main");
+        store
+            .insert_entity(
+                &scc_core::Entity::new(sym_id.clone(), kinds::SYMBOL, "main"),
+                &[file.to_string()],
+            )
+            .unwrap();
+        let cfg_id = scc_core::entity_id(&store.repo_id, kinds::CONFIGURATION, "API_KEY");
+        store
+            .insert_entity(
+                &scc_core::Entity::new(cfg_id.clone(), kinds::CONFIGURATION, "API_KEY"),
+                &[file.to_string()],
+            )
+            .unwrap();
+        let legacy = Relationship::new(
+            rel_id(&["configured_by", &sym_id, &cfg_id]),
+            sym_id.clone(),
+            scc_core::predicates::CONFIGURED_BY,
+            cfg_id.clone(),
+            Provenance::Extracted,
+        )
+        .with_confidence(0.9)
+        .with_evidence(vec!["ev:legacy".into()]);
+        store.insert_relationship(&legacy, file).unwrap();
+
+        assert_eq!(migrate_legacy_configured_by(&store).unwrap(), 1);
+        let rels: Vec<_> = store
+            .all_relationships()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
+            .collect();
+        assert_eq!(rels.len(), 1);
+        let rel = &rels[0];
+        let canonical_id = rel_id(&["configured_by", &cfg_id, &sym_id]);
+        assert_eq!(rel.id, canonical_id);
+        assert_eq!(rel.subject, cfg_id);
+        assert_eq!(rel.object, sym_id);
+        assert_eq!(rel.confidence, 0.9);
+        assert_eq!(rel.evidence, vec!["ev:legacy".to_string()]);
+        assert!(
+            !store
+                .all_relationships()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == legacy.id),
+            "legacy row must be removed"
+        );
+        assert!(
+            store
+                .relationship_ids_with_source(file, scc_core::predicates::CONFIGURED_BY)
+                .unwrap()
+                .contains(&canonical_id),
+            "canonical row must preserve source path"
+        );
+        assert_eq!(migrate_legacy_configured_by(&store).unwrap(), 0);
     }
 }

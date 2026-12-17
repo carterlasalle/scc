@@ -24,6 +24,7 @@ thiserror.workspace = true
 blake3 = "1"
 globset = "0.4"
 ureq = { version = "2", features = ["json"] }
+url = "2"
 ruzstd = "0.6"
 tempfile = "3"
 ignore = "0.4"
