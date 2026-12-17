@@ -77,6 +77,16 @@ pub fn files_with_candidate_edges(
     Ok(files.into_iter().collect())
 }
 
+// trace:exempt reason=internal-detail
+fn load_root_config(root: &Path) -> Result<crate::Config, String> {
+    let path = root.join(".scc").join("config.yaml");
+    if path.exists() {
+        crate::Config::load(&path).map_err(|e| e.to_string())
+    } else {
+        Ok(crate::Config::default())
+    }
+}
+
 /// Run every applicable semantic backend over the repository's candidate
 /// files. Missing backends degrade; the run never fails on tool absence.
 // trace:v1 id=impl.scc-indexer-resolver.plugin-resolvers work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
@@ -84,6 +94,18 @@ pub fn resolve_repository(
     store: &Store,
     root: &Path,
     max_sites: usize,
+) -> Result<ResolveReport, String> {
+    let config = load_root_config(root)?;
+    resolve_repository_with_config(store, root, max_sites, &config)
+}
+
+/// Resolve using a caller-supplied config (the active plugin set is
+/// resolved once from `config.plugins`, never from bare discovery).
+pub fn resolve_repository_with_config(
+    store: &Store,
+    root: &Path,
+    max_sites: usize,
+    config: &crate::Config,
 ) -> Result<ResolveReport, String> {
     let files = files_with_candidate_edges(store, max_sites)?;
     let mut report = ResolveReport {
@@ -177,7 +199,7 @@ pub fn resolve_repository(
     // plugins run as backends after the built-ins, through the same
     // SemanticResolver contract and validate-then-commit path. Absent
     // plugins = no-op; dead plugins degrade per file, never fatal.
-    for mut plugin in PluginResolver::all(root) {
+    for mut plugin in PluginResolver::all_with_config(root, config) {
         let pid = plugin.plugin.manifest.id.clone();
         report.backends_used.push(format!("plugin:{pid}"));
         let mut fatal: Option<String> = None;
@@ -341,14 +363,30 @@ impl PluginResolver {
             || plugin.manifest.operations.iter().any(|o| o == "resolution.resolve")
     }
 
-    /// All declared plugin resolvers, in discovery order (deterministic).
+    /// All declared plugin resolvers, in discovery order (deterministic),
+    /// resolved through the project config (`plugins.enabled` allow-list,
+    /// per-plugin config, effective grants). Empty enabled = none active.
     // trace:exempt reason=internal-detail
-    pub fn all(root: &Path) -> Vec<Self> {
-        scc_plugin_host::discover(root)
+    pub fn all_with_config(root: &Path, config: &crate::Config) -> Vec<Self> {
+        let (active, _) = scc_plugin_host::active_plugins(
+            root,
+            &config.plugins.enabled,
+            &config.plugins.config,
+            &config.plugins.grants,
+        );
+        active
             .into_iter()
             .filter(Self::declares)
             .map(|plugin| Self { plugin })
             .collect()
+    }
+
+    // trace:exempt reason=internal-detail
+    pub fn all(root: &Path) -> Vec<Self> {
+        match load_root_config(root) {
+            Ok(config) => Self::all_with_config(root, &config),
+            Err(_) => Vec::new(),
+        }
     }
 }
 

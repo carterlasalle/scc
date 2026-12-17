@@ -743,6 +743,12 @@ pub fn invoke(
             if plugin.is_empty() {
                 return Err(crate::EngineError::Other("plugins.contribute requires a `plugin` id".into()));
             }
+            crate::plugins::require_active_permission(
+                root,
+                &config,
+                plugin,
+                scc_plugin_api::Permission::GraphContribute,
+            )?;
             crate::plugins::commit_contribution(&store, plugin, &batch)?
         }
         "plugins.promote" => {
@@ -753,6 +759,12 @@ pub fn invoke(
             if plugin.is_empty() {
                 return Err(crate::EngineError::Other("plugins.promote requires a `plugin` id".into()));
             }
+            crate::plugins::require_active_permission(
+                root,
+                &config,
+                plugin,
+                scc_plugin_api::Permission::GraphContribute,
+            )?;
             let assertions = input.get("assertions").cloned().unwrap_or(serde_json::json!([]));
             crate::plugins::promote_sidecar(&store, plugin, &assertions)?
         }
@@ -787,8 +799,9 @@ pub fn invoke(
             // Project allow-list (§29 enable/disable): mutate
             // `plugins.enabled` in .scc/config.yaml in place, preserving
             // every other key (raw YAML edit, not a struct round-trip —
-            // unknown keys must survive). Empty list means "all
-            // discovered run"; enable adds the id, disable removes it.
+            // unknown keys must survive). Plugins are deny-by-default:
+            // empty list enables nothing; enable adds the id, disable
+            // removes it (disabling the last plugin leaves none active).
             // Undiscovered ids fail loudly — a typo must not silently
             // narrow the set.
             let id = input.get("id").and_then(|v| v.as_str()).unwrap_or("");
