@@ -41,6 +41,10 @@ def try_typecheck(ext_dir: Path) -> None:
     if not npm or not npx:
         print("omp smoke: npm not available; skipping OMP typings typecheck")
         return
+    # The generated extension targets the OMP runtime: it reads `process.env`
+    # and imports `node:*`. Typecheck it with Node types declared, otherwise
+    # tsc reports TS2591 for every Node global/import regardless of the
+    # extension's own correctness.
     tsconfig = {
         "compilerOptions": {
             "target": "ES2022",

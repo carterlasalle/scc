@@ -218,14 +218,15 @@ pub fn search_page(store: &scc_store::Store, q: &str) -> crate::Result<String> {
 /// Diagram page: inline SVG plus copyable Mermaid source.
 // trace:v1 id=impl.crates-scc-cli-src-viewer.diagram-page work=WORK-SCC-VIEWER satisfies=SPEC-SCC-VIEWER
 pub fn diagram_page(store: &scc_store::Store) -> crate::Result<String> {
-    let model = build_diagram_model(store).map_err(|e| crate::CliError::Other(e.to_string()))?;
+    // Same default as `scc diagram`: component graph only. Flow detail has
+    // its own page (`/flows`); `--flows` is the CLI opt-in.
+    let model = build_diagram_model(store, false).map_err(|e| crate::CliError::Other(e.to_string()))?;
     let svg = render_svg(&model);
     let mermaid = render_mermaid(&model);
     let body = format!(
-        "<p>{} nodes, {} edges, {} flows (caps: {}/{})</p>{}<h2>mermaid</h2><pre>{}</pre>",
+        "<p>{} nodes, {} edges (caps: {}/{}); flow step detail on <a href=\"/flows\">/flows</a></p>{}<h2>mermaid</h2><pre>{}</pre>",
         model.nodes.len(),
         model.edges.len(),
-        model.flows.len(),
         MAX_DIAGRAM_NODES,
         MAX_EDGES_PER_NODE,
         svg,

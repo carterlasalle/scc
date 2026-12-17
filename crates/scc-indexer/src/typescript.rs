@@ -79,11 +79,17 @@ impl LanguageExtractor for TypeScriptExtractor {
         // advances deterministically per enclosing callable.
         let mut call_seq: std::collections::BTreeMap<Option<String>, u32> =
             std::collections::BTreeMap::new();
+        // Inline route handlers are pushed explicitly with handler context;
+        // skip their node when the normal call-argument traversal reaches it.
+        let mut processed_inline_handlers: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         while let Some((node, ctx)) = frames.pop() {
             if node.is_error() || node.is_missing() {
                 continue;
             }
-            let inline_handler_node: Option<(String, Node)> = None;
+            if processed_inline_handlers.contains(&node.id()) {
+                continue;
+            }
             match node.kind() {
                 "import_statement" => {
                     if let Some(imp) = import_from_statement(&node, src) {
@@ -360,7 +366,6 @@ impl LanguageExtractor for TypeScriptExtractor {
                     continue;
                 };
                 let line = line_of(&node);
-                let mut inline_handler_node: Option<(String, Node)> = None;
                 // Entrypoints: module-level calls to main/bootstrap/run in
                 // main.ts / index.ts / cli.ts.
                 if ctx.caller.is_none()
@@ -377,6 +382,7 @@ impl LanguageExtractor for TypeScriptExtractor {
                 }
                 // Express-style routes (inline handlers get a synthetic
                 // symbol so their bodies contribute calls to the flow).
+                let mut inline_handler_node: Option<(String, Node)> = None;
                 if let Some((route, inline)) = express_route_full(&function, &node, src, line) {
                     out.routes.push(route);
                     inline_handler_node = inline;
@@ -393,6 +399,7 @@ impl LanguageExtractor for TypeScriptExtractor {
                         docstring: None,
                         parent: None,
                     });
+                    processed_inline_handlers.insert(hnode.id());
                     let mut hctx = ctx.clone();
                     hctx.caller = Some(hname.clone());
                     push_children_excluding(&mut frames, hnode, &hctx, src, &[]);
@@ -436,15 +443,10 @@ impl LanguageExtractor for TypeScriptExtractor {
             }
             _ => {}
         }
-        // Common child push. Inline route handlers were already pushed with
-        // handler context inside the call_expression arm; exclude them here
-        // to avoid double-processing.
-        match &inline_handler_node {
-            Some((_, hnode)) => {
-                push_children_excluding(&mut frames, &node, &ctx, src, &[hnode.id()]);
-            }
-            None => push_children(&mut frames, &node, &ctx, src),
-        }
+        // Common child push. Inline route handler subtrees were already
+        // pushed with handler context and are skipped via
+        // `processed_inline_handlers`.
+        push_children(&mut frames, &node, &ctx, src);
         }
 
         // Integration tests: any import of supertest / @playwright/test /
@@ -3690,10 +3692,8 @@ fn orm_op(method: &str) -> Option<StoreOp> {
 
 fn redis_op(method: &str) -> Option<StoreOp> {
     match method {
-        "get" => Some(StoreOp::Read),
-        "set" | "del" | "incr" | "decr" | "hset" | "hgetall" | "sadd" | "smembers" => {
-            Some(StoreOp::Write)
-        }
+        "get" | "hgetall" | "smembers" => Some(StoreOp::Read),
+        "set" | "del" | "incr" | "decr" | "hset" | "sadd" => Some(StoreOp::Write),
         "publish" => Some(StoreOp::Publish),
         "subscribe" => Some(StoreOp::Subscribe),
         _ => None,
@@ -5585,6 +5585,46 @@ export type Incident = {
         // declaration in the task scope).
         let t = find(&ef.symbols, "Incident");
         assert_eq!(t.decl_header, None);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.extract.typescript.issue65-inline-route verifies=REQ-SCC-IR exercises=impl.scc.extract.typescript
+    fn issue65_inline_route_handler_not_double_extracted_and_redis_reads() {
+        let ef = extract(
+            "src/server.ts",
+            r#"import express from "express";
+const app = express();
+async function handle() {
+  const redis = require("redis");
+  app.get("/orders", async (req, res) => {
+    await redis.hgetall("orders");
+    await redis.smembers("order_ids");
+    audit();
+  });
+}
+"#,
+        );
+        assert_eq!(
+            ef.calls.iter().filter(|c| c.callee == "audit").count(),
+            1,
+            "inline route handler body must be walked once: {:?}",
+            ef.calls
+        );
+        let redis_refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|s| s.store == "redis")
+            .collect();
+        assert_eq!(
+            redis_refs.len(),
+            2,
+            "handler store refs must not be duplicated: {:?}",
+            ef.store_refs
+        );
+        assert!(
+            redis_refs.iter().all(|s| s.op == StoreOp::Read),
+            "hgetall/smembers are reads: {redis_refs:?}"
+        );
     }
 }
 

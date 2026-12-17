@@ -33,6 +33,14 @@ inference:
 runtime:
   opentelemetry:
     enabled: false
+plugins:
+  # Deny-by-default: only listed plugin ids run. Empty enables nothing.
+  enabled: []
+  # Per-plugin config and explicit grants (narrow or revoke manifest permissions).
+  # config:
+  #   acme.example: {}
+  # grants:
+  #   acme.example: [repo.read, graph.contribute]
 integrations:
   serena: true
   beads: false          # import .beads/issues.jsonl; active beads enrich packs
