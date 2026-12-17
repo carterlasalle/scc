@@ -191,7 +191,7 @@ impl SymbolIndex {
         if from_file.ends_with(".rs") {
             return self.resolve_rust_import_target(from_file, import);
         }
-        if from_file.ends_with(".py") {
+        if is_python_file(from_file) {
             return self.resolve_python_import_target(from_file, import);
         }
         if is_typescript_file(from_file) {
@@ -269,23 +269,35 @@ impl SymbolIndex {
         let mut out = Vec::new();
         out.push(module.to_string());
         let last = module.rsplit('/').next().unwrap_or(module);
-        if module.contains(".") && !module.ends_with(".py") && !module.ends_with(".ts") {
+        if module.contains(".")
+            && !module.ends_with(".py")
+            && !module.ends_with(".pyi")
+            && !module.ends_with(".ts")
+        {
             // python dotted module: `pkg.sub` -> pkg/sub.py, pkg/sub/__init__.py
             let as_path = module.replace('.', "/");
             out.push(format!("{as_path}.py"));
+            out.push(format!("{as_path}.pyi"));
             out.push(format!("{as_path}/__init__.py"));
+            out.push(format!("{as_path}/__init__.pyi"));
         }
         if last == "__init__" {
             return out;
         }
         out.push(format!("{module}.py"));
+        out.push(format!("{module}.pyi"));
         out.push(format!("{module}/__init__.py"));
+        out.push(format!("{module}/__init__.pyi"));
         out.push(format!("{module}.ts"));
         out.push(format!("{module}.tsx"));
+        out.push(format!("{module}.mts"));
+        out.push(format!("{module}.cts"));
         out.push(format!("{module}.js"));
         out.push(format!("{module}.jsx"));
         out.push(format!("{module}/index.ts"));
         out.push(format!("{module}/index.tsx"));
+        out.push(format!("{module}/index.mts"));
+        out.push(format!("{module}/index.cts"));
         out.push(format!("{module}/index.js"));
         out.push(format!("{module}/index.jsx"));
         out
@@ -331,7 +343,7 @@ impl SymbolIndex {
             return None;
         }
         let (base, path): (String, &[&str]) = match segs[0] {
-            "crate" => (self.rust_crate_root_dir()?, &segs[1..]),
+            "crate" => (self.rust_crate_root_dir(from_file)?, &segs[1..]),
             "self" => (dir.to_string(), &segs[1..]),
             "super" => (rust_join(dir, ".."), &segs[1..]),
             _ => return None,
@@ -352,27 +364,53 @@ impl SymbolIndex {
         self.rust_unique_file(cands)
     }
 
-    fn rust_crate_root_dir(&self) -> Option<String> {
-        let mut files: Vec<&str> = self.all_files.iter().map(String::as_str).collect();
-        files.sort_unstable();
-        for p in files {
-            let is_lib = p == "lib.rs" || p.ends_with("/lib.rs");
-            let is_main = p == "main.rs" || p.ends_with("/main.rs");
-            if is_lib || is_main {
-                return Some(
-                    p.rsplit_once('/')
-                        .map(|(d, _)| d.to_string())
-                        .unwrap_or_default(),
-                );
-            }
+    fn rust_crate_root_dir(&self, from_file: &str) -> Option<String> {
+        let (dir, file) = from_file.rsplit_once('/').unwrap_or(("", from_file));
+        // Cargo auto-discovery crate roots: direct `.rs` children of
+        // `src/bin`, `examples`, `tests`, and `benches` are their own crate
+        // roots even when an enclosing `src/lib.rs` exists.
+        if file.ends_with(".rs")
+            && ["src/bin", "examples", "tests", "benches"]
+                .iter()
+                .any(|suffix| dir == *suffix || dir.ends_with(&format!("/{suffix}")))
+        {
+            return Some(dir.to_string());
         }
-        None
+        // Otherwise the nearest ancestor directory containing a crate root
+        // file owns this source file. In a multi-crate workspace each crate
+        // has its own `src/lib.rs`/`src/main.rs`, so a global first-sorted
+        // match resolves `crate::` to the wrong crate.
+        let mut dir = dir;
+        loop {
+            if self.all_files.contains(&rust_join(dir, "lib.rs"))
+                || self.all_files.contains(&rust_join(dir, "main.rs"))
+            {
+                return Some(dir.to_string());
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        }
     }
 
     fn rust_unique_file(&self, candidates: impl IntoIterator<Item = String>) -> Option<String> {
         match self.unique_existing(candidates) {
             UniqueHit::One(f) => Some(f),
             _ => None,
+        }
+    }
+
+    /// Prefer real Python sources over `.pyi` stubs; only fall back to stubs
+    /// when no `.py`/`__init__.py` candidate exists.
+    fn unique_python_probe(
+        &self,
+        py_candidates: impl IntoIterator<Item = String>,
+        stub_candidates: impl IntoIterator<Item = String>,
+    ) -> UniqueHit {
+        match self.unique_existing(py_candidates) {
+            UniqueHit::None => self.unique_existing(stub_candidates),
+            other => other,
         }
     }
 
@@ -467,7 +505,8 @@ impl SymbolIndex {
             }
             let member = imported.replace('.', "/");
             let cands = python_probe_pair(&pkg_dir, "", &member);
-            match self.unique_existing(cands) {
+            let stubs = python_stub_probe_pair(&pkg_dir, "", &member);
+            match self.unique_python_probe(cands, stubs) {
                 UniqueHit::One(f) => {
                     rows.push(ResolvedImport {
                         local_file: from_file.to_string(),
@@ -523,10 +562,12 @@ impl SymbolIndex {
         let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         if target.starts_with("./") || target.starts_with("../") {
             let joined = normalize_module_path(&rust_join(dir, target));
-            if joined.ends_with(".py") {
+            if joined.ends_with(".py") || joined.ends_with(".pyi") {
                 return self.unique_existing(std::iter::once(joined));
             }
-            return self.unique_existing(python_probe_pair("", "", &joined));
+            let py_cands = python_probe_pair("", "", &joined);
+            let stub_cands = python_stub_probe_pair("", "", &joined);
+            return self.unique_python_probe(py_cands, stub_cands);
         }
         let n_dots = target.bytes().take_while(|&b| b == b'.').count();
         let tail = &target[n_dots..];
@@ -534,14 +575,18 @@ impl SymbolIndex {
         let is_relative = n_dots > 0;
         let rel_prefix = "../".repeat(n_dots.saturating_sub(1));
         let mut cands = Vec::new();
+        let mut stubs = Vec::new();
         cands.extend(python_probe_pair(dir, &rel_prefix, &mod_path));
+        stubs.extend(python_stub_probe_pair(dir, &rel_prefix, &mod_path));
         if !is_relative {
             cands.extend(python_probe_pair("", "", &mod_path));
+            stubs.extend(python_stub_probe_pair("", "", &mod_path));
             for root in SOURCE_ROOTS {
                 cands.extend(python_probe_pair(root, "", &mod_path));
+                stubs.extend(python_stub_probe_pair(root, "", &mod_path));
             }
         }
-        self.unique_existing(cands)
+        self.unique_python_probe(cands, stubs)
     }
 
     fn resolve_ts_import_target(&self, from_file: &str, import: &Import) -> ImportTarget {
@@ -569,6 +614,25 @@ impl SymbolIndex {
             return UniqueHit::None;
         }
         let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        // NodeNext module specifiers use runtime extensions in source
+        // imports (e.g. `./helper.mjs` in a `.mts` file). Probe the matching
+        // TypeScript source extension before falling back to literal probes.
+        let node_next_exts: &[&str] = if target.ends_with(".mjs") {
+            &[".mts", ".d.mts"]
+        } else if target.ends_with(".cjs") {
+            &[".cts", ".d.cts"]
+        } else {
+            &[]
+        };
+        if !node_next_exts.is_empty() {
+            let stem = target.rsplit_once('.').map(|(s, _)| s).unwrap_or(target);
+            for ext in node_next_exts {
+                let cand = normalize_module_path(&rust_join(dir, &format!("{stem}{ext}")));
+                if self.all_files.contains(&cand) {
+                    return UniqueHit::One(cand);
+                }
+            }
+        }
         let mut cands = Vec::with_capacity(1 + TS_FILE_EXTS.len() + TS_INDEX_RELS.len());
         cands.push(rust_join(dir, target));
         for ext in TS_FILE_EXTS {
@@ -596,7 +660,7 @@ impl SymbolIndex {
         // ResolvedImport per member in the helper above.
         let mut out = Vec::new();
         for imp in imports {
-            if from_file.ends_with(".py") {
+            if is_python_file(from_file) {
                 if let Some(rows) = self.resolve_python_dot_package_rows(from_file, imp) {
                     out.extend(rows);
                     continue;
@@ -790,16 +854,26 @@ const SOURCE_ROOTS: [&str; 7] = [
     "src", "svc", "lib", "app", "services", "service", "packages",
 ];
 
-const TS_FILE_EXTS: [&str; 7] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
-const TS_INDEX_RELS: [&str; 4] = ["/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+const TS_FILE_EXTS: [&str; 9] = [
+    ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+];
+const TS_INDEX_RELS: [&str; 6] = [
+    "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx",
+];
 
 fn is_typescript_file(path: &str) -> bool {
     path.ends_with(".ts")
         || path.ends_with(".tsx")
+        || path.ends_with(".mts")
+        || path.ends_with(".cts")
         || path.ends_with(".js")
         || path.ends_with(".jsx")
         || path.ends_with(".mjs")
         || path.ends_with(".cjs")
+}
+
+fn is_python_file(path: &str) -> bool {
+    path.ends_with(".py") || path.ends_with(".pyi")
 }
 
 fn is_cfamily_file(path: &str) -> bool {
@@ -821,6 +895,16 @@ fn python_probe_pair(base: &str, rel_prefix: &str, mod_path: &str) -> [String; 2
         rust_join(base, &format!("{rel_prefix}{mod_path}/__init__.py"))
     };
     [py, init]
+}
+
+fn python_stub_probe_pair(base: &str, rel_prefix: &str, mod_path: &str) -> [String; 2] {
+    let pyi = rust_join(base, &format!("{rel_prefix}{mod_path}.pyi"));
+    let init = if mod_path.is_empty() {
+        rust_join(base, &format!("{rel_prefix}__init__.pyi"))
+    } else {
+        rust_join(base, &format!("{rel_prefix}{mod_path}/__init__.pyi"))
+    };
+    [pyi, init]
 }
 
 fn import_hit_to_target(
@@ -5559,6 +5643,81 @@ class Svc {
                 assert!(!namespace);
             }
             other => panic!("expected Internal pkg/__init__.py, got {other:?}"),
+        }
+    }
+
+    fn file_import(module: &str) -> Import {
+        Import {
+            module: module.into(),
+            names: vec![],
+            line: 1,
+            r#type: ImportType::Module,
+        }
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.issue65-multicrate-root verifies=REQ-implement-phase-27-of-scc-x-ripwire-lessons-absorb-rust-step-a-path-p exercises=impl.scc.resolve.rust-import
+    fn issue65_multicrate_crate_root_uses_from_file() {
+        let mut idx = SymbolIndex::new("repo");
+        for f in [
+            "crates/a/src/lib.rs",
+            "crates/a/src/alpha.rs",
+            "crates/b/src/lib.rs",
+            "crates/b/src/beta.rs",
+            "crates/b/src/consumer.rs",
+            "crates/binpkg/src/lib.rs",
+            "crates/binpkg/src/bin/tool.rs",
+            "crates/binpkg/src/bin/helper.rs",
+        ] {
+            idx.add_file(f, &[]);
+        }
+        match idx.resolve_import("crates/b/src/consumer.rs", &rust_imp("crate::beta")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "crates/b/src/beta.rs"),
+            other => panic!("multi-crate crate:: must use consumer's crate, got {other:?}"),
+        }
+        match idx.resolve_import("crates/a/src/alpha.rs", &rust_imp("crate::alpha")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "crates/a/src/alpha.rs"),
+            other => panic!("crate a alpha, got {other:?}"),
+        }
+        match idx.resolve_import("crates/binpkg/src/bin/tool.rs", &rust_imp("crate::helper")) {
+            ImportTarget::Internal { file, .. } => {
+                assert_eq!(file, "crates/binpkg/src/bin/helper.rs")
+            }
+            other => panic!("src/bin binary crate:: must resolve in its own root, got {other:?}"),
+        }
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.issue65-mts-cts-pyi verifies=REQ-implement-phase-28-of-scc-x-ripwire-lessons-absorb-python-and-type-scr exercises=impl.scc.resolve.ts-import
+    fn issue65_mts_cts_and_pyi_imports_resolve() {
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("src/app.mts", &[]);
+        idx.add_file("src/helper.mts", &[]);
+        idx.add_file("src/next_mod.mts", &[]);
+        idx.add_file("src/legacy.cts", &[]);
+        idx.add_file("src/next_legacy.cts", &[]);
+        idx.add_file("app.pyi", &[]);
+        idx.add_file("pkg/service.pyi", &[]);
+
+        match idx.resolve_import("src/app.mts", &file_import("./helper")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/helper.mts"),
+            other => panic!("mts import expected Internal src/helper.mts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./next_mod.mjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_mod.mts"),
+            other => panic!("NodeNext .mjs expected Internal src/next_mod.mts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./legacy")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/legacy.cts"),
+            other => panic!("cts import expected Internal src/legacy.cts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./next_legacy.cjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_legacy.cts"),
+            other => panic!("NodeNext .cjs expected Internal src/next_legacy.cts, got {other:?}"),
+        }
+        match idx.resolve_import("app.pyi", &file_import("pkg.service")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "pkg/service.pyi"),
+            other => panic!("pyi import expected Internal pkg/service.pyi, got {other:?}"),
         }
     }
 }

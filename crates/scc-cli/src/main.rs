@@ -235,6 +235,9 @@ enum Commands {
         /// Write to FILE instead of stdout
         #[arg(long)]
         out: Option<String>,
+        /// Include per-symbol flow subgraphs (default: off — component graph only)
+        #[arg(long)]
+        flows: bool,
     },
 
     /// Local web viewer over the live index (loopback only)
@@ -978,8 +981,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_traverse(&root, kind.as_deref(), name.as_deref(), &from, &steps, limit)
         }
         Commands::Components => commands::cmd_list_components(&root),
-        Commands::Diagram { format, out } => {
-            commands::cmd_diagram(&root, &format, out.as_deref())
+        Commands::Diagram { format, out, flows } => {
+            commands::cmd_diagram(&root, &format, out.as_deref(), flows)
         }
         Commands::View { port, no_open } => commands::cmd_view(&root, port, no_open),
         Commands::Snap { out, max_chars, png, color } => {

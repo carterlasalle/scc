@@ -208,11 +208,16 @@ pub fn model_get(store: &scc_store::Store) -> crate::Result<serde_json::Value> {
 }
 
 /// Architecture diagram (spec catalog `export.diagram`): the deterministic
-/// L1 model plus Mermaid/SVG text. Pure Store derivation — every transport
-/// renders the same bytes from the same code.
+/// component graph (weighted L1 edges) plus optional flow subgraphs, as
+/// Mermaid/SVG text. Pure Store derivation — every transport renders the
+/// same bytes from the same code.
 // trace:v1 id=impl.scc-engine-exports.diagram work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
-pub fn diagram(store: &scc_store::Store, format: &str) -> crate::Result<serde_json::Value> {
-    let model = crate::diagram::build_diagram_model(store)?;
+pub fn diagram(
+    store: &scc_store::Store,
+    format: &str,
+    include_flows: bool,
+) -> crate::Result<serde_json::Value> {
+    let model = crate::diagram::build_diagram_model(store, include_flows)?;
     let text = match format {
         "mermaid" => crate::diagram::render_mermaid(&model),
         "svg" => crate::diagram::render_svg(&model),

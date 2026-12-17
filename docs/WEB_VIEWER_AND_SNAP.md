@@ -46,16 +46,23 @@ the compiled model instead of guessing from filenames:
 
 - Nodes: COMPONENT/SERVICE/DEPLOYMENT_UNIT/DATA_STORE entities (L1
   architectural layer, same filter as `export_ccg`).
-- Edges: DEPENDS_ON / CALLS / DATA_FLOW relationships between those nodes,
-  capped per node so the diagram stays readable.
-- Flows: each named flow becomes a subgraph listing its participant
-  symbols in order.
+- Edges: DEPENDS_ON / CALLS / HANDLES / ROUTES_TO / PUBLISHES /
+  CONSUMES / READS / WRITES / CROSSES_BOUNDARY relationships between
+  those nodes (CONTAINS is hierarchy, not a dependency), collapsed per
+  (subject, object, predicate) and
+  weighted by the component `depends_on` call count, then capped per node
+  (strongest first) so the diagram stays readable.
+- Flows: opt-in (`scc diagram --flows`, `export.diagram
+  {"flows":true}`) — each named flow becomes a subgraph listing its
+  participant symbols in order. The default output is the component
+  graph, because per-symbol flow boxes dominate real repos.
 - Output: Mermaid `flowchart LR` (default, printable to stdout, embeddable
   like gitdiagram's) and a dependency-free SVG (nodes as boxes, edges as
-  lines, no JS needed).
+  arrowed lines laid out in dependency layers, no JS needed).
 
-Determinism: entities sorted by name, edges sorted by (subject,
-predicate, object), caps applied after sorting. Same index → same bytes.
+Determinism: entities sorted by name, edges sorted by (subject, weight
+desc, object, predicate) before caps, flows sorted by name. Same index →
+same bytes.
 
 ### 2. `scc view` — local web viewer
 

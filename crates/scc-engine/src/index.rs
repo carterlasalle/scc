@@ -16,10 +16,11 @@ pub fn full(root: &Path, config: &scc_indexer::Config) -> crate::Result<scc_inde
         let report = indexer.index()?;
         let store = crate::workspace::open_store(root)?;
         if config.index.auto_resolve {
-            let _ = scc_indexer::resolver::resolve_repository(
+            let _ = scc_indexer::resolver::resolve_repository_with_config(
                 &store,
                 root,
                 scc_indexer::resolver::MAX_CALL_SITES,
+                config,
             );
         }
         let unchanged = report.changed == 0 && report.removed == 0 && !config.index.auto_resolve;
@@ -162,13 +163,14 @@ pub fn component_signals(
 // trace:exempt reason=internal-detail
 pub fn resolve_and_recompile(root: &Path) -> crate::Result<scc_indexer::resolver::ResolveReport> {
     let store = crate::workspace::open_store(root)?;
-    let report = scc_indexer::resolver::resolve_repository(
+    let config = crate::workspace::load_config(root)?;
+    let report = scc_indexer::resolver::resolve_repository_with_config(
         &store,
         root,
         scc_indexer::resolver::MAX_CALL_SITES,
+        &config,
     )
     .map_err(|e| crate::EngineError::Other(e.to_string()))?;
-    let config = crate::workspace::load_config(root)?;
     recompile_with_signals(root, &config, &store)?;
     Ok(report)
 }

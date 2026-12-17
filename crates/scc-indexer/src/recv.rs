@@ -48,32 +48,29 @@ pub fn split_recv_path(callee: &str) -> Vec<String> {
     let s = s.trim_end_matches("()");
     let mut out = Vec::new();
     let mut cur = String::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'.' {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '.' {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
-            i += 1;
             continue;
         }
-        if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+        if ch == ':' && chars.peek() == Some(&':') {
+            chars.next();
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
-            i += 2;
             continue;
         }
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+        if ch == '-' && chars.peek() == Some(&'>') {
+            chars.next();
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
-            i += 2;
             continue;
         }
-        cur.push(bytes[i] as char);
-        i += 1;
+        cur.push(ch);
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -321,5 +318,16 @@ mod tests {
         assert_eq!(sup.recv, RecvKind::Super);
         assert_eq!(sup.method, "open");
         assert_eq!(sup.root, "super");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.recv.issue65-utf8-path verifies=REQ-receiver-aware-resolution exercises=impl.scc.recv.classify
+    fn issue65_split_recv_path_preserves_utf8() {
+        assert_eq!(split_recv_path("café.helper"), vec!["café", "helper"]);
+        assert_eq!(
+            split_recv_path("obj.über::meth"),
+            vec!["obj", "über", "meth"]
+        );
+        assert_eq!(split_recv_path("über->meth"), vec!["über", "meth"]);
     }
 }
