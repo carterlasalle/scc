@@ -667,6 +667,7 @@ fn git_ignore_rules(root: &Path, paths: &[String]) -> std::collections::HashMap<
             .arg(root)
             .arg("check-ignore")
             .arg("-v")
+            .arg("--")
             .args(chunk)
             .stderr(std::process::Stdio::null())
             .output()
@@ -1064,6 +1065,33 @@ mod tests {
             .find(|s| s.path == "notes.xyz")
             .expect("xyz skipped");
         assert_eq!(u.reason, "unsupported");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.scan.security-option-like-paths work=WORK-SI-MMMJA4G6 verifies=REQ-SI-NX53P4B7 exercises=impl.crates-scc-indexer-src-scan.explain-scan
+    fn security_explain_scan_handles_option_like_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(root)
+            .status();
+        if init.map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("git unavailable — skipping");
+            return;
+        }
+        std::fs::write(root.join(".gitignore"), "-ignored.py\n").unwrap();
+        std::fs::write(root.join("-ignored.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join("kept.py"), "x = 1\n").unwrap();
+        let exp = explain_scan(root, &IndexConfig::default()).unwrap();
+        assert!(exp.indexed.iter().any(|f| f.path == "kept.py"));
+        let skipped = exp
+            .skipped
+            .iter()
+            .find(|s| s.path == "-ignored.py")
+            .expect("option-like path must be skipped as gitignored");
+        assert_eq!(skipped.reason, "gitignored");
     }
 
     #[test]

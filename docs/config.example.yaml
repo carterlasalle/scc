@@ -39,7 +39,7 @@ integrations:
   hindsight: false      # import lessons; they enrich packs below the IR line
   gitnexus: false
   narsil: false
-  context7_command: ""  # e.g. 'npx -y @upstash/context7-mcp' — external docs
+  context7_command: ""  # e.g. 'npx -y @upstash/context7-mcp' — external docs (argv-split, no shell)
 security:
   # NOTE: values are never ingested (references only), so there is no
   # redact-secrets knob by design; see docs/SECURITY.md.

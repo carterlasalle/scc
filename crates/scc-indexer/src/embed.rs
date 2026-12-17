@@ -365,7 +365,9 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.index.embed.config-resolution work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP
     fn config_resolution() {
+        let _env = crate::test_support::env_lock();
         use crate::config::InferenceConfig;
         let c = InferenceConfig {
             enabled: true,
@@ -389,9 +391,8 @@ mod tests {
         let cfg2 = EmbedConfig::from_config(&c2);
         assert_eq!(cfg2.base_url, "https://gateway.example/v1");
         assert_eq!(cfg2.api_key, None, "key read from env at construction");
-        std::env::set_var("SCC_API_KEY", "k");
+        let _key = crate::test_support::EnvVarGuard::set("SCC_API_KEY", "k");
         let cfg3 = EmbedConfig::from_config(&c2);
         assert_eq!(cfg3.api_key.as_deref(), Some("k"));
-        std::env::remove_var("SCC_API_KEY");
     }
 }
