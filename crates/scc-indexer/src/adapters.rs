@@ -400,6 +400,32 @@ pub struct ImportReport {
     pub errors: usize,
 }
 
+/// Run an adapter's evidence writes and its Evidence epoch bump in one
+/// IMMEDIATE transaction: a mid-import failure rolls the writes back instead
+/// of leaving committed rows with a stale epoch, and concurrent imports are
+/// serialized.
+pub(crate) fn atomic_import<T>(
+    store: &Store,
+    label: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    store
+        .batch_begin()
+        .map_err(|e| format!("{label}: begin: {e}"))?;
+    match f() {
+        Ok(v) => {
+            store
+                .batch_end()
+                .map_err(|e| format!("{label}: commit: {e}"))?;
+            Ok(v)
+        }
+        Err(e) => {
+            store.batch_abort();
+            Err(e)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shared helpers
 // ---------------------------------------------------------------------------
@@ -691,7 +717,9 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    atomic_import(store, "scip", || {
     let mut report = ImportReport::default();
+    let mut persisted = false;
     let mut created: HashSet<String> = HashSet::new();
     let mut defs: HashMap<String, ScipDef> = HashMap::new();
     let mut docs: Vec<ScipDoc> = Vec::new();
@@ -732,6 +760,7 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         store
             .insert_entity(&fe, std::slice::from_ref(&source))
             .map_err(|e| format!("scip: entity: {e}"))?;
+        persisted = true;
 
         let mut doc = ScipDoc {
             file: file.to_string(),
@@ -925,7 +954,13 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("scip: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -954,7 +989,9 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
         .ok_or("ccg: top-level JSON must be an object")?;
 
     let repo = &store.repo_id;
+    atomic_import(store, "ccg", || {
     let mut report = ImportReport::default();
+    let mut persisted = false;
     let source = source.to_string();
     let layers = root
         .get("layers")
@@ -995,6 +1032,7 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
             store
                 .insert_entity(&e, std::slice::from_ref(&source))
                 .map_err(|e| format!("ccg: entity: {e}"))?;
+            persisted = true;
         }
     }
 
@@ -1039,6 +1077,7 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
             store
                 .insert_symbol(file, name, kind, None, 0, 0, true, None)
                 .map_err(|e| format!("ccg: symbol row: {e}"))?;
+            persisted = true;
             by_id.entry(id.clone()).or_insert_with(|| id.clone());
             by_name.entry(name.to_string()).or_insert_with(|| id.clone());
             report.symbols += 1;
@@ -1102,7 +1141,13 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("ccg: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 #[cfg(test)]

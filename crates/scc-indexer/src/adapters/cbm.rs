@@ -8,6 +8,7 @@
 //! extraction). Defensive: unknown table shapes are counted, never fatal.
 
 use scc_store::Store;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -32,7 +33,17 @@ pub fn zstd_decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// One symbol-like table discovered in a CBM snapshot.
+struct SymbolTable {
+    table: String,
+    name: String,
+    kind: Option<String>,
+    file: Option<String>,
+    id: Option<String>,
+}
+
 /// Heuristic column classification for unknown schemas.
+#[derive(Clone, Copy)]
 enum Col {
     Name,
     Kind,
@@ -93,46 +104,186 @@ pub fn import_cbm_bytes(store: &Store, raw: &[u8]) -> Result<CbmReport, String> 
 
     let tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     std::fs::write(tmp.path(), &sqlite_bytes).map_err(|e| e.to_string())?;
-    let conn = scc_store::rusqlite::Connection::open(tmp.path()).map_err(|e| format!("cbm sqlite: {e}"))?;
-    let mut report = CbmReport::default();
+    let conn = scc_store::rusqlite::Connection::open(tmp.path())
+        .map_err(|e| format!("cbm sqlite: {e}"))?;
+    super::atomic_import(store, "cbm", || {
+        let mut report = CbmReport::default();
 
-    let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        .map_err(|e| format!("cbm schema: {e}"))?;
-    let tables: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(stmt);
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .map_err(|e| format!("cbm schema: {e}"))?;
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
 
-    for table in tables {
-        if table.starts_with("sqlite_") || table.starts_with("fts") {
-            continue;
-        }
-        report.tables += 1;
-        // introspect columns
-        let cols = table_columns(&conn, &table)?;
-        let classes: Vec<(String, Col)> = cols
-            .iter()
-            .map(|c| (c.clone(), classify_column(c)))
-            .collect();
-        let has_name = classes.iter().any(|(_, c)| matches!(c, Col::Name));
-        let has_subject = classes.iter().any(|(_, c)| matches!(c, Col::Subject));
-        let has_object = classes.iter().any(|(_, c)| matches!(c, Col::Object));
+        // Remove edges written by the previous name-keyed importer so a
+        // re-import leaves only the current resolved graph.
+        store
+            .delete_relationships_with_source("cbm:graph.db")
+            .map_err(|e| format!("cbm: clear legacy: {e}"))?;
 
-        if has_subject && has_object {
-            // relationship-ish table
-            let (subj, _) = classes.iter().find(|(_, c)| matches!(c, Col::Subject)).unwrap();
-            let (obj, _) = classes.iter().find(|(_, c)| matches!(c, Col::Object)).unwrap();
-            let rel = classes
+        let mut symbol_tables: Vec<SymbolTable> = Vec::new();
+        let mut rel_tables: Vec<(String, String, String, Option<String>)> = Vec::new();
+        for table in tables {
+            if table.starts_with("sqlite_") || table.starts_with("fts") {
+                continue;
+            }
+            report.tables += 1;
+            let cols = table_columns(&conn, &table)?;
+            let classes: Vec<(String, Col)> = cols
                 .iter()
-                .find(|(_, c)| matches!(c, Col::RelKind))
-                .map(|(n, _)| n.clone());
+                .map(|c| (c.clone(), classify_column(c)))
+                .collect();
+            let has_name = classes.iter().any(|(_, c)| matches!(c, Col::Name));
+            let has_subject = classes.iter().any(|(_, c)| matches!(c, Col::Subject));
+            let has_object = classes.iter().any(|(_, c)| matches!(c, Col::Object));
+            if has_subject && has_object {
+                // Prefer an explicit `*_id` endpoint column over a display
+                // name column when both exist.
+                let pick = |wanted: Col| -> Option<String> {
+                    classes
+                        .iter()
+                        .filter(|(_, c)| std::mem::discriminant(c) == std::mem::discriminant(&wanted))
+                        .max_by_key(|(n, _)| {
+                            if n.to_ascii_lowercase().ends_with("_id") {
+                                1
+                            } else {
+                                0
+                            }
+                        })
+                        .map(|(n, _)| n.clone())
+                };
+                let subj = pick(Col::Subject).expect("has_subject");
+                let obj = pick(Col::Object).expect("has_object");
+                let rel = classes
+                    .iter()
+                    .find(|(_, c)| matches!(c, Col::RelKind))
+                    .map(|(n, _)| n.clone());
+                rel_tables.push((table, subj, obj, rel));
+            } else if has_name {
+                let (name, _) = classes
+                    .iter()
+                    .find(|(_, c)| matches!(c, Col::Name))
+                    .unwrap();
+                let kind = classes
+                    .iter()
+                    .find(|(_, c)| matches!(c, Col::Kind))
+                    .map(|(n, _)| n.clone());
+                let file = classes
+                    .iter()
+                    .find(|(_, c)| matches!(c, Col::File))
+                    .map(|(n, _)| n.clone());
+                let id = classes
+                    .iter()
+                    .find(|(_, c)| matches!(c, Col::Id))
+                    .map(|(n, _)| n.clone());
+                symbol_tables.push(SymbolTable {
+                    table,
+                    name: name.clone(),
+                    kind,
+                    file,
+                    id,
+                });
+            } else {
+                report.skipped_tables += 1;
+            }
+        }
+
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_id: HashMap<String, String> = HashMap::new();
+        for sym in symbol_tables {
+            let SymbolTable {
+                table,
+                name,
+                kind,
+                file,
+                id: idcol,
+            } = sym;
+            let mut selected: Vec<String> = vec![name.clone()];
+            let mut kind_idx: Option<usize> = None;
+            let mut file_idx: Option<usize> = None;
+            let mut id_idx: Option<usize> = None;
+            if let Some(k) = &kind {
+                kind_idx = Some(selected.len());
+                selected.push(k.clone());
+            }
+            if let Some(f) = &file {
+                file_idx = Some(selected.len());
+                selected.push(f.clone());
+            }
+            if let Some(id) = &idcol {
+                id_idx = Some(selected.len());
+                selected.push(id.clone());
+            }
+            let sql = format!(
+                "SELECT {} FROM {table} LIMIT 100000",
+                selected.join(", ")
+            );
+            if let Ok(mut s) = conn.prepare(&sql) {
+                let rows = s
+                    .query_map([], |r| {
+                        let n = r.get::<_, String>(0).unwrap_or_default();
+                        let k = match kind_idx {
+                            Some(i) => r
+                                .get::<_, String>(i)
+                                .unwrap_or_else(|_| "symbol".into()),
+                            None => "symbol".into(),
+                        };
+                        let f = match file_idx {
+                            Some(i) => r.get::<_, String>(i).unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        let raw_id = match id_idx {
+                            Some(i) => r.get::<_, String>(i).unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        Ok((n, k, f, raw_id))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    let (n, k, f, raw_id) = row;
+                    if n.is_empty() {
+                        continue;
+                    }
+                    let file = if f.is_empty() { "cbm".to_string() } else { f };
+                    let id = scc_core::symbol_id(&store.repo_id, &file, &n);
+                    let mut e = scc_core::Entity::new(id.clone(), "symbol", n.clone());
+                    e.attr("kind", serde_json::json!(k.to_ascii_lowercase()));
+                    e.attr("file", serde_json::json!(file));
+                    e.attr("extractor", serde_json::json!("cbm"));
+                    if store.insert_entity(&e, &["cbm:graph.db".into()]).is_ok() {
+                        report.symbols += 1;
+                        by_name.entry(n).or_default().push(id.clone());
+                        if !raw_id.is_empty() {
+                            by_id.insert(raw_id, id);
+                        }
+                    }
+                }
+            }
+        }
+        for ids in by_name.values_mut() {
+            ids.sort();
+            ids.dedup();
+        }
+
+        // Pass 2: relationships resolve each endpoint by input symbol id
+        // first, then by a unique name. Ambiguous names are skipped rather
+        // than expanded to a Cartesian product of false edges.
+        let resolve = |v: &str| -> Option<String> {
+            if let Some(id) = by_id.get(v) {
+                return Some(id.clone());
+            }
+            match by_name.get(v) {
+                Some(ids) if ids.len() == 1 => Some(ids[0].clone()),
+                _ => None,
+            }
+        };
+        for (table, subj, obj, rel) in rel_tables {
             let sql = match &rel {
-                Some(r) => format!(
-                    "SELECT {subj}, {r}, {obj} FROM {table} LIMIT 100000"
-                ),
+                Some(r) => format!("SELECT {subj}, {r}, {obj} FROM {table} LIMIT 100000"),
                 None => format!("SELECT {subj}, {obj} FROM {table} LIMIT 100000"),
             };
             if let Ok(mut s) = conn.prepare(&sql) {
@@ -140,7 +291,9 @@ pub fn import_cbm_bytes(store: &Store, raw: &[u8]) -> Result<CbmReport, String> 
                     .query_map([], |r| {
                         let a = r.get::<_, String>(0).unwrap_or_default();
                         let c = match &rel {
-                            Some(_) => r.get::<_, String>(1).unwrap_or_else(|_| "calls".into()),
+                            Some(_) => r
+                                .get::<_, String>(1)
+                                .unwrap_or_else(|_| "calls".into()),
                             None => "calls".to_string(),
                         };
                         let b = match &rel {
@@ -155,11 +308,21 @@ pub fn import_cbm_bytes(store: &Store, raw: &[u8]) -> Result<CbmReport, String> 
                     if a.is_empty() || b.is_empty() {
                         continue;
                     }
+                    let pred = c.to_ascii_lowercase();
+                    let (Some(sid), Some(oid)) = (resolve(&a), resolve(&b)) else {
+                        report.errors += 1;
+                        continue;
+                    };
                     let rel = scc_core::Relationship::new(
-                        crate::write::rel_id(&["cbm", &a, &c, &b]),
-                        scc_core::entity_id(&store.repo_id, "symbol", &a),
-                        c.to_ascii_lowercase(),
-                        scc_core::entity_id(&store.repo_id, "symbol", &b),
+                        crate::write::rel_id(&[
+                            "cbm",
+                            sid.as_str(),
+                            &pred,
+                            oid.as_str(),
+                        ]),
+                        sid,
+                        pred,
+                        oid,
                         scc_core::Provenance::Resolved,
                     );
                     if store.insert_relationship(&rel, "cbm:graph.db").is_ok() {
@@ -167,61 +330,14 @@ pub fn import_cbm_bytes(store: &Store, raw: &[u8]) -> Result<CbmReport, String> 
                     }
                 }
             }
-        } else if has_name {
-            // symbol-ish table
-            let (name, _) = classes.iter().find(|(_, c)| matches!(c, Col::Name)).unwrap();
-            let kind = classes
-                .iter()
-                .find(|(_, c)| matches!(c, Col::Kind))
-                .map(|(n, _)| n.clone());
-            let file = classes
-                .iter()
-                .find(|(_, c)| matches!(c, Col::File))
-                .map(|(n, _)| n.clone());
-            let sql = match (&kind, &file) {
-                (Some(k), Some(f)) => {
-                    format!("SELECT {name}, {k}, {f} FROM {table} LIMIT 100000")
-                }
-                (Some(k), None) => format!("SELECT {name}, {k} FROM {table} LIMIT 100000"),
-                _ => format!("SELECT {name} FROM {table} LIMIT 100000"),
-            };
-            if let Ok(mut s) = conn.prepare(&sql) {
-                let rows = s
-                    .query_map([], |r| {
-                        let n = r.get::<_, String>(0).unwrap_or_default();
-                        let k = match &kind {
-                            Some(_) => r.get::<_, String>(1).unwrap_or_else(|_| "symbol".into()),
-                            None => "symbol".into(),
-                        };
-                        let f = match (&kind, &file) {
-                            (Some(_), Some(_)) => r.get::<_, String>(2).unwrap_or_default(),
-                            (None, Some(_)) => r.get::<_, String>(1).unwrap_or_default(),
-                            _ => String::new(),
-                        };
-                        Ok((n, k, f))
-                    })
-                    .map_err(|e| e.to_string())?;
-                for row in rows.flatten() {
-                    let (n, k, f) = row;
-                    if n.is_empty() {
-                        continue;
-                    }
-                    let file = if f.is_empty() { "cbm".to_string() } else { f };
-                    let id = scc_core::symbol_id(&store.repo_id, &file, &n);
-                    let mut e = scc_core::Entity::new(id, "symbol", n);
-                    e.attr("kind", serde_json::json!(k.to_ascii_lowercase()));
-                    e.attr("file", serde_json::json!(file));
-                    e.attr("extractor", serde_json::json!("cbm"));
-                    if store.insert_entity(&e, &["cbm:graph.db".into()]).is_ok() {
-                        report.symbols += 1;
-                    }
-                }
-            }
-        } else {
-            report.skipped_tables += 1;
         }
-    }
-    Ok(report)
+        if report.symbols > 0 || report.relationships > 0 {
+            store
+                .bump_epoch(scc_store::ModelEpochKind::Evidence)
+                .map_err(|e| format!("cbm: bump evidence epoch: {e}"))?;
+        }
+        Ok(report)
+    })
 }
 
 #[cfg(test)]

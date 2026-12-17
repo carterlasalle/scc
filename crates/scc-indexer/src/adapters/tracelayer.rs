@@ -216,6 +216,7 @@ pub fn import_tracelayer_text(
     path_str: &str,
 ) -> Result<TraceLayerReport, String> {
     let markers = parse_markers(content);
+    super::atomic_import(store, "tracelayer", || {
     let mut report = TraceLayerReport::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let path_str = path_str.to_string();
@@ -357,7 +358,19 @@ pub fn import_tracelayer_text(
         }
     }
 
+    if report.requirements > 0
+        || report.decisions > 0
+        || report.implementations > 0
+        || report.tests > 0
+        || report.work_items > 0
+        || report.relationships > 0
+    {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("tracelayer: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 /// Get entity type for a marker.
