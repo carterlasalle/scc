@@ -9,7 +9,7 @@ fn call(root: &str, op: &str, input: &str) -> serde_json::Value {
     let r = CString::new(root).unwrap();
     let o = CString::new(op).unwrap();
     let i = CString::new(input).unwrap();
-    let p = scc_ffi::scc_invoke_json(r.as_ptr(), o.as_ptr(), i.as_ptr());
+    let p = unsafe { scc_ffi::scc_invoke_json(r.as_ptr(), o.as_ptr(), i.as_ptr()) };
     assert!(!p.is_null());
     let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
     unsafe { scc_ffi::scc_string_free(p); }
@@ -38,24 +38,30 @@ fn invoke_returns_output_envelope() {
 #[test]
 // trace:v1 id=test.scc-ffi.null-safety verifies=REQ-SI-503JSBGP exercises=impl.scc-ffi.invoke
 fn null_inputs_yield_error_json_never_null() {
-    let p = scc_ffi::scc_invoke_json(std::ptr::null(), c"workspace.status".as_ptr(), c"{}".as_ptr());
+    let p = unsafe { scc_ffi::scc_invoke_json(std::ptr::null(), c"workspace.status".as_ptr(), c"{}".as_ptr()) };
     assert!(!p.is_null());
     let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
     unsafe { scc_ffi::scc_string_free(p); }
-    assert!(s.contains("error"), "{s}");
-    let p = scc_ffi::scc_invoke_json(
-        CString::new(".").unwrap().as_ptr(),
-        std::ptr::null() as *const c_char,
-        std::ptr::null(),
-    );
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert!(v.get("error").is_some(), "{v}");
+    let p = unsafe {
+        scc_ffi::scc_invoke_json(
+            CString::new(".").unwrap().as_ptr(),
+            std::ptr::null() as *const c_char,
+            std::ptr::null(),
+        )
+    };
     assert!(!p.is_null());
+    let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
     unsafe { scc_ffi::scc_string_free(p); }
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert!(v.get("error").is_some(), "{v}");
 }
 
 // trace:exempt reason=test-helper
 fn open_handle(root: &str) -> *mut scc_ffi::SccEngineHandle {
     let o = CString::new(format!("{{\"root\": \"{root}\"}}")).unwrap();
-    let h = scc_ffi::scc_engine_open(o.as_ptr());
+    let h = unsafe { scc_ffi::scc_engine_open(o.as_ptr()) };
     assert!(!h.is_null(), "engine open failed for {root}");
     h
 }
@@ -84,6 +90,31 @@ fn engine_handle_open_invoke_close() {
     unsafe { scc_ffi::scc_string_free(p); }
     unsafe { scc_ffi::scc_engine_close(h); }
     unsafe { scc_ffi::scc_engine_close(std::ptr::null_mut()); }
+}
+
+#[test]
+// trace:exempt reason=unit-test
+fn invalid_options_return_null_handle() {
+    for bad in ["{not json", "{}", "{\"root\": 7}", "[]"] {
+        let o = CString::new(bad).unwrap();
+        let h = unsafe { scc_ffi::scc_engine_open(o.as_ptr()) };
+        assert!(h.is_null(), "invalid options {bad:?} must not open a handle");
+    }
+}
+
+#[test]
+// trace:exempt reason=unit-test
+fn invalid_utf8_options_return_null_handle() {
+    let bytes = [0x80u8, 0];
+    let h = unsafe { scc_ffi::scc_engine_open(bytes.as_ptr() as *const c_char) };
+    assert!(h.is_null(), "invalid UTF-8 options must not open the default root");
+}
+
+#[test]
+// trace:exempt reason=unit-test
+fn engine_handle_is_sync() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<scc_ffi::SccEngineHandle>();
 }
 
 #[test]
