@@ -465,6 +465,17 @@ pub fn scan_repo_with_stats(
             stats.unsupported += 1;
             continue;
         };
+        let metadata_size = match abs.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => {
+                stats.unreadable += 1;
+                continue;
+            }
+        };
+        if metadata_size > MAX_INDEXED_BYTES {
+            stats.oversized += 1;
+            continue; // skip oversized files before reading them into memory
+        }
         let bytes = match std::fs::read(abs) {
             Ok(b) => b,
             Err(_) => {
@@ -474,7 +485,7 @@ pub fn scan_repo_with_stats(
         };
         if bytes.len() as u64 > MAX_INDEXED_BYTES {
             stats.oversized += 1;
-            continue; // skip oversized files
+            continue; // file grew between stat and read; re-check after read
         }
         let size = bytes.len() as u64;
         let hash = hash_bytes(&bytes);
@@ -814,6 +825,22 @@ pub fn relative_of(root: &Path, abs: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn oversized_file_is_skipped_from_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let big = tmp.path().join("big.py");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_INDEXED_BYTES + 1).unwrap();
+        drop(file);
+        std::fs::write(tmp.path().join("small.py"), "def f():\n    pass\n").unwrap();
+        let (files, stats) =
+            scan_repo_with_stats(tmp.path(), &IndexConfig::default()).unwrap();
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.indexed, 1);
+        assert!(files.iter().all(|f| f.path != "big.py"), "{files:?}");
+    }
 
     #[test]
     // trace:v1 id=test.scc-scan-matcher-parity verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-scan.matching-ignore-pattern

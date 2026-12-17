@@ -927,12 +927,13 @@ struct Target {
 
 /// Find the smallest symbol in `file` whose [start_line, end_line] contains
 /// `line` (LSP 0-based → store 1-based).
+// trace:exempt reason=internal-detail
 fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String> {
-    let want = line + 1;
+    let want = line.saturating_add(1);
     let syms = store.symbols_in_file(file).ok()?;
     syms.iter()
         .filter(|(_, _, _, _, start, end, _, _)| *start <= want && want <= *end)
-        .min_by_key(|(_, _, _, _, start, end, _, _)| end - start)
+        .min_by_key(|(_, _, _, _, start, end, _, _)| (*end).saturating_sub(*start))
         .map(|(_, name, _, _, _, _, _, _)| name.clone())
 }
 
@@ -986,6 +987,14 @@ mod tests {
                 None => std::env::remove_var("PATH"),
             }
         }
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn find_containing_symbol_handles_max_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seed_store(dir.path());
+        assert!(find_containing_symbol(&store, "src/main.ts", u32::MAX).is_none());
     }
 
     #[test]

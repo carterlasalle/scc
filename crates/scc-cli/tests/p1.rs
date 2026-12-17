@@ -183,8 +183,8 @@ fn scip_import_creates_resolved_facts() {
           "language": "python",
           "relative_path": "a.py",
           "occurrences": [
-            {"range": [0, 5], "symbol": "scip-python python pkg mod#helper", "symbol_roles": 1},
-            {"range": [10, 18], "symbol": "scip-python python pkg mod#main", "symbol_roles": 1}
+            {"range": [0, 0, 5], "symbol": "scip-python python pkg mod#helper", "symbol_roles": 1},
+            {"range": [10, 0, 8], "symbol": "scip-python python pkg mod#main", "symbol_roles": 1}
           ],
           "symbols": []
         },
@@ -192,8 +192,8 @@ fn scip_import_creates_resolved_facts() {
           "language": "python",
           "relative_path": "b.py",
           "occurrences": [
-            {"range": [0, 8], "symbol": "scip-python python pkg mod#caller", "symbol_roles": 1},
-            {"range": [12, 18], "symbol": "scip-python python pkg mod#helper", "symbol_roles": 2}
+            {"range": [0, 0, 8], "symbol": "scip-python python pkg mod#caller", "symbol_roles": 1},
+            {"range": [12, 0, 6], "symbol": "scip-python python pkg mod#helper", "symbol_roles": 2}
           ],
           "symbols": []
         }

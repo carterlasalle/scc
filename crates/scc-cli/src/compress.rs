@@ -5,6 +5,11 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 /// `scc context compress <goal> [--cmd <cmd>] [--budget N] [--json]`
 ///
 /// The pack builder already applies the structural compression ladder
@@ -163,38 +168,173 @@ pub fn cmd_context_compress(
     Ok(())
 }
 
+// trace:exempt reason=internal-detail
+const EXTERNAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+// trace:exempt reason=internal-detail
+const MAX_EXTERNAL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+// trace:exempt reason=internal-detail
+const MAX_EXTERNAL_STDERR_BYTES: usize = 64 * 1024;
+
+// trace:exempt reason=internal-detail
+fn drain_external<R: Read>(
+    mut reader: R,
+    limit: usize,
+    exceeded: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut over = false;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if over {
+                    continue;
+                }
+                let room = limit.saturating_sub(out.len());
+                if n > room {
+                    out.extend_from_slice(&buf[..room]);
+                    over = true;
+                    if let Some(flag) = exceeded {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    out.extend_from_slice(&buf[..n]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+// trace:exempt reason=internal-detail
+fn terminate_tree(child: &mut std::process::Child, pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid > 0 {
+            unsafe {
+                kill(-(pgid as i32), 9);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pgid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // trace:v1 id=impl.crates-scc-cli-src-compress.run-external
 fn run_external(command: &str, input: &str) -> crate::Result<String> {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
+    run_external_with_timeout(command, input, EXTERNAL_TIMEOUT)
+}
+
+// trace:exempt reason=internal-detail
+fn run_external_with_timeout(
+    command: &str,
+    input: &str,
+    timeout: std::time::Duration,
+) -> crate::Result<String> {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| crate::CliError::Other(format!("cannot spawn summarizer: {e}")))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| crate::CliError::Other("summarizer stdin unavailable".into()))?
-        .write_all(input.as_bytes())
-        .map_err(|e| crate::CliError::Other(format!("write to summarizer: {e}")))?;
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| crate::CliError::Other("summarizer stdout unavailable".into()))?
-        .read_to_string(&mut out)
-        .map_err(|e| crate::CliError::Other(format!("read from summarizer: {e}")))?;
-    let status = child
-        .wait()
-        .map_err(|e| crate::CliError::Other(format!("summarizer wait: {e}")))?;
-    if !status.success() {
+    let pgid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exceeded_writer = std::sync::Arc::clone(&exceeded);
+    let body = input.to_string();
+
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(body.as_bytes());
+        }
+    });
+    let stdout_reader = std::thread::spawn(move || {
+        stdout
+            .map(|r| drain_external(r, MAX_EXTERNAL_STDOUT_BYTES, Some(&exceeded_writer)))
+            .unwrap_or_default()
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        stderr
+            .map(|r| drain_external(r, MAX_EXTERNAL_STDERR_BYTES, None))
+            .unwrap_or_default()
+    });
+
+    let start = std::time::Instant::now();
+    let mut exited = None;
+    let mut failure = None;
+    loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    terminate_tree(&mut child, pgid);
+                    failure = Some(crate::CliError::Other(format!("summarizer wait: {e}")));
+                    break;
+                }
+            }
+        }
+        if exited.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
+            break;
+        }
+        if exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+            terminate_tree(&mut child, pgid);
+            failure = Some(crate::CliError::Other(format!(
+                "summarizer produced more than {MAX_EXTERNAL_STDOUT_BYTES} bytes"
+            )));
+            break;
+        }
+        if start.elapsed() >= timeout {
+            terminate_tree(&mut child, pgid);
+            failure = Some(crate::CliError::Other("summarizer timed out".into()));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    let status = exited.expect("summarizer exit status recorded before loop break");
+    let out = stdout_reader.join().unwrap_or_default();
+    let err = stderr_reader.join().unwrap_or_default();
+    let _ = writer.join();
+    if exceeded.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(crate::CliError::Other(format!(
-            "summarizer exited with {status}"
+            "summarizer produced more than {MAX_EXTERNAL_STDOUT_BYTES} bytes"
         )));
     }
-    Ok(out)
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err);
+        let err = err.trim();
+        return Err(crate::CliError::Other(if err.is_empty() {
+            format!("summarizer exited with {status}")
+        } else {
+            format!("summarizer exited with {status}: {err}")
+        }));
+    }
+    String::from_utf8(out).map_err(|e| {
+        crate::CliError::Other(format!("summarizer output is not valid UTF-8: {e}"))
+    })
 }
 
 /// `scc export capsule.md` — portable startup capsule for any harness
@@ -390,6 +530,29 @@ mod tests {
         assert!(body.contains("start_new_session") || body.contains("refreshInBackground"),
             "plugin refreshes cache off the startup path");
         assert!(body.contains("process.env.SCC_BIN"), "plugin honors SCC_BIN");
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    #[cfg(unix)]
+    fn external_summarizer_inherited_pipe_times_out_without_hanging() {
+        let start = std::time::Instant::now();
+        let err = run_external_with_timeout(
+            "sleep 5 & echo ok",
+            "",
+            std::time::Duration::from_millis(400),
+        )
+        .expect_err("descendant holding stdout must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{err}");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn external_summarizer_handles_large_input_without_deadlock() {
+        let input = "x".repeat(200_000);
+        let out = run_external("cat", &input).unwrap();
+        assert_eq!(out.len(), 200_000);
     }
 
     #[test]

@@ -449,7 +449,8 @@ pub fn truncate_label(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    format!("{}...", &s[..max.saturating_sub(3)])
+    let cut = s.floor_char_boundary(max.saturating_sub(3));
+    format!("{}...", &s[..cut])
 }
 
 #[cfg(test)]

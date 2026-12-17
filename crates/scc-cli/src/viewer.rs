@@ -35,11 +35,9 @@ pub fn map_text(store: &scc_store::Store, max_chars: usize) -> crate::Result<Str
         lines.push(format!("  {} {}", e.kind, e.name));
     }
     let mut out = lines.join("\n");
-    let mut end = max_chars.min(out.len());
-    while end > 0 && !out.is_char_boundary(end) {
-        end -= 1;
+    if let Some((idx, _)) = out.char_indices().nth(max_chars) {
+        out.truncate(idx);
     }
-    out.truncate(end);
     Ok(out)
 }
 
@@ -402,6 +400,8 @@ mod tests {
     fn labels_truncate_without_panic() {
         assert_eq!(scc_engine::diagram::truncate_label("abc", 10), "abc");
         assert!(scc_engine::diagram::truncate_label("abcdefghij", 5).ends_with("..."));
+        let unicode = scc_engine::diagram::truncate_label("日本語日本語日本語", 10);
+        assert_eq!(unicode, "日本...");
         assert_eq!(esc("<a>&"), "&lt;a&gt;&amp;");
     }
 
@@ -431,5 +431,16 @@ mod tests {
         assert!(recipe.contains("/System/Library/Fonts/Menlo.ttc"));
         assert!(!recipe.contains("/System/Library/Fonts/Supplemental/Menlo.ttf"));
         assert!(recipe.contains("max(28,"));
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn map_text_truncates_on_char_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("répo-café-日本語");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&root.join("scc.db"), &root).unwrap();
+        let text = super::map_text(&store, 30).unwrap();
+        assert_eq!(text.chars().count(), 30);
     }
 }
