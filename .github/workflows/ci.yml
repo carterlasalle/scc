@@ -76,10 +76,7 @@ jobs:
       # HERMETIC TraceLayer: pinned version via uv — no unpinned pip, no
       # continue-on-error. The gate fails CI when verification fails.
       - name: Install TraceLayer (pinned)
-        # tracelayer 0.2.40 imports get_parser from tree-sitter-language-pack;
-        # 2.x removed that export and 1.29 drifts Rust marker attachment, so
-        # pin the compatible 1.21.1 release.
-        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==1.21.1
+        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==0.13.0
       - name: Trace policy gate
         run: |
           export PATH="$HOME/.local/bin:$PATH"

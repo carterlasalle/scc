@@ -1407,6 +1407,49 @@ fn hier_rel(parts: &[&str]) -> String {
     format!("{HIER_RELPREFIX}{}", &h.finalize().to_hex()[..12])
 }
 
+/// Short deterministic name for a SERVICE cluster with no single shared
+/// deployment unit: longest common directory prefix of its member component
+/// names, else the dominant top-level path segment (most members,
+/// lexicographic tie-break), never a `+`-joined member path list. The id
+/// input stays short and bounded; full membership lives in `attributes.members`.
+// trace:exempt reason=internal-detail
+fn service_fallback_name(members: &[usize], comps: &[scc_core::Entity]) -> String {
+    let mut names: Vec<&str> = members.iter().map(|i| comps[*i].name.as_str()).collect();
+    names.sort_unstable();
+    let segs: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').collect()).collect();
+    let mut common: Vec<&str> = Vec::new();
+    if let Some(first) = segs.first() {
+        'outer: for (k, &seg) in first.iter().enumerate() {
+            for other in segs.iter().skip(1) {
+                if other.get(k) != Some(&seg) {
+                    break 'outer;
+                }
+            }
+            common.push(seg);
+        }
+    }
+    if !common.is_empty() {
+        return common.join("/");
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in &names {
+        if let Some(seg) = name.split('/').next() {
+            *counts.entry(seg).or_insert(0) += 1;
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for (seg, count) in counts {
+        if best.is_none_or(|(bseg, bcount)| {
+            count > bcount || (count == bcount && seg < bseg)
+        }) {
+            best = Some((seg, count));
+        }
+    }
+    best.map(|(seg, _)| seg.to_string())
+        .or_else(|| names.first().map(|n| (*n).to_string()))
+        .unwrap_or_else(|| "service".to_string())
+}
+
 /// Pass-2 service compilation: components (pass-1 clusters) merge again by
 /// sum-linkage at SERVICE_THRESHOLD into SERVICE containers. The flat
 /// component list is untouched — services are extra entities of kind
@@ -1433,23 +1476,23 @@ pub fn compile_services(
         unions.entry(dsu.find(i)).or_default().push(i);
     }
     let repo = &store.repo_id;
+    let mut taken: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for members in unions.values() {
         if members.len() < 2 {
             continue;
         }
-        // shared deployment unit -> the unit's name; else sorted names
+        // shared deployment unit -> the unit's name; else a short prefix name
         let dus: BTreeSet<&String> = members
             .iter()
             .filter_map(|i| parent_per_comp.get(comps[*i].name.as_str()))
             .collect();
-        let name = if dus.len() == 1 {
+        let base = if dus.len() == 1 {
             dus.into_iter().next().unwrap().clone()
         } else {
-            let mut names: Vec<String> =
-                members.iter().map(|i| comps[*i].name.clone()).collect();
-            names.sort();
-            names.join("+")
+            service_fallback_name(members, comps)
         };
+        let name = dedup_cluster_name(&taken, &base, &[]);
+        taken.insert(name.clone(), Vec::new());
         let id = scc_core::entity_id(repo, kinds::SERVICE, &name);
         let mut e = scc_core::Entity::new(id.clone(), kinds::SERVICE, name.clone());
         e.attr("layer", json!(LAYER_SERVICE));
@@ -1870,6 +1913,100 @@ mod tests {
         );
     }
 
+    #[test]
+    // trace:exempt reason=unit-test
+    fn service_names_are_short_prefixes_not_joined_member_paths() {
+        // #80: a service with no single shared deployment unit must not name
+        // itself by joining member component paths with '+'.
+        let (store, _t) = store_for();
+        let repo = store.repo_id.clone();
+        let names = [
+            ".trace",
+            "crates/scc-cli/Cargo.toml",
+            "crates/scc-graph",
+            "npm/cli",
+            "root",
+            "fixtures",
+            "fixtures/ts-facts-service",
+        ];
+        let comps: Vec<Entity> = names
+            .iter()
+            .map(|name| {
+                let e = Entity::new(scc_core::component_id(&repo, name), kinds::COMPONENT, *name);
+                store.insert_entity(&e, &[]).unwrap();
+                e
+            })
+            .collect();
+        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        for (a, b) in [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (5, 6),
+        ] {
+            w[a][b] = SERVICE_THRESHOLD;
+            w[b][a] = SERVICE_THRESHOLD;
+        }
+        let cross = vec![vec![false; comps.len()]; comps.len()];
+        compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
+
+        let services = store.entities_by_kind(kinds::SERVICE).unwrap();
+        let service_names: BTreeSet<&str> = services.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            service_names.contains("crates"),
+            "dominant prefix: {service_names:?}"
+        );
+        assert!(
+            service_names.contains("fixtures"),
+            "common prefix: {service_names:?}"
+        );
+        assert!(
+            services
+                .iter()
+                .all(|e| !e.name.contains('+') && e.name.len() <= 20),
+            "short names only: {service_names:?}"
+        );
+        let crates = services.iter().find(|e| e.name == "crates").unwrap();
+        assert_eq!(
+            crates.attributes["members"].as_array().unwrap().len(),
+            5,
+            "full membership stays in attributes.members"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn service_name_collisions_get_a_deterministic_suffix() {
+        // Two distinct service clusters deriving the same short prefix must
+        // keep distinct ids instead of overwriting each other.
+        let (store, _t) = store_for();
+        let repo = store.repo_id.clone();
+        let names = ["lib/a", "lib/b", "lib/c", "lib/d"];
+        let comps: Vec<Entity> = names
+            .iter()
+            .map(|name| {
+                let e = Entity::new(scc_core::component_id(&repo, name), kinds::COMPONENT, *name);
+                store.insert_entity(&e, &[]).unwrap();
+                e
+            })
+            .collect();
+        let mut w = vec![vec![0i32; comps.len()]; comps.len()];
+        for (a, b) in [(0, 1), (2, 3)] {
+            w[a][b] = SERVICE_THRESHOLD;
+            w[b][a] = SERVICE_THRESHOLD;
+        }
+        let cross = vec![vec![false; comps.len()]; comps.len()];
+        compile_services(&store, &comps, &w, &cross, &BTreeMap::new()).unwrap();
+        let mut service_names: Vec<String> = store
+            .entities_by_kind(kinds::SERVICE)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        service_names.sort();
+        assert_eq!(service_names, vec!["lib".to_string(), "lib~2".to_string()]);
+    }
 
     #[test]
     fn library_architecture_comes_from_exports() {
