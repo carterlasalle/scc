@@ -77,8 +77,9 @@ jobs:
       # continue-on-error. The gate fails CI when verification fails.
       - name: Install TraceLayer (pinned)
         # tracelayer 0.2.40 imports get_parser from tree-sitter-language-pack;
-        # 2.x (2026-12-06) removed that top-level API and crashes the indexer.
-        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==1.22.1
+        # 2.x removed that top-level API and crashes the indexer. 0.13.0 is
+        # the classic tree_sitter API line TraceLayer 0.2.40 parses with.
+        run: uv tool install tracelayer==0.2.40 --with tree-sitter-language-pack==0.13.0
       - name: Trace policy gate
         run: |
           export PATH="$HOME/.local/bin:$PATH"
