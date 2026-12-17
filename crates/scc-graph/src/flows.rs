@@ -852,6 +852,26 @@ pub fn compile_flows(
             &mut step_evidence,
         );
 
+        let mut record_side_effects = |sym: &str, op_name: &str| {
+            // retry policy on the symbol
+            if let Some(e) = graph.entities.get(sym) {
+                if let Some(rp) = e.attributes.get("retry_policy").and_then(|v| v.as_str()) {
+                    step_retries.insert(op_name.to_string(), rp.to_string());
+                }
+            }
+            // store/topic access by the symbol
+            if let Some(accesses) = store_access.get(sym) {
+                for (pred, obj, sprov) in accesses {
+                    if let Some(target) = graph.entities.get(obj) {
+                        store_steps.push((target.name.clone(), pred.clone(), *sprov));
+                    }
+                }
+            }
+        };
+        // The entrypoint is step 0 of every path and is pushed above, but its
+        // own retry policy and store/topic accesses must still be recorded.
+        record_side_effects(&ep.symbol_id, &entry_op);
+
         for path in &paths {
             for (i, sym) in path.iter().enumerate() {
                 if i == 0 {
@@ -886,20 +906,7 @@ pub fn compile_flows(
                     &mut seen_steps,
                     &mut step_evidence,
                 );
-                // retry policy on the callee
-                if let Some(e) = graph.entities.get(sym) {
-                    if let Some(rp) = e.attributes.get("retry_policy").and_then(|v| v.as_str()) {
-                        step_retries.insert(op.clone(), rp.to_string());
-                    }
-                }
-                // store/topic access by callee
-                if let Some(accesses) = store_access.get(sym) {
-                    for (pred, obj, sprov) in accesses {
-                        if let Some(target) = graph.entities.get(obj) {
-                            store_steps.push((target.name.clone(), pred.clone(), *sprov));
-                        }
-                    }
-                }
+                record_side_effects(sym, &op);
             }
         }
 
@@ -1578,5 +1585,60 @@ mod tests {
         assert!(chains.iter().all(|n| {
             pub_names.iter().position(|p| p == *n).unwrap() < first_leaf
         }));
+    }
+
+    #[test]
+    fn entrypoint_store_access_and_retry_are_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        let main_id = scc_core::symbol_id(&repo, "app.py", "main");
+        let mut main = scc_core::Entity::new(main_id.clone(), kinds::SYMBOL, "main");
+        main.attr("file", serde_json::json!("app.py"));
+        main.attr("entrypoints", serde_json::json!(["main-guard"]));
+        main.attr("retry_policy", serde_json::json!("exponential"));
+        store.insert_entity(&main, &["app.py".to_string()]).unwrap();
+        let db_id = entity_id(&repo, kinds::DATA_STORE, "db");
+        store
+            .insert_entity(
+                &scc_core::Entity::new(db_id.clone(), kinds::DATA_STORE, "db"),
+                &["app.py".to_string()],
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "writes-db",
+                    main_id,
+                    scc_core::predicates::WRITES,
+                    db_id,
+                    Provenance::Extracted,
+                ),
+                "app.py",
+            )
+            .unwrap();
+        let g = RealityGraph::load(&store).unwrap();
+        let (seqs, dataflows, _arch) = compile_flows(&g, &store, &[]).unwrap();
+        let seq = seqs
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap_or_else(|| panic!("missing sequence flow: {seqs:?}"));
+        assert_eq!(
+            seq.steps[0].retry_policy.as_deref(),
+            Some("exponential"),
+            "entrypoint retry policy must be recorded: {:?}",
+            seq.steps
+        );
+        assert!(
+            dataflows.iter().any(|f| {
+                f.name == "main-data"
+                    && f.steps
+                        .iter()
+                        .any(|s| s.actor == "store:db" && s.operation == "write")
+            }),
+            "entrypoint WRITES must feed the dataflow: {dataflows:?}"
+        );
     }
 }

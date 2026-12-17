@@ -75,6 +75,9 @@ jobs:
           cargo test --workspace -- --skip cold_index_50k_loc_under_30s
       # HERMETIC TraceLayer: pinned version via uv — no unpinned pip, no
       # continue-on-error. The gate fails CI when verification fails.
+      # Pin its parser pack too: tree-sitter-language-pack 2.x removed
+      # get_parser (TraceLayer import crash), and newer 1.x changed Rust
+      # symbol spans so markers after doc comments detach (TL003).
       - name: Install TraceLayer (pinned)
         # tracelayer 0.2.40 declares `tree-sitter-language-pack>=0.3` with no
         # upper bound, and both ends of that range break the gate:
