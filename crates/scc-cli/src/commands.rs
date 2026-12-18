@@ -2185,6 +2185,8 @@ mod tests {
     #[test]
     // trace:exempt reason=unit-test
     fn ensure_scc_ignored_keeps_intent_committable() {
+        // No `.git` here: the `.gitignore` fallback (the git-exclude path is
+        // covered by scc-engine's workspace tests).
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
         crate::ensure_scc_ignored(root);
