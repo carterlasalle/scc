@@ -13,12 +13,13 @@
 use crate::configs::ConfigExtraction;
 use scc_core::kinds;
 use scc_core::predicates;
-use scc_core::{entity_id, relationship_id, Entity, Provenance, Relationship};
+use scc_core::{entity_id, Entity, Provenance, Relationship};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 /// Extract infrastructure facts from a non-code file, or an empty extraction
 /// for anything unrecognized. Deterministic: entities sorted by name.
+// trace:v1 id=impl.scc-indexer.infra.extract-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn extract_infra_file(path: &str, content: &str, repo_id: &str) -> ConfigExtraction {
     let mut out = ConfigExtraction::default();
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
@@ -137,7 +138,7 @@ fn extract_k8s(path: &str, content: &str, repo_id: &str, out: &mut ConfigExtract
                         let ne = Entity::new(ns_id.clone(), kinds::DEPLOYMENT_UNIT, ns);
                         push_entity(out, ne);
                         let rel = Relationship::new(
-                            relationship_id(0), // id patched by writer
+                            crate::write::rel_id(&[path, &id, predicates::DEPLOYED_IN, &ns_id]),
                             id.clone(),
                             predicates::DEPLOYED_IN,
                             ns_id,
@@ -441,7 +442,7 @@ fn extract_github_actions(path: &str, content: &str, repo_id: &str, out: &mut Co
             let je = Entity::new(jid.clone(), kinds::WORKFLOW, jname_full);
             push_entity(out, je);
             let rel = Relationship::new(
-                relationship_id(0), // id patched by writer
+                crate::write::rel_id(&[path, &wf_id, predicates::CONTAINS, &jid]),
                 wf_id.clone(),
                 predicates::CONTAINS,
                 jid,

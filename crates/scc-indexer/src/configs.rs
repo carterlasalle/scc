@@ -100,6 +100,10 @@ pub struct ConfigExtraction {
     pub entrypoints: Vec<Entrypoint>,
     /// (file, extracted facts) — e.g. package.json's scripts are not modeled.
     pub intent: Option<Intent>,
+    /// True when `.scc/intent.yaml` parsed successfully (including a valid
+    /// empty document). Distinguishes parse failure from an empty intent so
+    /// a transient malformed edit cannot erase existing claims.
+    pub intent_parse_ok: bool,
     /// README purpose paragraph.
     pub readme_purpose: Option<String>,
     /// Workspace members/edges discovered from THIS manifest (populated by
@@ -120,7 +124,13 @@ pub fn extract_config_file(path: &str, content: &str, repo_id: &str) -> ConfigEx
     } else if name.starts_with(".env") {
         extract_env(path, content, repo_id, &mut out);
     } else if path == ".scc/intent.yaml" {
-        out.intent = serde_yaml::from_str(content).ok();
+        if content.trim().is_empty() {
+            out.intent = Some(Intent::default());
+            out.intent_parse_ok = true;
+        } else if let Ok(intent) = serde_yaml::from_str::<Intent>(content) {
+            out.intent = Some(intent);
+            out.intent_parse_ok = true;
+        }
     } else if path.eq_ignore_ascii_case("readme.md") {
         out.readme_purpose = readme_purpose(content);
     } else if name.ends_with(".proto") {
@@ -339,7 +349,12 @@ fn extract_package_json(path: &str, content: &str, repo_id: &str, out: &mut Conf
         e.attr("path", serde_json::json!(m));
         out.entities.push(e);
         let rel = Relationship::new(
-            scc_core::relationship_id(0), // id patched by writer
+            crate::write::rel_id(&[
+                path,
+                &format!("repo://{repo_id}"),
+                scc_core::predicates::CONTAINS,
+                &id,
+            ]),
             format!("repo://{repo_id}"),
             scc_core::predicates::CONTAINS,
             id,
@@ -421,7 +436,12 @@ fn extract_compose(path: &str, content: &str, repo_id: &str, out: &mut ConfigExt
             for d in dep_names {
                 let dep_id = scc_core::entity_id(repo_id, kinds::DEPLOYMENT_UNIT, &d);
                 let rel = Relationship::new(
-                    scc_core::relationship_id(0),
+                    crate::write::rel_id(&[
+                        path,
+                        &id,
+                        scc_core::predicates::DEPENDS_ON,
+                        &dep_id,
+                    ]),
                     id.clone(),
                     scc_core::predicates::DEPENDS_ON,
                     dep_id,

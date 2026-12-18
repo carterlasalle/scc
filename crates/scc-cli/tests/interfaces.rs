@@ -287,6 +287,70 @@ fn mcp_unknown_tool_returns_error() {
     assert_eq!(v["result"]["isError"], true, "advanced tools are not exposed");
 }
 
+// trace:v1 id=test.scc-cli-interfaces.mcp-malformed-and-missing-args verifies=REQ-SCC-API exercises=impl.scc.mcp
+#[test]
+fn mcp_handles_malformed_notifications_and_missing_args() {
+    let repo = copy_fixture("http-service-python");
+    let dir = workdir(repo.path());
+    run_ok(&dir, &["index", "--quiet"]);
+    let mut child = Command::new(scc())
+        .arg("mcp")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{{not-json").unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"unknown/notification"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"task_context","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut stdout = String::new();
+    use std::io::Read;
+    child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+    let _ = child.wait();
+    let msgs: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        msgs.len(),
+        2,
+        "parse error + tools/call only; unknown notification must not get a reply: {stdout}"
+    );
+    let parse = msgs
+        .iter()
+        .find(|m| m["error"]["code"].as_i64() == Some(-32700))
+        .expect("malformed JSON must return -32700");
+    assert!(parse["id"].is_null(), "parse error id must be null: {parse}");
+    let call = msgs
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(1))
+        .expect("tools/call reply");
+    assert_eq!(
+        call["result"]["isError"], true,
+        "missing required args must be isError: {call}"
+    );
+    assert!(
+        call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("requires a `goal`"),
+        "{call}"
+    );
+}
+
 #[test]
 // trace:v1 id=test.crates-scc-cli-tests-interfaces.context-parity-across-cli-http-mcp work=WORK-wave-15-2-heterogeneous-hierarchy-edges-semantic-scoring-explain-rank-caching
 fn context_parity_across_cli_http_mcp() {
@@ -363,7 +427,7 @@ fn context_parity_across_cli_http_mcp() {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -567,7 +631,7 @@ fn http_daemon_endpoints() {
 
     let get = |path: &str| -> (u16, String) {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
         let mut buf = String::new();
         use std::io::Read;
         stream.read_to_string(&mut buf).unwrap();
@@ -584,7 +648,22 @@ fn http_daemon_endpoints() {
         let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut buf = String::new();
+        use std::io::Read;
+        stream.read_to_string(&mut buf).unwrap();
+        let status: u16 = buf.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    };
+    let raw = |head: &str, body: &str| -> (u16, String) {
+        let mut stream = std::net::TcpStream::connect(addr.as_str()).unwrap();
+        write!(
+            stream,
+            "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -637,6 +716,39 @@ fn http_daemon_endpoints() {
     assert_eq!(s, 404);
     let (s, _) = get("/v1/nope");
     assert_eq!(s, 404);
+    // Request guards: DNS-rebinding Host, cross-site Origin/Sec-Fetch-Site,
+    // non-JSON POSTs, and state-mutating generic operations are rejected.
+    let (s, _) = raw("GET /healthz HTTP/1.1\r\nHost: evil.example\r\n", "");
+    assert_eq!(s, 403);
+    let (s, _) = raw("GET /healthz HTTP/1.1\r\nHost: localhost\r\n", "");
+    assert_eq!(s, 403);
+    let valid_host = format!("Host: {addr}");
+    let (s, _) = raw(
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\n"),
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n"),
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 403);
+    let (s, _) = raw(
+        &format!("POST /v1/context/task HTTP/1.1\r\n{valid_host}\r\nContent-Type: text/plain\r\n"),
+        r#"{"goal":"transcript"}"#,
+    );
+    assert_eq!(s, 415);
+    for op in ["lessons.add", "plugins.enable", "checkpoint.save", "surface.build"] {
+        let (s, _) = raw(
+            &format!("POST /v1/operations/{op} HTTP/1.1\r\n{valid_host}\r\nContent-Type: application/json\r\n"),
+            r#"{}"#,
+        );
+        assert_eq!(s, 403, "operation {op} must be blocked over HTTP");
+    }
+    assert!(
+        !workdir(repo.path()).join(".scc/lessons.jsonl").exists(),
+        "rejected mutation must not write state"
+    );
     drop(_child);
 }
 
@@ -722,4 +834,54 @@ fn operations_describe_shows_schema() {
     assert!(out.contains("surface.compile"), "{out}");
     let out = run_ok(&workdir(repo.path()), &["operations", "--describe", "nope.nope"]);
     assert!(out.contains("unknown operation"), "{out}");
+}
+
+#[test]
+// trace:v1 id=test.scc-cli-interfaces.rpc-envelope-and-missing-operation verifies=REQ-SCC-API exercises=impl.crates-scc-cli-src-commands.cmd-rpc
+fn rpc_envelope_and_missing_operation() {
+    // `scc rpc --stdio` speaks newline-delimited {"id","operation","input"}
+    // frames — not JSON-RPC 2.0. A request without "operation" names the
+    // missing key and echoes the keys it got instead of `unknown operation ''`.
+    let repo = copy_fixture("http-service-python");
+    let mut child = Command::new(scc())
+        .args(["rpc", "--stdio"])
+        .current_dir(workdir(repo.path()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let send = |stdin: &mut std::process::ChildStdin, msg: &str| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    send(&mut stdin, r#"{"id":1,"op":"operations.list"}"#);
+    send(&mut stdin, r#"{"id":2,"operation":"operations.list","input":{}}"#);
+    drop(stdin);
+
+    let mut stdout = String::new();
+    use std::io::Read;
+    child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+    let _ = child.wait();
+
+    let mut by_id: std::collections::BTreeMap<i64, serde_json::Value> = Default::default();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(id) = v.get("id").and_then(|i| i.as_i64()) {
+            by_id.insert(id, v);
+        }
+    }
+    assert_eq!(by_id.len(), 2, "both requests answered: {stdout}");
+    let err = by_id[&1]["error"].as_str().unwrap();
+    assert!(err.contains(r#"no "operation" key"#), "{err}");
+    assert!(err.contains("op"), "{err}");
+    assert!(!err.contains("unknown operation"), "{err}");
+    let ops = &by_id[&2]["output"]["operations"];
+    assert!(
+        ops.as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        "operations.list answers over rpc: {stdout}"
+    );
 }

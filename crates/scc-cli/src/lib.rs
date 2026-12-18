@@ -270,10 +270,11 @@ pub fn index_and_recompile(root: &Path, config: &Config) -> Result<scc_indexer::
     // language-aware backends (pyright/tsserver) before the derived layer
     // compiles, so flows/atlas see RESOLVED edges.
     if config.index.auto_resolve {
-        let _ = scc_indexer::resolver::resolve_repository(
+        let _ = scc_indexer::resolver::resolve_repository_with_config(
             &store,
             root,
             scc_indexer::resolver::MAX_CALL_SITES,
+            config,
         );
     }
     // No-change fast path (profiler receipt 2026-09-21: a no-change `scc
@@ -461,6 +462,107 @@ pub fn flow_kind_str(k: &scc_core::FlowKind) -> &'static str {
 }
 
 pub use scc_core::kinds;
+
+/// Parse a JSON or JSONC document: strips `//` and `/* ... */` comments and
+/// trailing commas outside strings, then parses as JSON. Invalid documents
+/// return an error instead of silently collapsing to an empty object.
+// trace:exempt reason=internal-helper
+pub(crate) fn parse_jsonc(text: &str) -> Result<serde_json::Value> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    // Pass 1: remove comments while preserving string literals byte-for-byte.
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    // Pass 2: drop trailing commas before `}` / `]`, again ignoring strings.
+    let mut clean: Vec<u8> = Vec::with_capacity(out.len());
+    let mut i = 0usize;
+    in_string = false;
+    escaped = false;
+    while i < out.len() {
+        let b = out[i];
+        if in_string {
+            clean.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            clean.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut j = i + 1;
+            while j < out.len() && out[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < out.len() && (out[j] == b'}' || out[j] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        clean.push(b);
+        i += 1;
+    }
+    let cleaned = String::from_utf8(clean)
+        .map_err(|e| CliError::Other(format!("JSONC is not valid UTF-8: {e}")))?;
+    serde_json::from_str(&cleaned)
+        .map_err(|e| CliError::Other(format!("invalid JSON/JSONC: {e}")))
+}
 
 /// Repo-relative path of a file under root, or None if it escapes.
 // trace:exempt reason=thin-delegate-engine-owns-behavior

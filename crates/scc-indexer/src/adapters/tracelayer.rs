@@ -173,8 +173,10 @@ fn parse_kv_pairs(body: &str) -> Vec<(String, String)> {
             while i < bytes.len() {
                 match bytes[i] {
                     b'\\' if i + 1 < bytes.len() => {
-                        value.push(bytes[i + 1] as char);
-                        i += 2;
+                        i += 1;
+                        let ch_len = body[i..].chars().next().map_or(1, char::len_utf8);
+                        value.push_str(&body[i..i + ch_len]);
+                        i += ch_len;
                     }
                     b'"' => {
                         i += 1;
@@ -203,11 +205,21 @@ fn parse_kv_pairs(body: &str) -> Vec<(String, String)> {
 pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("tracelayer: failed to read {}: {e}", path.display()))?;
+    import_tracelayer_text(store, &content, &path.to_string_lossy())
+}
 
-    let markers = parse_markers(&content);
+/// TraceLayer import from already-read text; `path_str` is persisted as provenance.
+// trace:v1 id=impl.scc-indexer-tracelayer.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_tracelayer_text(
+    store: &Store,
+    content: &str,
+    path_str: &str,
+) -> Result<TraceLayerReport, String> {
+    let markers = parse_markers(content);
+    super::atomic_import(store, "tracelayer", || {
     let mut report = TraceLayerReport::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let path_str = path.to_string_lossy().to_string();
+    let path_str = path_str.to_string();
 
     // First pass: create entities
     for marker in &markers {
@@ -346,7 +358,19 @@ pub fn import_tracelayer(store: &Store, path: &Path) -> Result<TraceLayerReport,
         }
     }
 
+    if report.requirements > 0
+        || report.decisions > 0
+        || report.implementations > 0
+        || report.tests > 0
+        || report.work_items > 0
+        || report.relationships > 0
+    {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("tracelayer: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 /// Get entity type for a marker.
@@ -404,5 +428,18 @@ mod tests {
         assert_eq!(decision.id, "ADR-0042");
         assert!(decision.is_decision());
         assert_eq!(decision.addresses(), vec!["REQ-SCC-001"]);
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn parse_kv_pairs_keeps_multibyte_chars_after_escape() {
+        let pairs = parse_kv_pairs("title=\"caf\\é\" other=\"a\\\"b\"");
+        assert_eq!(
+            pairs,
+            vec![
+                ("title".to_string(), "café".to_string()),
+                ("other".to_string(), "a\"b".to_string()),
+            ]
+        );
     }
 }

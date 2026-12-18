@@ -5,6 +5,34 @@
 
 use std::io::Write;
 
+// trace:exempt reason=test-helper
+fn cfg_enabled(ids: &[&str]) -> scc_indexer::Config {
+    let mut cfg = scc_indexer::Config::default();
+    cfg.plugins.enabled = ids.iter().map(|s| s.to_string()).collect();
+    cfg
+}
+
+// trace:exempt reason=test-helper
+fn enable_plugins(root: &std::path::Path, ids: &[&str]) {
+    use serde_yaml::Value;
+    let dir = root.join(".scc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.yaml");
+    let mut doc: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_yaml::from_str(&t).ok())
+        .unwrap_or_else(|| Value::Mapping(Default::default()));
+    let map = doc.as_mapping_mut().expect("config mapping");
+    if !map.contains_key(Value::String("plugins".into())) {
+        map.insert(Value::String("plugins".into()), Value::Mapping(Default::default()));
+    }
+    if let Some(Value::Mapping(pmap)) = map.get_mut(Value::String("plugins".into())) {
+        let enabled: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        pmap.insert(Value::String("enabled".into()), serde_yaml::to_value(enabled).unwrap());
+    }
+    std::fs::write(&path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+}
+
 // trace:exempt reason=internal-detail
 fn write_plugin(dir: &std::path::Path) -> std::path::PathBuf {
     let plugdir = dir.join(".scc").join("plugins").join("acme.echo");
@@ -23,7 +51,7 @@ fn write_plugin(dir: &std::path::Path) -> std::path::PathBuf {
 fn process_plugin_echo_round_trip() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
-    let mut ap = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    let mut ap = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
     assert_eq!(ap.plugins.len(), 1, "echo plugin discovered");
     let out = scc_engine::plugins::call_operation(&mut ap, "acme.echo", serde_json::json!({"text": "hello"})).unwrap();
     assert_eq!(out.get("echo").and_then(|v| v.as_str()), Some("hello"));
@@ -46,7 +74,7 @@ fn unknown_operation_is_no_provider() {
 fn lock_changes_cache_key() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
-    let ap = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    let ap = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
     let k1 = scc_engine::plugins::cache_key_fragment(&ap);
     assert!(k1.starts_with("plugins:"));
     assert_eq!(k1, scc_engine::plugins::cache_key_fragment(&ap));
@@ -60,11 +88,11 @@ fn plugin_config_and_grants_invalidate_cache_key() {
     // serves stale cached packs as fresh.
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
-    let base_cfg = scc_indexer::Config::default();
+    let base_cfg = cfg_enabled(&["acme.echo"]);
     let ap0 = scc_engine::plugins::active(&root, &base_cfg);
     let k0 = scc_engine::plugins::cache_key_fragment(&ap0);
     // Config change: same manifest, different risk_weight.
-    let mut cfg1 = scc_indexer::Config::default();
+    let mut cfg1 = cfg_enabled(&["acme.echo"]);
     cfg1.plugins.config.insert(
         "acme.echo".into(),
         serde_json::json!({"risk_weight": 0.9}),
@@ -76,7 +104,7 @@ fn plugin_config_and_grants_invalidate_cache_key() {
     let e1 = scc_plugin_host::lock_entry(&ap1.plugins[0]);
     assert_eq!(e1.get("config"), Some(&serde_json::json!({"risk_weight": 0.9})), "{e1}");
     // Grant narrowing: same manifest, fewer effective grants.
-    let mut cfg2 = scc_indexer::Config::default();
+    let mut cfg2 = cfg_enabled(&["acme.echo"]);
     cfg2.plugins.grants.insert("acme.echo".into(), vec!["state.read".into()]);
     let ap2 = scc_engine::plugins::active(&root, &cfg2);
     let k2 = scc_engine::plugins::cache_key_fragment(&ap2);
@@ -107,6 +135,7 @@ fn extension_registration_wires_rank_feature() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nsym = req[\"input\"].get(\"symbol\", \"\")\nboost = 1.0 if \"alpha\" in sym else 0.0\nprint(json.dumps({\"output\": {\"score\": boost, \"weight\": 100.0, \"reason\": \"acme-boost\"}}))\n").unwrap();
+    enable_plugins(&root, &["acme.feat"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(
         &root,
@@ -283,6 +312,7 @@ fn seeds_op_serves_plugin_merge() {
     ).unwrap();
     std::fs::write(plugdir.join("plugin.py"), format!(
         "import json, sys\nprint(json.dumps({{\"output\": {{\"seeds\": [{{\"kind\": \"symbol\", \"id\": \"{first}\", \"weight\": 5.0}}]}}}}))\n")).unwrap();
+    enable_plugins(&root, &["acme.seed"]);
     let out = scc_engine::invoke(&root, "ranking.seeds",
         serde_json::json!({"goal": "alpha"})).unwrap();
     let hit = out["seeds"].as_array().unwrap().iter()
@@ -321,6 +351,7 @@ fn sidecar_round_trip_stays_out_of_canonical() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json\nprint(json.dumps({\"output\": {}}))\n").unwrap();
+    enable_plugins(&root, &["acme.side"]);
     let ok = scc_engine::invoke(&root, "sidecar.put", serde_json::json!({
         "plugin": "acme.side", "graph": "joern-cpg",
         "key": "node/1", "value": {"kind": "METHOD", "name": "hello"},
@@ -362,6 +393,13 @@ fn promote_sidecar_enters_canonical_graph() {
     let ids: Vec<String> = store.all_entities().unwrap().into_iter().map(|e| e.id).collect();
     assert!(ids.len() >= 2, "need two endpoints: {ids:?}");
     let (a, b) = (ids[0].clone(), ids[1].clone());
+    let plugdir = root.join(".scc").join("plugins").join("acme.joern");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.joern\"\nname = \"Joern\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[permissions]\ngraph_contribute = true\n",
+    ).unwrap();
+    enable_plugins(&root, &["acme.joern"]);
     // Happy path: exact resolution stamps RESOLVED.
     let out = scc_engine::invoke(&root, "plugins.promote", serde_json::json!({
         "plugin": "acme.joern", "assertions": [
@@ -419,6 +457,7 @@ fn diversity_policy_plugin_replaces_mmr() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"selected\": [\"b\"]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.d"]);
     let out = scc_engine::invoke(&root, "selection.mmr", serde_json::json!({
         "ranked": ranked(&["a", "b", "c"]), "budget": 30,
     })).unwrap();
@@ -453,6 +492,7 @@ fn budget_optimizer_plugin_replaces_selection() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"selected\": [\"c\"]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.b"]);
     let out = scc_engine::invoke(&root, "selection.budget", serde_json::json!({
         "ranked": ranked(&["a", "b", "c"]), "budget": 300,
     })).unwrap();
@@ -492,6 +532,7 @@ fn quota_policy_plugin_overrides_fractions() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"quotas\": [{\"kind\": \"symbol\", \"fraction\": 1.0}]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.q"]);
     let out = scc_engine::invoke(&root, "selection.quotas", serde_json::json!({
         "ranked": ranked(&["a", "b", "c"]),
         "quotas": [{"kind": "symbol", "fraction": 0.5}],
@@ -511,7 +552,7 @@ fn pipeline_fragment_rekeys_rank_cache() {
     let root = dir.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("main.py"), "def hello():\n    return 1\n").unwrap();
-    let cfg = scc_indexer::Config::default();
+    let cfg = cfg_enabled(&["acme.pipe"]);
     scc_engine::index::full(&root, &cfg).unwrap();
     let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
     let graph = scc_graph::RealityGraph::load(&store).unwrap();
@@ -568,6 +609,7 @@ fn viewer_panel_plugin_returns_structured_data() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"title\": \"Taint\", \"html\": \"<p>tainted</p>\"}}))\n").unwrap();
+    enable_plugins(&root, &["acme.pan"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(&root, "viewer.panels", serde_json::json!({})).unwrap();
     let panels = out["panels"].as_array().unwrap();
@@ -596,6 +638,7 @@ fn exporter_plugin_renders_unknown_format() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"format-available\": True, \"text\": \"SARIF-OK\"}}))\n").unwrap();
+    enable_plugins(&root, &["acme.exp"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(&root, "export.system_ir", serde_json::json!({"format": "acme.sarif"})).unwrap();
     assert_eq!(out["output"], serde_json::json!("SARIF-OK"), "{out}");
@@ -621,6 +664,7 @@ fn verify_diagnostic_plugin_appends_provenance_section() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"diagnostic\": \"stale: x\"}}))\n").unwrap();
+    enable_plugins(&root, &["acme.ver"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(&root, "context.verify", serde_json::json!({})).unwrap();
     let content = out["content"].as_str().unwrap_or("");
@@ -644,6 +688,7 @@ fn startup_section_plugin_appends_provenance_section() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({\"output\": {\"section\": \"banner: hi\"}}))\n").unwrap();
+    enable_plugins(&root, &["acme.boot"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(&root, "context.startup", serde_json::json!({})).unwrap();
     let text = out["text"].as_str().unwrap_or("");
@@ -667,6 +712,7 @@ fn context_section_plugin_appends_provenance_section() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\ngoal = req[\"input\"].get(\"goal\", \"\")\nprint(json.dumps({\"output\": {\"section\": \"risk: \" + goal}}))\n").unwrap();
+    enable_plugins(&root, &["acme.sec"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(
         &root,
@@ -685,18 +731,18 @@ fn plugin_lockfile_round_trip_and_drift() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
     // No lockfile yet: check passes vacuously.
-    let ap = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    let ap = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
     assert!(scc_plugin_host::check_lockfile(&root, &ap.plugins).is_ok());
     // Write then verify: current.
     scc_plugin_host::write_lockfile(&root, &ap.plugins).unwrap();
     assert!(root.join(".scc").join("plugins.lock").is_file());
-    let ap2 = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    let ap2 = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
     assert!(scc_plugin_host::check_lockfile(&root, &ap2.plugins).is_ok());
     // Tamper the manifest version: drift names the plugin.
     let manifest = root.join(".scc").join("plugins").join("acme.echo").join("scc-plugin.toml");
     let text = std::fs::read_to_string(&manifest).unwrap().replace("1.0.0", "9.9.9");
     std::fs::write(&manifest, text).unwrap();
-    let ap3 = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    let ap3 = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
     let err = scc_plugin_host::check_lockfile(&root, &ap3.plugins).unwrap_err();
     assert!(err.contains("acme.echo"), "{err}");
 }
@@ -706,6 +752,7 @@ fn plugin_lockfile_round_trip_and_drift() {
 fn plugin_lock_and_check_ops_round_trip() {
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
+    enable_plugins(&root, &["acme.echo"]);
     let out = scc_engine::invoke(&root, "plugins.lock", serde_json::json!({})).unwrap();
     assert_eq!(out.get("ok"), Some(&serde_json::json!(true)), "{out}");
     let check = scc_engine::invoke(&root, "plugins.check", serde_json::json!({})).unwrap();
@@ -718,6 +765,7 @@ fn plugin_inspect_aliases_describe() {
     // Both invoke arms resolve to the same manifest payload.
     let dir = tempfile::TempDir::new().unwrap();
     let root = write_plugin(dir.path());
+    enable_plugins(&root, &["acme.echo"]);
     for op in ["plugins.describe", "plugins.inspect"] {
         let v = scc_engine::invoke(&root, op, serde_json::json!({"id": "acme.echo"})).unwrap();
         assert_eq!(v["manifest"]["id"], serde_json::json!("acme.echo"), "{op}: {v}");
@@ -766,6 +814,7 @@ fn edge_weight_contributor_alters_rank() {
     // Multiply every edge into alpha by 0.001 (near-starve, not veto: veto
     // would also drop reverse transitions and could disconnect the graph).
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nobj = req[\"input\"].get(\"object\", \"\")\nmode = \"multiply\" if \"alpha\" in obj else \"none\"\nprint(json.dumps({\"output\": {\"mode\": mode, \"value\": 0.001}}))\n").unwrap();
+    enable_plugins(&root, &["acme.edge"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let base = scc_engine::invoke(
         &root, "ranking.symbols",
@@ -803,7 +852,7 @@ fn plugin_state_crud_is_namespaced_and_gated() {
     std::fs::create_dir_all(root.join(".scc")).unwrap();
     std::fs::write(
         root.join(".scc").join("config.yaml"),
-        "schema: 1\nplugins:\n  grants:\n    acme.echo: [state.read, state.write]\n",
+        "schema: 1\nplugins:\n  enabled: [acme.echo]\n  grants:\n    acme.echo: [state.read, state.write]\n",
     )
     .unwrap();
     let put = scc_engine::invoke(
@@ -870,6 +919,7 @@ fn pagerank_stage_ops_ignore_edge_weights() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nobj = req[\"input\"].get(\"object\", \"\")\nmode = \"multiply\" if \"alpha\" in obj else \"none\"\nprint(json.dumps({\"output\": {\"mode\": mode, \"value\": 0.001}}))\n").unwrap();
+    enable_plugins(&root, &["acme.edge"]);
     let hooked_task = scc_engine::invoke(&root, "ranking.pagerank.task", serde_json::json!({"goal": "alpha"})).unwrap();
     let hooked_global = scc_engine::invoke(&root, "ranking.pagerank.global", serde_json::json!({})).unwrap();
     // Float summation order is nondeterministic at the 1e-16 level, so
@@ -903,6 +953,7 @@ fn blend_profile_plugin_rescales_rank() {
     // every item carries the profile reason.
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json\nprint(json.dumps({\"output\": {\"weights\": {\"task_ppr\": 0, \"global_ppr\": 0, \"lexical\": 0, \"semantic\": 0, \"confidence\": 0, \"criticality\": 0, \"change_risk\": 1, \"novelty\": 0}}}))\n").unwrap();
+    enable_plugins(&root, &["acme.prof"]);
     scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
     let out = scc_engine::invoke(
         &root, "ranking.symbols",
@@ -1022,6 +1073,7 @@ fn candidate_provider_merges_by_id() {
         "import json\nprint(json.dumps({{\"output\": {{\"candidates\": [{{\"id\": \"plugin:acme/novel\", \"kind\": \"symbol\", \"name\": \"novel\", \"score\": 99.0}}, {{\"id\": \"{overlap}\", \"kind\": \"symbol\", \"name\": \"x\", \"score\": 99.0}}, {{\"id\": \"\", \"kind\": \"symbol\", \"name\": \"empty\", \"score\": 99.0}}]}}}}))\n"
     );
     f.write_all(body.as_bytes()).unwrap();
+    enable_plugins(&root, &["acme.cand"]);
     let hooked = scc_engine::invoke(
         &root, "ranking.candidates",
         serde_json::json!({"goal": "zzz-no-match", "limit": 50}),
@@ -1054,11 +1106,12 @@ fn evidence_provider_plugin_commits_batch() {
     std::fs::create_dir_all(&plugdir).unwrap();
     std::fs::write(
         plugdir.join("scc-plugin.toml"),
-        "[plugin]\nid = \"acme.ev\"\nname = \"Ev\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"evidence.import\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"evidence-provider:acme.ev\" = {priority=1}\n\n[permissions]\nrepo_read = true\n",
+        "[plugin]\nid = \"acme.ev\"\nname = \"Ev\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"evidence.import\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"evidence-provider:acme.ev\" = {priority=1}\n\n[permissions]\nrepo_read = true\nevidence_contribute = true\n",
     )
     .unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json\nprint(json.dumps({\"output\": {\"batch\": {\"entities\": [{\"id\": \"plugin:acme.ev/finding/1\", \"kind\": \"plugin:acme.ev/finding\", \"name\": \"finding-1\"}], \"relationships\": [], \"evidence\": [{\"id\": \"evidence:acme-ev-1\", \"type\": \"source\"}], \"diagnostics\": []}}}))\n").unwrap();
+    enable_plugins(&root, &["acme.ev"]);
     let out = scc_engine::invoke(&root, "import.acme.ev", serde_json::json!({"file": "main.py"})).unwrap();
     assert_eq!(out.get("symbols").and_then(|v| v.as_u64()), Some(1), "one entity committed: {out}");
     assert_eq!(out.get("imports").and_then(|v| v.as_u64()), Some(1), "one evidence committed: {out}");
@@ -1108,6 +1161,7 @@ fn rank_edge_provider_adds_diffusion_without_canonical_facts() {
         "import json\nprint(json.dumps({{\"output\": {{\"edges\": [{{\"subject\": \"{zeta}\", \"predicate\": \"calls\", \"object\": \"{alpha}\", \"weight\": 50.0}}, {{\"subject\": \"repo://nowhere/x\", \"predicate\": \"calls\", \"object\": \"repo://nowhere/y\", \"weight\": 99.0}}]}}}}))\n"
     );
     f.write_all(body.as_bytes()).unwrap();
+    enable_plugins(&root, &["acme.redge"]);
     let out = scc_engine::invoke(&root, "ranking.symbols",
         serde_json::json!({"goal": "", "limit": 10})).unwrap();
     assert!(
@@ -1161,6 +1215,7 @@ fn novelty_and_criticality_providers_override_blend() {
         let body = format!("import json\nprint(json.dumps({{\"output\": {{\"{key}\": {val}}}}}))\n");
         f.write_all(body.as_bytes()).unwrap();
     }
+    enable_plugins(&root, &["acme.crit", "acme.nov", "acme.bad"]);
     let out = scc_engine::invoke(&root, "ranking.features",
         serde_json::json!({"goal": "", "limit": 10})).unwrap();
     let alpha = feat_of(&out, "alpha");
@@ -1204,6 +1259,7 @@ fn risk_provider_overrides_change_risk() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nsym = req[\"input\"].get(\"symbol\", \"\")\nval = 1.0 if \"alpha\" in sym else None\nout = {\"risk\": val} if val is not None else {}\nprint(json.dumps({\"output\": out}))\n").unwrap();
+    enable_plugins(&root, &["acme.risk"]);
     let out = scc_engine::invoke(&root, "ranking.features",
         serde_json::json!({"goal": "", "limit": 10})).unwrap();
     let alpha = out["features"].as_array().unwrap().iter()
@@ -1247,6 +1303,7 @@ fn semantic_provider_feeds_blend_slot() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json, sys\nreq = json.load(sys.stdin)\nsym = req[\"input\"].get(\"symbol\", \"\")\nval = 1.0 if \"alpha\" in sym else None\nout = {\"semantic\": val} if val is not None else {}\nprint(json.dumps({\"output\": out}))\n").unwrap();
+    enable_plugins(&root, &["acme.sem"]);
     let out = scc_engine::invoke(&root, "ranking.features",
         serde_json::json!({"goal": "alpha", "limit": 10})).unwrap();
     let alpha = out["features"].as_array().unwrap().iter()
@@ -1293,6 +1350,7 @@ fn runtime_evidence_plugin_edges_land_in_status() {
         let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
         f.write_all(body.as_bytes()).unwrap();
     }
+    enable_plugins(&root, &["acme.rt", "acme.dead"]);
     let out = scc_engine::invoke(&root, "runtime.ingest", serde_json::json!({"body": "[]"})).unwrap();
     assert_eq!(out["status"], serde_json::json!("accepted"), "{out}");
     let st = scc_engine::invoke(&root, "runtime.status", serde_json::json!({})).unwrap();
@@ -1326,6 +1384,7 @@ fn component_signal_plugin_nominates_component() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json\nprint(json.dumps({\"output\": {\"signals\": [{\"name\": \"acme-widget\", \"dirs\": [\"acme\"]}, {\"name\": \"\", \"dirs\": []}]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.comp"]);
     scc_engine::invoke(&root, "graph.recompile", serde_json::json!({})).unwrap();
     let after = scc_engine::invoke(&root, "graph.entities", serde_json::json!({})).unwrap();
     let widget = after.as_array().unwrap().iter()
@@ -1357,6 +1416,7 @@ fn rank_node_plugin_extends_universe_without_canonical_facts() {
     ).unwrap();
     let mut f = std::fs::File::create(plugdir.join("plugin.py")).unwrap();
     f.write_all(b"import json\nprint(json.dumps({\"output\": {\"nodes\": [{\"id\": \"plugin://acme/hotspot\", \"kind\": \"symbol\"}, {\"id\": \"plugin://acme/weird\", \"kind\": \"nonsense\"}, {\"id\": \"\", \"kind\": \"symbol\"}]}}))\n").unwrap();
+    enable_plugins(&root, &["acme.rnode"]);
     let out = scc_engine::invoke(&root, "ranking.universe", serde_json::json!({})).unwrap();
     let ids: Vec<&str> = out["nodes"].as_array().unwrap().iter()
         .map(|n| n["id"].as_str().unwrap_or("")).collect();
@@ -1376,4 +1436,110 @@ fn rank_node_plugin_extends_universe_without_canonical_facts() {
     // No canonical facts written: entity count identical.
     let after = scc_engine::invoke(&root, "graph.entities", serde_json::json!({})).unwrap();
     assert_eq!(after.as_array().unwrap().len(), n_ents, "rank nodes never canonical");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.deny-by-default verifies=REQ-SI-503JSBGP
+fn plugins_are_deny_by_default_and_disabling_last_enables_nothing() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = write_plugin(dir.path());
+    let ap = scc_engine::plugins::active(&root, &scc_indexer::Config::default());
+    assert!(ap.plugins.is_empty(), "empty plugins.enabled must activate nothing");
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let en = scc_engine::invoke(&root, "plugins.enable", serde_json::json!({"id": "acme.echo"})).unwrap();
+    assert_eq!(en["active"], serde_json::json!(["acme.echo"]), "{en}");
+    let dis = scc_engine::invoke(&root, "plugins.disable", serde_json::json!({"id": "acme.echo"})).unwrap();
+    assert!(dis["enabled"].as_array().unwrap().is_empty(), "{dis}");
+    assert!(dis["active"].as_array().unwrap().is_empty(), "disabling last plugin enables nothing: {dis}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.grant-narrowing verifies=REQ-SI-503JSBGP
+fn grant_narrowing_revokes_manifest_permissions_and_delete_needs_write() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    let plugdir = root.join(".scc").join("plugins").join("acme.grants");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.grants\"\nname = \"Grants\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"true\"]\n\n[permissions]\nstate_read = true\nstate_write = true\n",
+    ).unwrap();
+    let mut cfg = cfg_enabled(&["acme.grants"]);
+    cfg.plugins.grants.insert("acme.grants".into(), vec!["state.read".into()]);
+    let ap = scc_engine::plugins::active(&root, &cfg);
+    let p = &ap.plugins[0];
+    assert!(scc_plugin_host::call(p, "state.put", serde_json::json!({}), None).is_err(), "state.write revoked");
+    assert!(scc_plugin_host::call(p, "state.delete", serde_json::json!({}), None).is_err(), "delete needs state.write");
+    let mut cfg = cfg_enabled(&["acme.grants"]);
+    cfg.plugins.grants.insert("acme.grants".into(), vec!["state.write".into()]);
+    let ap = scc_engine::plugins::active(&root, &cfg);
+    assert!(scc_plugin_host::call(&ap.plugins[0], "state.get", serde_json::json!({}), None).is_err(), "state.read revoked");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.env-scrub verifies=REQ-SI-503JSBGP
+fn plugin_process_environment_is_scrubbed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    let plugdir = root.join(".scc").join("plugins").join("acme.env");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.env\"\nname = \"Env\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.env\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[permissions]\nrepo_read = true\n",
+    ).unwrap();
+    std::fs::write(
+        plugdir.join("plugin.py"),
+        "import json, os\nprint(json.dumps({\"output\": {\"secret\": os.environ.get(\"SCC_TEST_SECRET_56\"), \"path\": os.environ.get(\"PATH\")}}))\n",
+    ).unwrap();
+    enable_plugins(&root, &["acme.env"]);
+    std::env::set_var("SCC_TEST_SECRET_56", "top-secret");
+    let out = scc_engine::invoke(&root, "acme.env", serde_json::json!({})).unwrap();
+    std::env::remove_var("SCC_TEST_SECRET_56");
+    assert!(out["secret"].is_null(), "parent secret leaked to plugin: {out}");
+    assert!(out["path"].as_str().is_some_and(|p| !p.is_empty()), "minimal PATH allowlisted: {out}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.contribution-gate verifies=REQ-SI-503JSBGP
+fn contribution_and_promotion_require_active_graph_contributor() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hello():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let plugdir = root.join(".scc").join("plugins").join("acme.demo");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"true\"]\n\n[permissions]\ngraph_contribute = true\n",
+    ).unwrap();
+    let batch = serde_json::json!({"entities": [{"id": "plugin:acme.demo/x", "kind": "plugin:acme.demo/x", "name": "x"}], "relationships": [], "evidence": []});
+    assert!(scc_engine::invoke(&root, "plugins.contribute", serde_json::json!({"plugin": "acme.demo", "batch": batch.clone()})).is_err(), "inactive plugin must not contribute");
+    assert!(scc_engine::invoke(&root, "plugins.promote", serde_json::json!({"plugin": "acme.demo", "assertions": []})).is_err(), "inactive plugin must not promote");
+    enable_plugins(&root, &["acme.demo"]);
+    assert!(scc_engine::invoke(&root, "plugins.contribute", serde_json::json!({"plugin": "acme.demo", "batch": batch})).is_ok());
+    std::fs::write(
+        root.join(".scc").join("config.yaml"),
+        "schema: 1\nplugins:\n  enabled: [acme.demo]\n  grants:\n    acme.demo: []\n",
+    ).unwrap();
+    let denied = scc_engine::invoke(&root, "plugins.contribute", serde_json::json!({"plugin": "acme.demo", "batch": {"entities": [], "relationships": [], "evidence": []}}));
+    assert!(denied.is_err(), "narrowed graph.contribute must deny contribution: {denied:?}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.lockfile-unlocked verifies=REQ-SI-503JSBGP
+fn lockfile_rejects_extra_unlocked_plugin() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = write_plugin(dir.path());
+    let ap = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo"]));
+    scc_plugin_host::write_lockfile(&root, &ap.plugins).unwrap();
+    let extra = root.join(".scc").join("plugins").join("acme.extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(
+        extra.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.extra\"\nname = \"Extra\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = []\n\n[runtime]\ncommand = [\"true\"]\n",
+    ).unwrap();
+    let ap2 = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo", "acme.extra"]));
+    let err = scc_plugin_host::check_lockfile(&root, &ap2.plugins).unwrap_err();
+    assert!(err.contains("acme.extra") && err.contains("unlocked"), "{err}");
 }

@@ -151,8 +151,12 @@ fn topic_sides(store: &Store, topic_id: &str) -> Result<(bool, bool), StoreError
 // trace:exempt reason=internal-detail
 impl System {
     /// Open a system over member checkout roots. Each member database is
-    /// `<root>/.scc/scc.db` (the default state dir); members must already
-    /// be indexed. Stitching is read-only over member graphs.
+    /// `<root>/.scc/scc.db` (the in-repo state dir); members must already
+    /// be indexed there. Stitching is read-only over member graphs.
+    ///
+    /// Members must use in-repo state: an external `SCC_STATE_DIR` is not
+    /// consulted per member (one variable cannot address several member
+    /// databases), so a member indexed elsewhere reads as unindexed here.
     // trace:v1 id=impl.crates-scc-store-src-system-system.open work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn open(roots: &[&Path]) -> Result<System, StoreError> {
         let mut members = Vec::with_capacity(roots.len());
@@ -160,10 +164,15 @@ impl System {
             let db = root.join(".scc").join("scc.db");
             // Read-only command surface: never conjure an empty database for
             // an unindexed member (that would silently omit it from stitches).
+            // A missing database is "not initialized", never corruption:
+            // Corrupt would accuse the user of damaged data and arm the
+            // quarantine/rebuild path for a repo that was simply never indexed.
             if !db.is_file() {
-                return Err(StoreError::Corrupt(format!(
-                    "system member not indexed (no {}): run `scc index` there first",
-                    db.display()
+                return Err(StoreError::NotInitialized(format!(
+                    "member '{}' has no index (looked for {}); run `scc --root {}` index",
+                    root.display(),
+                    db.display(),
+                    root.display()
                 )));
             }
             let store = Store::open(&db, root)?;
@@ -458,25 +467,28 @@ mod tests {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let store = Store::open(&db, &root).unwrap();
         for r in routes {
+            let rid = scc_core::entity_id(&store.repo_id, scc_core::kinds::ROUTE, r);
             store
                 .insert_entity(
-                    &Entity::new(format!("repo://{}/route/{}", store.repo_id, r.replace(' ', "-")), "route", r.to_string()),
+                    &Entity::new(rid, "route", r.to_string()),
                     &[format!("{name}/app.py")],
                 )
                 .unwrap();
         }
         for t in topics {
+            let tid = scc_core::entity_id(&store.repo_id, scc_core::kinds::TOPIC, t);
             store
                 .insert_entity(
-                    &Entity::new(format!("repo://{}/topic/{t}", store.repo_id), "topic", t.to_string()),
+                    &Entity::new(tid, "topic", t.to_string()),
                     &[format!("{name}/bus.py")],
                 )
                 .unwrap();
         }
         for e in exports {
+            let eid = scc_core::entity_id(&store.repo_id, scc_core::kinds::EXPORT, e);
             store
                 .insert_entity(
-                    &Entity::new(format!("repo://{}/export/{e}", store.repo_id), "export", e.to_string()),
+                    &Entity::new(eid, "export", e.to_string()),
                     &[format!("{name}/lib.py")],
                 )
                 .unwrap();
@@ -487,7 +499,7 @@ mod tests {
                 .unwrap();
             // unresolved modules surface as external_api, like the extractor
             let ext = Entity::new(
-                format!("repo://{}/external_api/{}", store.repo_id, module),
+                scc_core::entity_id(&store.repo_id, scc_core::kinds::EXTERNAL_API, module),
                 "external_api",
                 module.clone(),
             );
@@ -499,7 +511,7 @@ mod tests {
     // trace:exempt reason=internal-detail
     fn add_topic_side(root: &std::path::Path, topic: &str, publishes: bool, subscribes: bool) {
         let store = Store::open(&root.join(".scc").join("scc.db"), root).unwrap();
-        let tid = format!("repo://{}/topic/{topic}", store.repo_id);
+        let tid = scc_core::entity_id(&store.repo_id, scc_core::kinds::TOPIC, topic);
         let sym = Entity::new(
             format!("repo://{}/symbol/side.py/fn", store.repo_id),
             "symbol",
@@ -579,8 +591,15 @@ mod tests {
         let bare = dir.path().join("bare");
         std::fs::create_dir_all(&bare).unwrap();
         let err = System::open(&[bare.as_path()]).unwrap_err();
-        assert!(err.to_string().contains("not indexed"), "{err}");
-        assert!(!bare.join(".scc").exists(), "no side-effect database");
+        assert!(
+            matches!(err, StoreError::NotInitialized(_)),
+            "missing index must not read as corruption, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("has no index"), "{msg}");
+        assert!(msg.contains(&bare.join(".scc").join("scc.db").display().to_string()), "{msg}");
+        assert!(msg.contains("scc --root"), "{msg}");
+        assert!(!msg.contains("corrupt"), "{msg}");
     }
 
     #[test]

@@ -62,6 +62,16 @@ pub enum IndexError {
     Empty,
 }
 
+/// One indexed file that extracted no facts: path plus why (unreadable
+/// UTF-8, vanished mid-index, ...). Surfaced by `scc index`/`status`/`scan`
+/// so a nonzero `failed` count is always actionable.
+// trace:v1 id=impl.scc.index.failed-files work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-NX53P4B7
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailedFile {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct IndexReport {
     pub revision: String,
@@ -71,6 +81,12 @@ pub struct IndexReport {
     pub added: usize,
     pub removed: usize,
     pub failed: usize,
+    /// Every file counted in `failed`, with the reason extraction skipped
+    /// it (same order as the extract loop met them: scan order). Empty
+    /// when `failed == 0`. Persisted to `index_failures` store meta so
+    /// `scc status` can name them without a live re-read.
+    #[serde(default)]
+    pub failed_files: Vec<FailedFile>,
     /// True when the store was mutated (files indexed, purged, or
     /// deleted). False on a true no-op: the engine skips the derived
     /// recompile + revision snapshot (C1a fast path). A deletion sets
@@ -104,6 +120,7 @@ pub struct Indexer {
     pub rust: Box<dyn LanguageExtractor>,
     pub c: Box<dyn LanguageExtractor>,
     pub cpp: Box<dyn LanguageExtractor>,
+    plugin_extractors: Vec<scc_plugin_host::LoadedPlugin>,
 }
 
 /// One indexed file's extract payload carried through a phase: scan record,
@@ -149,6 +166,15 @@ fn merge_extracted_rows(ef: &mut ExtractedFile, out: &serde_json::Value) {
                 obj.insert("cli_flags".into(), serde_json::Value::Object(flags));
             }
         }
+        if let (Some(b), Some(x)) = (obj.get("store_keys"), out.get("store_keys")) {
+            if let (Some(b), Some(x)) = (b.as_object(), x.as_object()) {
+                let mut keys = b.clone();
+                for (k, v) in x {
+                    keys.insert(k.clone(), v.clone());
+                }
+                obj.insert("store_keys".into(), serde_json::Value::Object(keys));
+            }
+        }
         if let Ok(back) = serde_json::from_value::<ExtractedFile>(ef_json) {
             *ef = back;
         }
@@ -166,23 +192,15 @@ fn merge_extracted_rows(ef: &mut ExtractedFile, out: &serde_json::Value) {
 /// builtin-only (no file failure).
 // trace:v1 id=impl.scc-indexer-extractor.plugin-merge work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn merge_plugin_extraction(
-    root: &std::path::Path,
+    extractors: &[scc_plugin_host::LoadedPlugin],
     f: &ScannedFile,
     content: &str,
     ef: &mut ExtractedFile,
 ) {
-    let plugins = scc_plugin_host::discover(root);
-    let extractors: Vec<_> = plugins
-        .into_iter()
-        .filter(|p| {
-            p.manifest.extensions.iter().any(|e| e.extension_type == "extractor")
-                || p.manifest.operations.iter().any(|o| o == "extraction.extract")
-        })
-        .collect();
     if extractors.is_empty() {
         return;
     }
-    for plug in &extractors {
+    for plug in extractors {
         let input = serde_json::json!({
             "path": f.path, "language": f.language.as_str(), "content": content,
         });
@@ -219,9 +237,24 @@ impl Indexer {
             config.repository.id.as_deref(),
             remote.as_deref(),
         );
+        // Resolve active plugins once per index run through config.plugins.
+        let (active, _) = scc_plugin_host::active_plugins(
+            &store.root,
+            &config.plugins.enabled,
+            &config.plugins.config,
+            &config.plugins.grants,
+        );
+        let plugin_extractors = active
+            .into_iter()
+            .filter(|p| {
+                p.manifest.extensions.iter().any(|e| e.extension_type == "extractor")
+                    || p.manifest.operations.iter().any(|o| o == "extraction.extract")
+            })
+            .collect();
         Indexer {
             store,
             config,
+            plugin_extractors,
             go: Box::new(crate::go::GoExtractor::default()),
             python: Box::new(crate::python::PythonExtractor::default()),
             typescript: Box::new(crate::typescript::TypeScriptExtractor::default()),
@@ -242,76 +275,231 @@ impl Indexer {
     // trace:v1 id=impl.scc.indexer.emit-workspace-members work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     fn emit_workspace_members(&self, scanned: &[crate::scan::ScannedFile]) -> Result<(), IndexError> {
         let files: Vec<String> = scanned.iter().map(|f| f.path.clone()).collect();
+        self.emit_workspace_members_for_paths(&files)
+    }
+
+    /// Same as [`Self::emit_workspace_members`], keyed on the scanned path
+    /// inventory (the incremental refresh already holds paths, not files).
+    /// Reconciles against the previously persisted workspace graph so removed
+    /// members, members renamed across an unchanged root manifest, edited
+    /// dependencies, deleted manifests, and emptied workspaces leave no stale
+    /// entities, edges, or metadata behind.
+    fn emit_workspace_members_for_paths(&self, files: &[String]) -> Result<(), IndexError> {
         let repo_id = self.store.repo_id.clone();
-        for f in scanned {
-            if !f.path.ends_with("/package.json") && f.path != "package.json" {
-                continue;
+        let repo_entity = format!("repo://{repo_id}");
+        let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let mut manifests: std::collections::BTreeSet<String> = files
+            .iter()
+            .filter(|p| p.as_str() == "package.json" || p.ends_with("/package.json"))
+            .cloned()
+            .collect();
+        let meta_prefix = "workspace:";
+        for key in self.store.meta_keys_with_prefix(meta_prefix)? {
+            if let Some(m) = key.strip_prefix(meta_prefix) {
+                manifests.insert(m.to_string());
             }
-            // Only manifests that declare workspaces drive discovery.
-            let content = match std::fs::read_to_string(self.store.root.join(&f.path)) {
-                Ok(c) => c,
-                Err(_) => continue,
+        }
+        let contains_rel_id = |manifest: &str, member: &str| -> String {
+            write::rel_id(&[
+                "workspace",
+                manifest,
+                &repo_entity,
+                scc_core::predicates::CONTAINS,
+                member,
+            ])
+        };
+        let edge_rel_id = |manifest: &str, from: &str, to: &str| -> String {
+            write::rel_id(&["workspace", manifest, from, "depends_on", to])
+        };
+        for manifest_path in manifests {
+            let meta_key = format!("{meta_prefix}{manifest_path}");
+            let previous: Option<configs::WorkspaceGraph> = self
+                .store
+                .meta_get(&meta_key)?
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let current: Option<configs::WorkspaceGraph> = if file_set
+                .contains(manifest_path.as_str())
+            {
+                match std::fs::read_to_string(self.store.root.join(&manifest_path)) {
+                    Ok(content) if content.contains("\"workspaces\"") => {
+                        let graph = crate::configs::workspace_members(
+                            &manifest_path,
+                            &content,
+                            &repo_id,
+                            files,
+                            &|manifest: &str| {
+                                std::fs::read_to_string(self.store.root.join(manifest)).ok()
+                            },
+                        );
+                        if graph.members.is_empty() {
+                            None
+                        } else {
+                            Some(graph)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
-            if !content.contains("\"workspaces\"") {
-                continue;
+            let new_member_ids: HashSet<String> = current
+                .as_ref()
+                .map(|g| g.members.iter().map(|m| m.id.clone()).collect())
+                .unwrap_or_default();
+            let mut new_rel_ids: HashSet<String> = HashSet::new();
+            if let Some(g) = &current {
+                for m in &g.members {
+                    new_rel_ids.insert(contains_rel_id(&manifest_path, &m.id));
+                }
+                for e in &g.edges {
+                    new_rel_ids.insert(edge_rel_id(&manifest_path, &e.from, &e.to));
+                }
             }
-            let graph = crate::configs::workspace_members(
-                &f.path,
-                &content,
-                &repo_id,
-                &files,
-                &|manifest: &str| {
-                    std::fs::read_to_string(self.store.root.join(manifest)).ok()
-                },
-            );
-            if graph.members.is_empty() {
-                continue;
+            if let Some(old) = &previous {
+                for m in &old.members {
+                    if !new_member_ids.contains(&m.id) {
+                        let owned_here = self
+                            .store
+                            .entity_sources(&m.id)
+                            .map(|s| s.iter().any(|p| p == &manifest_path))
+                            .unwrap_or(false);
+                        if owned_here {
+                            self.store.delete_entity(&m.id)?;
+                        }
+                    }
+                    let stale_ids = [
+                        contains_rel_id(&manifest_path, &m.id),
+                        write::rel_id(&[
+                            &repo_entity,
+                            scc_core::predicates::CONTAINS,
+                            &m.id,
+                        ]),
+                    ];
+                    for rid in stale_ids {
+                        if !new_rel_ids.contains(&rid) {
+                            self.store.delete_relationship(&rid)?;
+                        }
+                    }
+                }
+                for e in &old.edges {
+                    let stale_ids = [
+                        edge_rel_id(&manifest_path, &e.from, &e.to),
+                        write::rel_id(&[&e.from, "depends_on", &e.to]),
+                    ];
+                    for rid in stale_ids {
+                        if !new_rel_ids.contains(&rid) {
+                            self.store.delete_relationship(&rid)?;
+                        }
+                    }
+                }
             }
-            // Persist the graph for doctor/startup workspace reporting.
-            let _ = self.store.meta_set(
-                &format!("workspace:{}", f.path),
-                &serde_json::to_string(&graph).unwrap_or_else(|_| "{}".into()),
-            );
-            let repo_entity = format!("repo://{repo_id}");
-            for m in &graph.members {
-                let mut e = scc_core::Entity::new(m.id.clone(), scc_core::kinds::PACKAGE, m.name.clone());
-                e.attr("path", serde_json::json!(m.root));
-                e.attr("manifest", serde_json::json!(m.manifest));
-                e.attr("ecosystem", serde_json::json!(m.ecosystem));
-                self.store
-                    .insert_entity(&e, std::slice::from_ref(&f.path))
-                    .map_err(IndexError::Store)?;
-                let rel = scc_core::Relationship::new(
-                    scc_core::relationship_id(0),
-                    repo_entity.clone(),
-                    scc_core::predicates::CONTAINS,
-                    m.id.clone(),
-                    scc_core::Provenance::Extracted,
-                );
-                self.store
-                    .insert_relationship(&rel, &f.path)
-                    .map_err(IndexError::Store)?;
-            }
-            for edge in &graph.edges {
-                let rel = scc_core::Relationship::new(
-                    scc_core::relationship_id(0),
-                    edge.from.clone(),
-                    "depends_on",
-                    edge.to.clone(),
-                    scc_core::Provenance::Extracted,
-                );
-                self.store
-                    .insert_relationship(&rel, &f.path)
-                    .map_err(IndexError::Store)?;
+            if let Some(graph) = current {
+                // Persist the graph for doctor/startup workspace reporting.
+                self.store.meta_set(
+                    &meta_key,
+                    &serde_json::to_string(&graph).unwrap_or_else(|_| "{}".into()),
+                )?;
+                for m in &graph.members {
+                    let mut e = scc_core::Entity::new(
+                        m.id.clone(),
+                        scc_core::kinds::PACKAGE,
+                        m.name.clone(),
+                    );
+                    e.attr("path", serde_json::json!(m.root));
+                    e.attr("manifest", serde_json::json!(m.manifest));
+                    e.attr("ecosystem", serde_json::json!(m.ecosystem));
+                    self.store
+                        .insert_entity(&e, std::slice::from_ref(&manifest_path))?;
+                    let rel = scc_core::Relationship::new(
+                        contains_rel_id(&manifest_path, &m.id),
+                        repo_entity.clone(),
+                        scc_core::predicates::CONTAINS,
+                        m.id.clone(),
+                        scc_core::Provenance::Extracted,
+                    );
+                    self.store
+                        .insert_relationship(&rel, &manifest_path)?;
+                }
+                for edge in &graph.edges {
+                    let rel = scc_core::Relationship::new(
+                        edge_rel_id(&manifest_path, &edge.from, &edge.to),
+                        edge.from.clone(),
+                        "depends_on",
+                        edge.to.clone(),
+                        scc_core::Provenance::Extracted,
+                    );
+                    self.store
+                        .insert_relationship(&rel, &manifest_path)?;
+                }
+            } else if self.store.meta_get(&meta_key)?.is_some() {
+                self.store.meta_delete(&meta_key)?;
             }
         }
         Ok(())
+    }
+
+    /// Extract and write one config/infra/README/intent file, including
+    /// infra relationships and package entrypoint entities. Shared by full
+    /// and incremental paths so they cannot drift; returns the parsed
+    /// intent document for `.scc/intent.yaml`.
+    // trace:exempt reason=internal-detail
+    fn write_config_file(
+        &self,
+        path: &str,
+        content: &str,
+        revision: &str,
+    ) -> Result<(Option<configs::Intent>, bool), IndexError> {
+        let mut out = configs::extract_config_file(path, content, &self.store.repo_id);
+        let infra = crate::infra::extract_infra_file(path, content, &self.store.repo_id);
+        out.entities.extend(infra.entities);
+        out.relationships.extend(infra.relationships);
+        let intent = out.intent;
+        let intent_parse_ok = out.intent_parse_ok;
+        if let Some(purpose) = out.readme_purpose {
+            self.store.meta_set("purpose", &purpose)?;
+        }
+        let _writer = write::Writer::new(&self.store, &self.store.repo_id, revision);
+        let source = path.to_string();
+        for e in out.entities {
+            self.store.insert_entity(&e, std::slice::from_ref(&source))?;
+        }
+        for (rel, src) in out.relationships {
+            self.store.insert_relationship(&rel, &src)?;
+        }
+        for ep in out.entrypoints {
+            let mut se = scc_core::Entity::new(
+                scc_core::entity_id(
+                    &self.store.repo_id,
+                    kinds::SYMBOL,
+                    &format!("{path}/{}", ep.symbol),
+                ),
+                kinds::SYMBOL,
+                ep.symbol.clone(),
+            );
+            se.attr("entrypoints", serde_json::json!([ep.kind]));
+            se.attr("file", serde_json::json!(path));
+            self.store.insert_entity(&se, std::slice::from_ref(&source))?;
+        }
+        Ok((intent, intent_parse_ok))
     }
 
     pub fn config(&self) -> &Config {
         &self.config
     }
     pub fn index(&self) -> Result<IndexReport, IndexError> {
+        // Binding-keyed store identities changed the extracted entity shape;
+        // force one re-extraction of unchanged code files on upgraded DBs so
+        // old label-keyed stores do not survive beside the new identities.
+        const STORE_BINDING_IDENTITY_VERSION: &str = "2";
+        let force_store_reextract = self
+            .store
+            .meta_get("store_binding_identity_version")?
+            .as_deref()
+            != Some(STORE_BINDING_IDENTITY_VERSION);
+        // Upgrade pre-fix caller->configuration rows (including unchanged
+        // files skipped by the incremental writer) before scanning.
+        configrefs::migrate_legacy_configured_by(&self.store)
+            .map_err(IndexError::ConfigRefs)?;
         let (scanned, scan_stats) = scan::scan_repo_with_stats(&self.store.root, &self.config.index)?;
         self.store.meta_set(
             "scan_stats",
@@ -337,6 +525,16 @@ impl Indexer {
         for p in existing.keys() {
             if !scanned.iter().any(|f| &f.path == p) {
                 removed.push(p.clone());
+            }
+        }
+        if force_store_reextract {
+            for f in &scanned {
+                if extracts_code_id(f.language.as_str())
+                    && existing.contains_key(&f.path)
+                    && !changed.iter().any(|c| c.path == f.path)
+                {
+                    changed.push(f.clone());
+                }
             }
         }
 
@@ -388,12 +586,19 @@ impl Indexer {
         for p in &removed {
             self.store.purge_path(p)?;
             self.store.delete_file(p)?;
-            report.removed += 1;
         }
 
         // changed + added keep scan order (shared-entity last-write is
         // order-sensitive). Hash-unchanged importers/callers append after.
+        // Stored-bad rows (inventoried as unreadable, facts never
+        // extracted) re-enter the extract loop every index: without this
+        // seed a file that becomes valid UTF-8 again would never be
+        // re-extracted (hash-unchanged means neither `changed` nor
+        // `added`). Reading it now also heals a stale failed entry when
+        // the bytes decode again — the loop simply succeeds.
         let removed_set: HashSet<&str> = removed.iter().map(|s| s.as_str()).collect();
+        let failed_known: std::collections::HashSet<String> =
+            load_index_failures(&self.store).into_iter().map(|f| f.path).collect();
         let mut to_process: Vec<ScannedFile> = changed;
         to_process.append(&mut added);
         let mut seen: HashSet<String> = to_process.iter().map(|f| f.path.clone()).collect();
@@ -403,6 +608,14 @@ impl Indexer {
             }
             if let Some(f) = scanned_by_path.get(p) {
                 seen.insert(p.clone());
+                to_process.push(f.clone());
+            }
+        }
+        for f in &scanned {
+            if failed_known.contains(&f.path)
+                && !removed_set.contains(f.path.as_str())
+                && seen.insert(f.path.clone())
+            {
                 to_process.push(f.clone());
             }
         }
@@ -430,23 +643,48 @@ impl Indexer {
         for f in &to_process {
             let path = &f.path;
             let full = self.store.root.join(path);
-            let Ok(content) = std::fs::read_to_string(&full) else {
-                // Unreadable as UTF-8 (or vanished mid-index): record the
-                // inventory row with the scan hash so freshness scan-diff
-                // stays closed (scan set == inventory set). No facts are
-                // extracted; the skip is counted, never silent.
-                report.failed += 1;
-                self.store.upsert_file(
-                    path,
-                    &f.hash,
-                    f.language.as_str(),
-                    f.kind.as_str(),
-                    f.size,
-                )?;
-                continue;
+            let content = match std::fs::read(&full) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        report.failed += 1;
+                        report.failed_files.push(FailedFile {
+                            path: path.clone(),
+                            reason: "unreadable as UTF-8".into(),
+                        });
+                        self.store.upsert_file(
+                            path,
+                            &f.hash,
+                            f.language.as_str(),
+                            f.kind.as_str(),
+                            f.size,
+                        )?;
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    // Vanished mid-index (or a transient read error):
+                    // record the inventory row with the scan hash so
+                    // freshness scan-diff stays closed (scan set ==
+                    // inventory set). No facts are extracted; the skip is
+                    // counted and named, never silent.
+                    report.failed += 1;
+                    report.failed_files.push(FailedFile {
+                        path: path.clone(),
+                        reason: "vanished mid-index (read error)".into(),
+                    });
+                    self.store.upsert_file(
+                        path,
+                        &f.hash,
+                        f.language.as_str(),
+                        f.kind.as_str(),
+                        f.size,
+                    )?;
+                    continue;
+                }
             };
             let mut ef = self.extract(f, &content);
-            merge_plugin_extraction(&self.store.root, f, &content, &mut ef);
+            merge_plugin_extraction(&self.plugin_extractors, f, &content, &mut ef);
             let cfg_hits = configrefs::scan_config_refs(&content, f.language.as_str());
             let fail_hits = failures::scan_failures(&content, f.language.as_str());
             index.add_file(path, &ef.symbols);
@@ -464,7 +702,6 @@ impl Indexer {
         for path in extracted.keys() {
             self.store.purge_path(path)?;
         }
-        let mut intent: Option<configs::Intent> = None;
         // Quality map: loaded once, patched per file, saved once below.
         // One commit for the whole write phase: the outer batch makes the
         // per-file batch_write calls below savepoint-nested (one fsync
@@ -525,7 +762,9 @@ impl Indexer {
         self.relink_tests_for(&changed_list, &git_info.revision)?;
 
         // ---- config extraction (env, compose, package.json, intent, readme) ----
-        for (path, (f, ef, content, _cfg, _fail)) in &extracted {
+        let mut intent: Option<configs::Intent> = None;
+        let mut intent_parsed_ok = false;
+        for (path, (f, _ef, content, _cfg, _fail)) in &extracted {
             let lang = f.language;
             if matches!(
                 lang,
@@ -538,38 +777,12 @@ impl Indexer {
                 || path == ".scc/intent.yaml"
                 || is_readme(path)
             {
-                let mut out = configs::extract_config_file(path, content, &self.store.repo_id);
-                let infra = crate::infra::extract_infra_file(path, content, &self.store.repo_id);
-                out.entities.extend(infra.entities);
-                if let Some(i) = out.intent {
-                    intent = Some(i);
+                let (parsed, parsed_ok) =
+                    self.write_config_file(path, content, &git_info.revision)?;
+                if path == ".scc/intent.yaml" {
+                    intent = parsed;
+                    intent_parsed_ok = parsed_ok;
                 }
-                if let Some(purpose) = out.readme_purpose {
-                    self.store.meta_set("purpose", &purpose)?;
-                }
-                let _writer =
-                    write::Writer::new(&self.store, &self.store.repo_id, &git_info.revision);
-                for e in out.entities {
-                    self.store.insert_entity(&e, std::slice::from_ref(path))?;
-                }
-                for (rel, src) in out.relationships {
-                    self.store.insert_relationship(&rel, &src)?;
-                }
-                for ep in out.entrypoints {
-                    let mut se = scc_core::Entity::new(
-                        scc_core::entity_id(
-                            &self.store.repo_id,
-                            kinds::SYMBOL,
-                            &format!("{path}/{}", ep.symbol),
-                        ),
-                        kinds::SYMBOL,
-                        ep.symbol.clone(),
-                    );
-                    se.attr("entrypoints", serde_json::json!([ep.kind]));
-                    se.attr("file", serde_json::json!(path));
-                    self.store.insert_entity(&se, std::slice::from_ref(path))?;
-                }
-                let _ = ef;
             }
         }
 
@@ -579,17 +792,20 @@ impl Indexer {
         // semantic children (repo CONTAINS package).
         self.emit_workspace_members(&scanned)?;
 
-        // intent claims
-        match intent {
-            Some(i) => {
-                let claims = configs::intent_claims(&i, &self.store.repo_id);
-                self.store.replace_intent_claims(&claims)?;
-            }
-            None => {
-                if !self.store.intent_claims()?.is_empty() {
-                    self.store.replace_intent_claims(&[])?;
+        // intent claims: replace only when intent.yaml parsed successfully
+        // or was removed; an unrelated index or a malformed edit must not
+        // wipe persisted claims.
+        let intent_removed = removed.iter().any(|p| p == ".scc/intent.yaml");
+        if intent_parsed_ok || intent_removed {
+            let claims = if intent_parsed_ok {
+                match &intent {
+                    Some(i) => configs::intent_claims(i, &self.store.repo_id),
+                    None => Vec::new(),
                 }
-            }
+            } else {
+                Vec::new()
+            };
+            self.store.replace_intent_claims(&claims)?;
         }
 
         // No-change gate (profiler receipt 2026-09-21: mentions + bridges
@@ -607,6 +823,8 @@ impl Indexer {
         }
 
         self.store.finish_snapshot(snapshot_id, report.indexed)?;
+        self.store
+            .meta_set("store_binding_identity_version", STORE_BINDING_IDENTITY_VERSION)?;
         self.store.cache_clear()?;
         // Revision recording happens in the caller AFTER recompile: the
         // revision must include derived facts (components, boundaries,
@@ -618,6 +836,9 @@ impl Indexer {
         }
         report.mutated = report.changed > 0 || report.removed > 0;
         report.duration_ms = started.elapsed().as_millis() as u64;
+        debug_assert_eq!(report.failed, report.failed_files.len());
+        persist_index_failures(&self.store, &report.failed_files)?;
+        reconcile_scan_stats(&self.store, &mut report.scan_stats, report.failed)?;
         Ok(report)
     }
 
@@ -713,6 +934,10 @@ impl Indexer {
     /// Refresh specific paths (watch events / post-edit). Unknown paths are
     /// ignored. Returns the number of files re-indexed.
     pub fn refresh_paths(&self, paths: &[String]) -> Result<IndexReport, IndexError> {
+        // Migrate legacy configured_by rows even when the refresh is a no-op:
+        // unchanged files never reach apply_config_refs.
+        configrefs::migrate_legacy_configured_by(&self.store)
+            .map_err(IndexError::ConfigRefs)?;
         let (scanned_vec, scan_stats) =
             scan::scan_repo_with_stats(&self.store.root, &self.config.index)?;
         self.store.meta_set(
@@ -743,7 +968,10 @@ impl Indexer {
         for p in paths {
             let p = p.trim_start_matches("./");
             let p = p.trim_start_matches('/');
-            if p.is_empty() || p.starts_with(".scc/") || p == ".scc" {
+            if p.is_empty()
+                || p == ".scc"
+                || (p.starts_with(".scc/") && p != ".scc/intent.yaml")
+            {
                 continue;
             }
             match scanned.get(p) {
@@ -784,22 +1012,34 @@ impl Indexer {
             let mut probe: Vec<String> = changed_paths.to_vec();
             probe.extend(deleted_paths.iter().cloned());
             for f in &probe {
+                let file_id = scc_core::entity_id(&self.store.repo_id, kinds::FILE, f);
                 for (subj, objs) in &comp_files {
                     if !subj.contains("/component/") {
                         continue;
                     }
-                    if objs.iter().any(|o| o == f || o.ends_with(&format!("/{f}"))) {
+                    if objs.iter().any(|o| o == f || o == &file_id) {
                         owners.insert(subj.clone());
                     }
                 }
             }
         }
         let deleted_cascade = self.with_dependents(&deleted_paths)?;
+        let workspace_dirty = self.store.meta_get("workspace_dirty")?.is_some();
+        let has_source_work = !changed_paths.is_empty() || !deleted_paths.is_empty();
+        if has_source_work {
+            // Persist the retry marker before mutating file hashes: if
+            // workspace reconciliation fails, the next no-op refresh still
+            // re-runs it instead of accepting an incomplete workspace graph.
+            self.store.meta_set("workspace_dirty", "1")?;
+        }
         let mut quality_map = load_quality_files(&self.store);
         for p in &deleted_paths {
             self.store.purge_path(p)?;
             self.store.delete_file(p)?;
             drop_file_quality(&mut quality_map, p);
+        }
+        if deleted_paths.iter().any(|p| p == ".scc/intent.yaml") {
+            self.store.replace_intent_claims(&[])?;
         }
         save_quality_files(&self.store, &quality_map)?;
         for d in deleted_cascade {
@@ -808,15 +1048,49 @@ impl Indexer {
             }
         }
         if changed_paths.is_empty() && deleted_paths.is_empty() {
+            let mut ws_mutated = false;
+            if workspace_dirty {
+                // Retry of a prior refresh whose workspace emission failed.
+                let mut all_paths: Vec<String> = scanned.keys().cloned().collect();
+                all_paths.sort();
+                self.emit_workspace_members_for_paths(&all_paths)?;
+                self.store.meta_delete("workspace_dirty")?;
+                ws_mutated = true;
+            }
             self.store.finish_snapshot(snapshot_id, 0)?;
-            return Ok(IndexReport {
+            // No-op watch tick: carry the snapshot forward so `failed`
+            // stays stable between real refreshes, pruning entries that
+            // vanished from the scan (deleted/ignored/unsupported) so a
+            // deleted bad.py stops being reported after a re-index.
+            let carried: Vec<FailedFile> = load_index_failures(&self.store)
+                .into_iter()
+                .filter(|f| scanned.contains_key(&f.path))
+                .collect();
+            persist_index_failures(&self.store, &carried)?;
+            let mut report = IndexReport {
                 revision: git_info.revision,
-                mutated: false,
+                mutated: ws_mutated,
+                scan_stats,
                 ..Default::default()
-            });
+            };
+            if ws_mutated {
+                report.affected_files = scanned
+                    .keys()
+                    .filter(|p| p.as_str() == "package.json" || p.ends_with("/package.json"))
+                    .cloned()
+                    .collect();
+            }
+            report.failed = carried.len();
+            report.failed_files = carried;
+            reconcile_scan_stats(&self.store, &mut report.scan_stats, report.failed)?;
+            return Ok(report);
         }
 
         let mut report = self.index_paths(&changed_paths, &scanned, &git_info.revision)?;
+        let mut all_paths: Vec<String> = scanned.keys().cloned().collect();
+        all_paths.sort();
+        self.emit_workspace_members_for_paths(&all_paths)?;
+        self.store.meta_delete("workspace_dirty")?;
         self.store.finish_snapshot(snapshot_id, report.indexed)?;
         self.store.cache_clear()?;
         // Revision recording happens in the caller AFTER recompile: the
@@ -835,6 +1109,10 @@ impl Indexer {
         report.affected_components = owners.into_iter().collect();
         report.duration_ms = started.elapsed().as_millis() as u64;
         report.scan_stats = scan_stats;
+        // A merged-in older failure still extracts nothing: keep it out of
+        // the scan `indexed` bucket exactly like the cold path does, so
+        // `scan_stats` agrees with `index_failures` after a refresh.
+        reconcile_scan_stats(&self.store, &mut report.scan_stats, report.failed)?;
         Ok(report)
     }
 
@@ -874,25 +1152,50 @@ impl Indexer {
         for p in &paths {
             let Some(f) = scanned.get(p) else { continue };
             let full = self.store.root.join(p);
-            let Ok(content) = std::fs::read_to_string(&full) else {
-                report.failed += 1;
-                self.store.upsert_file(
-                    p,
-                    &f.hash,
-                    f.language.as_str(),
-                    f.kind.as_str(),
-                    f.size,
-                )?;
-                continue;
+            let content = match std::fs::read(&full) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        report.failed += 1;
+                        report.failed_files.push(FailedFile {
+                            path: p.clone(),
+                            reason: "unreadable as UTF-8".into(),
+                        });
+                        self.store.upsert_file(
+                            p,
+                            &f.hash,
+                            f.language.as_str(),
+                            f.kind.as_str(),
+                            f.size,
+                        )?;
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    report.failed += 1;
+                    report.failed_files.push(FailedFile {
+                        path: p.clone(),
+                        reason: "vanished mid-index (read error)".into(),
+                    });
+                    self.store.upsert_file(
+                        p,
+                        &f.hash,
+                        f.language.as_str(),
+                        f.kind.as_str(),
+                        f.size,
+                    )?;
+                    continue;
+                }
             };
             self.store.purge_path(p)?;
             let mut ef = self.extract(f, &content);
-            merge_plugin_extraction(&self.store.root, f, &content, &mut ef);
+            merge_plugin_extraction(&self.plugin_extractors, f, &content, &mut ef);
             let cfg_hits = configrefs::scan_config_refs(&content, f.language.as_str());
             let fail_hits = failures::scan_failures(&content, f.language.as_str());
             index.add_file(p, &ef.symbols);
             index.set_type_binds(p, &ef.type_binds);
             index.set_fn_binds(p, &ef.fn_binds);
+            index.set_class_bases(p, &ef.class_bases);
             extracted.insert(p.clone(), (f.clone(), ef, content, cfg_hits, fail_hits));
         }
 
@@ -948,37 +1251,22 @@ impl Indexer {
 
         // config extraction for changed config files
         let mut intent: Option<configs::Intent> = None;
+        let mut intent_parsed_ok = false;
         for (path, (f, _ef, content, _cfg, _fail)) in &extracted {
             if f.language.is_config_extract() || path == ".scc/intent.yaml" || is_readme(path) {
-                let mut out = configs::extract_config_file(path, content, &self.store.repo_id);
-                let infra = crate::infra::extract_infra_file(path, content, &self.store.repo_id);
-                out.entities.extend(infra.entities);
-                out.relationships.extend(infra.relationships);
-                if let Some(i) = out.intent {
-                    intent = Some(i);
-                }
-                if let Some(purpose) = out.readme_purpose {
-                    self.store.meta_set("purpose", &purpose)?;
-                }
-                let _writer = write::Writer::new(&self.store, &self.store.repo_id, revision);
-                for e in out.entities {
-                    self.store.insert_entity(&e, std::slice::from_ref(path))?;
-                }
-                for (rel, src) in out.relationships {
-                    self.store.insert_relationship(&rel, &src)?;
+                let (parsed, parsed_ok) = self.write_config_file(path, content, revision)?;
+                if path == ".scc/intent.yaml" {
+                    intent = parsed;
+                    intent_parsed_ok = parsed_ok;
                 }
             }
         }
-        match intent {
-            Some(i) => {
-                let claims = configs::intent_claims(&i, &self.store.repo_id);
-                self.store.replace_intent_claims(&claims)?;
-            }
-            None => {
-                if !self.store.intent_claims()?.is_empty() {
-                    self.store.replace_intent_claims(&[])?;
-                }
-            }
+        if intent_parsed_ok {
+            let claims = match &intent {
+                Some(i) => configs::intent_claims(i, &self.store.repo_id),
+                None => Vec::new(),
+            };
+            self.store.replace_intent_claims(&claims)?;
         }
         // tested_by edges derived from changed files must be relinked
         self.relink_tests_for(&paths, revision)?;
@@ -986,6 +1274,15 @@ impl Indexer {
         bridges::link_rpc_bridges(&self.store)?;
         report.analysis_quality = persist_analysis_quality(&self.store)?;
         persist_bm25_corpus(&self.store)?;
+        // Refresh sees only its changed paths: merge into the persisted
+        // snapshot (drop healed + vanished entries, keep older ones) so a
+        // watch-triggered refresh never wipes failures it didn't re-read.
+        // `failed` is the snapshot size, matching `failed_files.len()`.
+        let healed: std::collections::BTreeSet<String> = extracted.keys().cloned().collect();
+        let merged = merge_index_failures(&self.store, scanned, &healed, &report.failed_files)?;
+        report.failed = merged.len();
+        report.failed_files = merged;
+        debug_assert_eq!(report.failed, report.failed_files.len());
         Ok(report)
     }
 
@@ -1152,6 +1449,74 @@ fn record_file_quality(
 // trace:v1 id=impl.crates-scc-indexer-src-lib.drop-file-quality work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn drop_file_quality(map: &mut BTreeMap<String, scc_core::AnalysisQuality>, path: &str) {
     map.remove(path);
+}
+
+/// Store-meta key carrying the failed-file list for `scc status` (paths +
+/// reasons, index-time snapshot). Cleared on every index, even when empty.
+const META_INDEX_FAILURES: &str = "index_failures";
+
+// trace:v1 id=impl.scc.index.persist-failures work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-NX53P4B7
+fn persist_index_failures(store: &Store, failed: &[FailedFile]) -> Result<(), IndexError> {
+    let json = serde_json::to_string(failed).unwrap_or_else(|_| "[]".to_string());
+    store.meta_set(META_INDEX_FAILURES, &json)?;
+    Ok(())
+}
+
+/// Read back the persisted failed-file list (index-time snapshot; the
+/// working tree may have changed since).
+pub fn load_index_failures(store: &Store) -> Vec<FailedFile> {
+    store
+        .meta_get(META_INDEX_FAILURES)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Failed files extracted no facts, but the scan counted them as `indexed`
+/// (scan reads bytes; extraction needs UTF-8 text). Move them into their
+/// own `failed` bucket so `discovered == indexed + failed + ignored +
+/// unsupported + oversized + unreadable` holds on the printed line.
+fn reconcile_scan_stats(
+    store: &Store,
+    stats: &mut scan::ScanStats,
+    failed: usize,
+) -> Result<(), IndexError> {
+    let failed = failed as u64;
+    let moved = failed.min(stats.indexed);
+    stats.indexed -= moved;
+    // The store itself is the reader of last resort: this keeps the
+    // meta row and the report's struct in agreement whichever outlives
+    // which process crash window.
+    store.meta_set(
+        "scan_stats",
+        &serde_json::to_string(&*stats).unwrap_or_else(|_| "{}".into()),
+    )?;
+    Ok(())
+}
+
+/// Merge this refresh's failures into the persisted snapshot: drop entries
+/// that healed (successfully re-extracted now) or vanished from the scan
+/// (deleted/ignored/unsupported), keep older untouched entries (this
+/// refresh never re-read them). Deterministic order: kept entries in prior
+/// order, new failures appended in this refresh's order.
+fn merge_index_failures(
+    store: &Store,
+    scanned: &std::collections::HashMap<String, ScannedFile>,
+    healed: &std::collections::BTreeSet<String>,
+    fresh: &[FailedFile],
+) -> Result<Vec<FailedFile>, IndexError> {
+    let fresh_paths: std::collections::BTreeSet<&str> =
+        fresh.iter().map(|f| f.path.as_str()).collect();
+    let mut merged: Vec<FailedFile> = load_index_failures(store)
+        .into_iter()
+        .filter(|f| {
+            !healed.contains(&f.path) && !fresh_paths.contains(f.path.as_str()) && scanned.contains_key(&f.path)
+        })
+        .collect();
+    merged.extend(fresh.iter().cloned());
+    persist_index_failures(store, &merged)?;
+    Ok(merged)
 }
 
 fn apply_doc_mentions(store: &Store) -> Result<(), IndexError> {
@@ -1379,6 +1744,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unchanged_files_get_canonical_config_edges_after_legacy_migration() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.py"),
+            "import os\n\ndef main():\n    return os.getenv(\"API_KEY\")\n",
+        )
+        .unwrap();
+        let (idx, _t) = indexer_for(root);
+        idx.index().unwrap();
+
+        let configured = |store: &Store| -> Vec<scc_core::Relationship> {
+            store
+                .all_relationships()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.predicate == scc_core::predicates::CONFIGURED_BY)
+                .collect()
+        };
+        let canonical = configured(&idx.store);
+        assert_eq!(canonical.len(), 1);
+        let canonical_rel = canonical[0].clone();
+        assert_eq!(
+            idx.store
+                .get_entity(&canonical_rel.subject)
+                .unwrap()
+                .unwrap()
+                .kind,
+            scc_core::kinds::CONFIGURATION
+        );
+
+        let write_legacy = || {
+            idx.store
+                .delete_relationship(&canonical_rel.id)
+                .unwrap();
+            let legacy = scc_core::Relationship::new(
+                "rel:legacy-configured-by",
+                canonical_rel.object.clone(),
+                scc_core::predicates::CONFIGURED_BY,
+                canonical_rel.subject.clone(),
+                scc_core::Provenance::Extracted,
+            )
+            .with_evidence(canonical_rel.evidence.clone());
+            idx.store.insert_relationship(&legacy, "src/app.py").unwrap();
+        };
+
+        // No-op watch refresh: file is unchanged, so only the migration can
+        // repair the legacy row.
+        write_legacy();
+        assert!(configured(&idx.store).iter().all(|r| r.id != canonical_rel.id));
+        idx.refresh_paths(&[]).unwrap();
+        let after_refresh = configured(&idx.store);
+        assert_eq!(after_refresh.len(), 1, "legacy row must be replaced");
+        assert_eq!(after_refresh[0].id, canonical_rel.id);
+        assert_eq!(after_refresh[0].subject, canonical_rel.subject);
+        assert_eq!(after_refresh[0].object, canonical_rel.object);
+
+        // Full index with zero content changes must also migrate.
+        write_legacy();
+        idx.index().unwrap();
+        let after_index = configured(&idx.store);
+        assert_eq!(after_index.len(), 1);
+        assert_eq!(after_index[0].id, canonical_rel.id);
+        assert_eq!(after_index[0].subject, canonical_rel.subject);
     }
 
     #[test]

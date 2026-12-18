@@ -1,10 +1,25 @@
 # Changelog
 
+## [0.2.12] — 2026-10-28
+
+Release-only: ships the injective component-ID fix (#19: commits 8f13177,
+1301031, a5c381c) that postdates the `v0.2.11` tag. Cold `scc index` on
+ordinary repositories failed with `UNIQUE constraint failed:
+components.id`; every `install.sh` / `scc update` install resolved to the
+broken v0.2.11 binary. No new behavior beyond what is already on `main`.
+
 ## [Unreleased]
 
 Benchmark-recovery items from #21. Availability, retrieval placement, and
 noise-model fixes — no new features.
 
+- **`scc diagram` is a component graph by default.** The default output
+  drops per-symbol flow subgraphs (opt back in with `--flows` /
+  `export.diagram {"flows":true}`), edges collapse per
+  (from, to, predicate) and carry the composite's `depends_on` call count
+  (`depends_on x12`) instead of one unweighted line per duplicate, the
+  per-source cap keeps the strongest edges, and the SVG lays boxes out in
+  dependency layers with arrowed edges instead of a 4-column strip.
 - **Component clustering scaling.** The greedy merge (`scc-graph`) no longer
   recomputes each cluster pair's linkage from the full `n x n` region matrix
   on every iteration (O(n^5)); each cluster pair keeps its `(max, sum, count)`
@@ -27,6 +42,57 @@ noise-model fixes — no new features.
   meaningful paragraph only, and caps at 500 chars.
 - **Python public API.** Module-level `test_*` functions are no longer
   emitted as `PublicExport` (they are already `TEST` entities).
+- **`scc rpc` request envelope documented.** `docs/API_AND_INTEGRATIONS.md`
+  §4 now documents the `{"id", "operation", "input"}` newline-delimited
+  framing (not JSON-RPC 2.0), and a request without `"operation"` reports
+  `request has no "operation" key (got keys: ...)` instead of
+  `unknown operation ''`.
+- **Impact `--diff` fails on unresolvable refs.** `scc impact --diff <ref>`
+  no longer reports `RISK LOW` with exit 0 when the ref does not exist.
+  `git diff` failures (bad ref, shallow checkout with no `HEAD~N`, missing
+  `origin/main`) now exit non-zero with `unknown revision '<ref>'` on
+  stderr, in both text and `--json` modes.
+- **Injective entity ids (#26).** `entity_id` appends a 6-hex digest of the
+  raw key to the readable slug (the #19 `component_id` approach), so
+  `data_utils.py` vs `data-utils.py`, `foo_bar` vs `FOO_BAR`, `ParseUrl`
+  vs `parseurl`, and distinct non-ASCII names get distinct FILE/FIELD/EXPORT
+  ids instead of colliding (second file's symbols attached to the first
+  file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
+  recall scoring strips the digest back to the slug.
+- **Binding-keyed store entities (#28).** `DATA_STORE` entities are keyed
+  by what the receiver binds to — constructor/import plus module/scope/slot,
+  or an opaque hash of the connection target / env reference — rather than
+  the variable name. Renamed receivers (`api = httpx.Client()`,
+  `handle = sqlite3.connect(...)`), aliases, injected/typed params, factory
+  arguments, captured locals, and forward definitions are detected;
+  matching connection targets still share one store across files, while
+  service-local clients, same-scope receivers, and SQLite `:memory:`
+  databases stay distinct. Credential-bearing connection strings are hashed
+  and never persisted raw. Shared entities merge sources/provenance/labels
+  and survive single-path purges, topic ids include the store binding, Go/
+  Java/Rust/TS receiver fields share a stable key across methods, and
+  upgrading an existing index forces one re-extraction so old label-keyed
+  stores do not survive. The call-site variable stays the entity label;
+  legacy/plugin extractors fall back to path + enclosing scope + label.
+- **Crash and memory hardening (#63).** SCIP ranges parse line/character
+  intervals instead of subtracting line from column; diagram/map/pack labels
+  truncate at UTF-8 character boundaries; single-file declared component
+  paths no longer slice out of bounds; scan checks file metadata size before
+  reading; LSP/Context7 cap `Content-Length` bodies; TraceLayer parses
+  escaped multibyte chars; and clustering stores sparse active-pair weights
+  instead of five dense `n x n` matrices.
+- **Impact closure, config authority, boundaries, and flow CFG (#64).**
+  `impact_context` now feeds the transitive importer/caller closure into
+  affected components, flows, contracts, invariants, tests, and risk; fails
+  closed on unknown symbol-only queries; includes deleted files in
+  `--diff`; and stops over-matching sibling files in the import-row
+  supplement. Config references emit canonical `configuration ->
+  caller` `configured_by` edges so state authority sees env reads. Native
+  `EXTRACTED` component dependencies produce trust-boundary crossings and
+  `RecompileReport.boundaries` counts crossings. FlowGraph matches
+  `self`/`this`/qualified callees to CFG branch/async evidence in
+  deterministic order, entrypoint store/retry access reaches flows, and
+  branch FlowGraph edges project the `branches` attribute workflows use.
 - **`init`/`index` leave the worktree clean.** The `.scc/` ignore rules
   (`.scc/*` plus the `!` re-includes) now go to the untracked
   `<git-dir>/info/exclude` — the shared git dir for linked worktrees —

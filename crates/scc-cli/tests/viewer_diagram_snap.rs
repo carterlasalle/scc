@@ -15,10 +15,43 @@ fn diagram_mermaid_is_deterministic_and_names_components() {
     assert_eq!(once, twice, "same index must render byte-identical mermaid");
     assert!(once.starts_with("flowchart LR"), "{once:.120}");
     assert!(once.contains("web (component)"), "{once:.400}");
-    assert!(once.contains("subgraph"), "flows must render as subgraphs");
+    assert!(
+        !once.contains("subgraph"),
+        "default output is the component graph; flows must be opt-in: {once:.400}"
+    );
+    let flows = common::run_ok(&dir, &["diagram", "--flows"]);
+    assert!(flows.contains("subgraph"), "--flows must render flow subgraphs");
     let svg = common::run_ok(&dir, &["diagram", "--format", "svg"]);
     assert!(svg.contains("<svg"), "{svg:.120}");
     assert!(svg.contains("web"), "{svg:.400}");
+    assert!(
+        !svg.contains("flow: "),
+        "default SVG must not carry flow rows: {svg:.400}"
+    );
+    assert!(
+        svg.contains("id=\"scc-arrow\""),
+        "SVG must define the arrowhead marker: {svg:.400}"
+    );
+}
+
+#[test]
+fn diagram_weights_component_edges_by_call_count() {
+    // py-queue-service carries a `depends_on` claim with call_count 6, so
+    // the component graph must render one weighted edge, not a bare line.
+    let tmp = common::copy_fixture("py-queue-service");
+    let dir = common::workdir(tmp.path());
+    common::run_ok(&dir, &["index", "--quiet"]);
+    let mermaid = common::run_ok(&dir, &["diagram"]);
+    assert!(
+        mermaid.contains("-->|depends_on x6|"),
+        "edge label must carry the call count: {mermaid:.600}"
+    );
+    let svg = common::run_ok(&dir, &["diagram", "--format", "svg"]);
+    assert!(
+        svg.contains("marker-end=\"url(#scc-arrow)\""),
+        "edges must be drawn as arrows between layered boxes: {svg:.600}"
+    );
+    assert!(svg.contains("depends_on x6"), "{svg:.600}");
 }
 
 #[test]
@@ -75,6 +108,16 @@ fn snap_is_off_by_default_but_prints_recipe() {
         !dir.join("scc-snap.png").exists(),
         "no PNG may appear unless requested"
     );
+}
+
+#[test]
+fn snap_accepts_zero_max_chars() {
+    let tmp = common::copy_fixture("ts-api-web");
+    let dir = common::workdir(tmp.path());
+    common::run_ok(&dir, &["index", "--quiet"]);
+    let out = common::run_ok(&dir, &["snap", "--max-chars", "0"]);
+    assert!(out.contains("snap: 0 rows"), "{out}");
+    assert!(out.contains("text ~0 tokens"), "{out}");
 }
 
 #[test]

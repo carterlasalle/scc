@@ -191,7 +191,7 @@ impl SymbolIndex {
         if from_file.ends_with(".rs") {
             return self.resolve_rust_import_target(from_file, import);
         }
-        if from_file.ends_with(".py") {
+        if is_python_file(from_file) {
             return self.resolve_python_import_target(from_file, import);
         }
         if is_typescript_file(from_file) {
@@ -269,23 +269,35 @@ impl SymbolIndex {
         let mut out = Vec::new();
         out.push(module.to_string());
         let last = module.rsplit('/').next().unwrap_or(module);
-        if module.contains(".") && !module.ends_with(".py") && !module.ends_with(".ts") {
+        if module.contains(".")
+            && !module.ends_with(".py")
+            && !module.ends_with(".pyi")
+            && !module.ends_with(".ts")
+        {
             // python dotted module: `pkg.sub` -> pkg/sub.py, pkg/sub/__init__.py
             let as_path = module.replace('.', "/");
             out.push(format!("{as_path}.py"));
+            out.push(format!("{as_path}.pyi"));
             out.push(format!("{as_path}/__init__.py"));
+            out.push(format!("{as_path}/__init__.pyi"));
         }
         if last == "__init__" {
             return out;
         }
         out.push(format!("{module}.py"));
+        out.push(format!("{module}.pyi"));
         out.push(format!("{module}/__init__.py"));
+        out.push(format!("{module}/__init__.pyi"));
         out.push(format!("{module}.ts"));
         out.push(format!("{module}.tsx"));
+        out.push(format!("{module}.mts"));
+        out.push(format!("{module}.cts"));
         out.push(format!("{module}.js"));
         out.push(format!("{module}.jsx"));
         out.push(format!("{module}/index.ts"));
         out.push(format!("{module}/index.tsx"));
+        out.push(format!("{module}/index.mts"));
+        out.push(format!("{module}/index.cts"));
         out.push(format!("{module}/index.js"));
         out.push(format!("{module}/index.jsx"));
         out
@@ -331,7 +343,7 @@ impl SymbolIndex {
             return None;
         }
         let (base, path): (String, &[&str]) = match segs[0] {
-            "crate" => (self.rust_crate_root_dir()?, &segs[1..]),
+            "crate" => (self.rust_crate_root_dir(from_file)?, &segs[1..]),
             "self" => (dir.to_string(), &segs[1..]),
             "super" => (rust_join(dir, ".."), &segs[1..]),
             _ => return None,
@@ -352,27 +364,53 @@ impl SymbolIndex {
         self.rust_unique_file(cands)
     }
 
-    fn rust_crate_root_dir(&self) -> Option<String> {
-        let mut files: Vec<&str> = self.all_files.iter().map(String::as_str).collect();
-        files.sort_unstable();
-        for p in files {
-            let is_lib = p == "lib.rs" || p.ends_with("/lib.rs");
-            let is_main = p == "main.rs" || p.ends_with("/main.rs");
-            if is_lib || is_main {
-                return Some(
-                    p.rsplit_once('/')
-                        .map(|(d, _)| d.to_string())
-                        .unwrap_or_default(),
-                );
-            }
+    fn rust_crate_root_dir(&self, from_file: &str) -> Option<String> {
+        let (dir, file) = from_file.rsplit_once('/').unwrap_or(("", from_file));
+        // Cargo auto-discovery crate roots: direct `.rs` children of
+        // `src/bin`, `examples`, `tests`, and `benches` are their own crate
+        // roots even when an enclosing `src/lib.rs` exists.
+        if file.ends_with(".rs")
+            && ["src/bin", "examples", "tests", "benches"]
+                .iter()
+                .any(|suffix| dir == *suffix || dir.ends_with(&format!("/{suffix}")))
+        {
+            return Some(dir.to_string());
         }
-        None
+        // Otherwise the nearest ancestor directory containing a crate root
+        // file owns this source file. In a multi-crate workspace each crate
+        // has its own `src/lib.rs`/`src/main.rs`, so a global first-sorted
+        // match resolves `crate::` to the wrong crate.
+        let mut dir = dir;
+        loop {
+            if self.all_files.contains(&rust_join(dir, "lib.rs"))
+                || self.all_files.contains(&rust_join(dir, "main.rs"))
+            {
+                return Some(dir.to_string());
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        }
     }
 
     fn rust_unique_file(&self, candidates: impl IntoIterator<Item = String>) -> Option<String> {
         match self.unique_existing(candidates) {
             UniqueHit::One(f) => Some(f),
             _ => None,
+        }
+    }
+
+    /// Prefer real Python sources over `.pyi` stubs; only fall back to stubs
+    /// when no `.py`/`__init__.py` candidate exists.
+    fn unique_python_probe(
+        &self,
+        py_candidates: impl IntoIterator<Item = String>,
+        stub_candidates: impl IntoIterator<Item = String>,
+    ) -> UniqueHit {
+        match self.unique_existing(py_candidates) {
+            UniqueHit::None => self.unique_existing(stub_candidates),
+            other => other,
         }
     }
 
@@ -431,6 +469,86 @@ impl SymbolIndex {
         )
     }
 
+    /// Dot-only relative package (`from . import util`): the module is the
+    /// enclosing package itself, but each named member is a submodule file
+    /// (`util` -> `pkg/util.py`). One row per resolved member so
+    /// `u.helper()` binds through the alias while `from . import a, b`
+    /// targets both files without cross-wiring `a` to `b.py`. Members
+    /// with no submodule file keep the package fallback in a leftover
+    /// row, preserving today's `__init__.py` behavior for names defined
+    /// there. Ambiguous members degrade the same way (no spray). Returns
+    /// None when nothing expanded so the caller keeps the exact old
+    /// single-row path.
+    fn resolve_python_dot_package_rows(
+        &self,
+        from_file: &str,
+        import: &Import,
+    ) -> Option<Vec<ResolvedImport>> {
+        if import.r#type != ImportType::Member || import.names.is_empty() {
+            return None;
+        }
+        let n_dots = import.module.bytes().take_while(|&b| b == b'.').count();
+        if n_dots == 0 || !import.module[n_dots..].is_empty() {
+            return None;
+        }
+        let UniqueHit::One(pkg_file) = self.resolve_python_import(from_file, &import.module)
+        else {
+            return None;
+        };
+        let pkg_dir = pkg_file.rsplit_once('/').map(|(d, _)| d.to_string())?;
+        let mut rows: Vec<ResolvedImport> = Vec::new();
+        let mut leftover: Vec<(String, String)> = Vec::new();
+        for (local, imported) in &import.names {
+            if imported == "*" || local == "*" {
+                leftover.push((local.clone(), imported.clone()));
+                continue;
+            }
+            let member = imported.replace('.', "/");
+            let cands = python_probe_pair(&pkg_dir, "", &member);
+            let stubs = python_stub_probe_pair(&pkg_dir, "", &member);
+            match self.unique_python_probe(cands, stubs) {
+                UniqueHit::One(f) => {
+                    rows.push(ResolvedImport {
+                        local_file: from_file.to_string(),
+                        module: import.module.clone(),
+                        names: vec![(local.clone(), imported.clone())],
+                        line: import.line,
+                        target: ImportTarget::Internal {
+                            file: f,
+                            name_map: HashMap::new(),
+                            namespace: true,
+                        },
+                    });
+                }
+                // No hit or ambiguous: keep the package fallback for this
+                // member instead of dropping it (no spray).
+                _ => leftover.push((local.clone(), imported.clone())),
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        if !leftover.is_empty() {
+            // Leftover members (no submodule file, ambiguous, or wildcard)
+            // keep the package fallback directly. Do NOT re-run
+            // `resolve_import` on the full import here: its member-submodule
+            // probe would re-hit an already-expanded member's file and
+            // misbind the leftover names to it.
+            rows.push(ResolvedImport {
+                local_file: from_file.to_string(),
+                module: import.module.clone(),
+                names: leftover,
+                line: import.line,
+                target: ImportTarget::Internal {
+                    file: pkg_file,
+                    name_map: HashMap::new(),
+                    namespace: false,
+                },
+            });
+        }
+        Some(rows)
+    }
+
     /// Ripwire `resolvePythonImport`: unique-or-degrade path-precise Step-A.
     /// Dots→slashes; probe `mod.py` then `mod/__init__.py`. Relative: includer
     /// dir only. Absolute: file-relative, repo-root, and unique SCC source-root
@@ -444,10 +562,12 @@ impl SymbolIndex {
         let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         if target.starts_with("./") || target.starts_with("../") {
             let joined = normalize_module_path(&rust_join(dir, target));
-            if joined.ends_with(".py") {
+            if joined.ends_with(".py") || joined.ends_with(".pyi") {
                 return self.unique_existing(std::iter::once(joined));
             }
-            return self.unique_existing(python_probe_pair("", "", &joined));
+            let py_cands = python_probe_pair("", "", &joined);
+            let stub_cands = python_stub_probe_pair("", "", &joined);
+            return self.unique_python_probe(py_cands, stub_cands);
         }
         let n_dots = target.bytes().take_while(|&b| b == b'.').count();
         let tail = &target[n_dots..];
@@ -455,14 +575,18 @@ impl SymbolIndex {
         let is_relative = n_dots > 0;
         let rel_prefix = "../".repeat(n_dots.saturating_sub(1));
         let mut cands = Vec::new();
+        let mut stubs = Vec::new();
         cands.extend(python_probe_pair(dir, &rel_prefix, &mod_path));
+        stubs.extend(python_stub_probe_pair(dir, &rel_prefix, &mod_path));
         if !is_relative {
             cands.extend(python_probe_pair("", "", &mod_path));
+            stubs.extend(python_stub_probe_pair("", "", &mod_path));
             for root in SOURCE_ROOTS {
                 cands.extend(python_probe_pair(root, "", &mod_path));
+                stubs.extend(python_stub_probe_pair(root, "", &mod_path));
             }
         }
-        self.unique_existing(cands)
+        self.unique_python_probe(cands, stubs)
     }
 
     fn resolve_ts_import_target(&self, from_file: &str, import: &Import) -> ImportTarget {
@@ -490,6 +614,25 @@ impl SymbolIndex {
             return UniqueHit::None;
         }
         let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        // NodeNext module specifiers use runtime extensions in source
+        // imports (e.g. `./helper.mjs` in a `.mts` file). Probe the matching
+        // TypeScript source extension before falling back to literal probes.
+        let node_next_exts: &[&str] = if target.ends_with(".mjs") {
+            &[".mts", ".d.mts"]
+        } else if target.ends_with(".cjs") {
+            &[".cts", ".d.cts"]
+        } else {
+            &[]
+        };
+        if !node_next_exts.is_empty() {
+            let stem = target.rsplit_once('.').map(|(s, _)| s).unwrap_or(target);
+            for ext in node_next_exts {
+                let cand = normalize_module_path(&rust_join(dir, &format!("{stem}{ext}")));
+                if self.all_files.contains(&cand) {
+                    return UniqueHit::One(cand);
+                }
+            }
+        }
         let mut cands = Vec::with_capacity(1 + TS_FILE_EXTS.len() + TS_INDEX_RELS.len());
         cands.push(rust_join(dir, target));
         for ext in TS_FILE_EXTS {
@@ -501,10 +644,10 @@ impl SymbolIndex {
         self.unique_existing(cands)
     }
 
+    // trace:v1 id=impl.scc.resolve.import-expanded work=WORK-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language-gated-step satisfies=REQ-implement-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language implements=PLAN-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language-gated-step
     /// Expand one extracted import to one or more resolve targets.
     /// Go packages with several production `.go` files become one Internal
     /// per file so Rule 3 sees the whole package. Other languages stay 1:1.
-    // trace:v1 id=impl.scc.resolve.import-expanded work=WORK-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language-gated-step satisfies=REQ-implement-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language implements=PLAN-phase-29-of-scc-x-ripwire-lessons-absorb-remaining-language-gated-step
     pub fn resolve_import_expanded(&self, from_file: &str, import: &Import) -> Vec<ImportTarget> {
         if from_file.ends_with(".go") {
             return self.resolve_go_import_targets(from_file, import);
@@ -513,20 +656,27 @@ impl SymbolIndex {
     }
 
     pub fn resolved_imports(&self, from_file: &str, imports: &[Import]) -> Vec<ResolvedImport> {
-        imports
-            .iter()
-            .flat_map(|imp| {
-                self.resolve_import_expanded(from_file, imp)
-                    .into_iter()
-                    .map(|target| ResolvedImport {
-                        local_file: from_file.to_string(),
-                        module: imp.module.clone(),
-                        names: imp.names.clone(),
-                        line: imp.line,
-                        target,
-                    })
-            })
-            .collect()
+        // Python dot-only package rows (`from . import a, b`) fan out one
+        // ResolvedImport per member in the helper above.
+        let mut out = Vec::new();
+        for imp in imports {
+            if is_python_file(from_file) {
+                if let Some(rows) = self.resolve_python_dot_package_rows(from_file, imp) {
+                    out.extend(rows);
+                    continue;
+                }
+            }
+            for target in self.resolve_import_expanded(from_file, imp) {
+                out.push(ResolvedImport {
+                    local_file: from_file.to_string(),
+                    module: imp.module.clone(),
+                    names: imp.names.clone(),
+                    line: imp.line,
+                    target,
+                });
+            }
+        }
+        out
     }
 
     fn resolve_go_import_target(&self, from_file: &str, import: &Import) -> ImportTarget {
@@ -704,16 +854,26 @@ const SOURCE_ROOTS: [&str; 7] = [
     "src", "svc", "lib", "app", "services", "service", "packages",
 ];
 
-const TS_FILE_EXTS: [&str; 7] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"];
-const TS_INDEX_RELS: [&str; 4] = ["/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+const TS_FILE_EXTS: [&str; 9] = [
+    ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+];
+const TS_INDEX_RELS: [&str; 6] = [
+    "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx",
+];
 
 fn is_typescript_file(path: &str) -> bool {
     path.ends_with(".ts")
         || path.ends_with(".tsx")
+        || path.ends_with(".mts")
+        || path.ends_with(".cts")
         || path.ends_with(".js")
         || path.ends_with(".jsx")
         || path.ends_with(".mjs")
         || path.ends_with(".cjs")
+}
+
+fn is_python_file(path: &str) -> bool {
+    path.ends_with(".py") || path.ends_with(".pyi")
 }
 
 fn is_cfamily_file(path: &str) -> bool {
@@ -735,6 +895,16 @@ fn python_probe_pair(base: &str, rel_prefix: &str, mod_path: &str) -> [String; 2
         rust_join(base, &format!("{rel_prefix}{mod_path}/__init__.py"))
     };
     [py, init]
+}
+
+fn python_stub_probe_pair(base: &str, rel_prefix: &str, mod_path: &str) -> [String; 2] {
+    let pyi = rust_join(base, &format!("{rel_prefix}{mod_path}.pyi"));
+    let init = if mod_path.is_empty() {
+        rust_join(base, &format!("{rel_prefix}__init__.pyi"))
+    } else {
+        rust_join(base, &format!("{rel_prefix}{mod_path}/__init__.pyi"))
+    };
+    [pyi, init]
 }
 
 fn import_hit_to_target(
@@ -869,12 +1039,9 @@ fn field_chain_root_callee(
                 ResolutionClass::ConfirmedExternal,
             ));
         }
-        let id = index
-            .files
-            .get(target_file.as_str())
-            .and_then(|fs| fs.by_name.get(exported).map(|(_, id)| id.clone()))
-            .unwrap_or_else(|| scc_core::symbol_id(repo_id, target_file, exported));
-        return Some((id, ResolutionClass::UnresolvedLikelyInternal));
+        let fs = index.files.get(target_file.as_str())?;
+        let (_, id) = fs.by_name.get(exported)?;
+        return Some((id.clone(), ResolutionClass::UnresolvedLikelyInternal));
     }
     if let Some(ns_files) = namespaces.get(root) {
         let ns_file = match ns_files.as_slice() {
@@ -5277,5 +5444,280 @@ class Svc {
             Some(scc_core::symbol_id("repo", "a.py", "helper"))
         );
         assert_eq!(hit.class, ResolutionClass::ResolvedInternal);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.dot-package-alias verifies=REQ-SI-503JSBGP exercises=impl.scc.resolve.python-import
+    fn python_dot_package_alias_binds_submodule_file() {
+        // `from . import util as u` inside pkg/main.py: `u` is the
+        // pkg/util.py namespace, not the pkg/__init__.py member.
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("pkg/__init__.py", &[]);
+        idx.add_file(
+            "pkg/util.py",
+            &[mk_symbol("helper", SymbolKind::Function)],
+        );
+        let run = mk_symbol("run", SymbolKind::Function);
+        idx.add_file("pkg/main.py", std::slice::from_ref(&run));
+        let import = Import {
+            module: ".".into(),
+            names: vec![("u".into(), "util".into())],
+            line: 1,
+            r#type: ImportType::Member,
+        };
+        let resolved = idx.resolved_imports("pkg/main.py", std::slice::from_ref(&import));
+        assert_eq!(resolved.len(), 1, "one namespace row, got {resolved:?}");
+        assert_eq!(resolved[0].names, vec![("u".into(), "util".into())]);
+        match &resolved[0].target {
+            ImportTarget::Internal { file, namespace, .. } => {
+                assert_eq!(file, "pkg/util.py");
+                assert!(namespace, "alias binds the module namespace");
+            }
+            other => panic!("expected Internal pkg/util.py, got {other:?}"),
+        }
+        let call = Call {
+            caller: Some("run".into()),
+            callee: "u.helper".into(),
+            line: 5,
+            known_receiver: true,
+            ..Default::default()
+        }
+        .finish();
+        let out = resolve_calls(
+            "pkg/main.py",
+            std::slice::from_ref(&call),
+            std::slice::from_ref(&run),
+            &resolved,
+            &idx,
+            "repo",
+        );
+        assert_eq!(
+            out[0].callee_id,
+            Some(scc_core::symbol_id("repo", "pkg/util.py", "helper")),
+            "u.helper() must pin pkg/util.py/helper"
+        );
+        assert_eq!(out[0].class, ResolutionClass::ResolvedInternal);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.dot-package-multi verifies=REQ-SI-503JSBGP exercises=impl.scc.resolve.python-import
+    fn python_dot_package_plain_and_multi_expand() {
+        // `from . import util` (no alias) and `from . import a, b` (multi)
+        // each resolve per-member submodule files, never __init__.py.
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("pkg/__init__.py", &[]);
+        idx.add_file(
+            "pkg/util.py",
+            &[mk_symbol("helper", SymbolKind::Function)],
+        );
+        idx.add_file("pkg/other.py", &[mk_symbol("go", SymbolKind::Function)]);
+        let plain = Import {
+            module: ".".into(),
+            names: vec![("util".into(), "util".into())],
+            line: 1,
+            r#type: ImportType::Member,
+        };
+        match idx.resolved_imports("pkg/main.py", std::slice::from_ref(&plain)).as_slice() {
+            [ri] => match &ri.target {
+                ImportTarget::Internal { file, namespace, .. } => {
+                    assert_eq!(file, "pkg/util.py");
+                    assert!(namespace);
+                    assert_eq!(ri.names, vec![("util".into(), "util".into())]);
+                }
+                other => panic!("expected Internal pkg/util.py, got {other:?}"),
+            },
+            other => panic!("expected one Internal pkg/util.py, got {other:?}"),
+        }
+        let multi = Import {
+            module: ".".into(),
+            names: vec![("a".into(), "a".into()), ("b".into(), "b".into())],
+            line: 2,
+            r#type: ImportType::Member,
+        };
+        // `a`/`b` do not exist yet: no expansion, falls back to package.
+        match idx.resolve_import("pkg/main.py", &multi) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "pkg/__init__.py"),
+            other => panic!("missing members must keep the package target, got {other:?}"),
+        }
+        idx.add_file("pkg/a.py", &[mk_symbol("x", SymbolKind::Function)]);
+        idx.add_file("pkg/b.py", &[mk_symbol("y", SymbolKind::Function)]);
+        let expanded = idx.resolved_imports("pkg/main.py", std::slice::from_ref(&multi));
+        // Per-member rows: `a` binds only a.py, `b` binds only b.py — no
+        // cross-wiring where `a.method_from_b()` would resolve into b.py.
+        assert_eq!(expanded.len(), 2, "one row per member, got {expanded:?}");
+        for ri in &expanded {
+            match &ri.target {
+                ImportTarget::Internal { file, namespace, .. } => {
+                    assert!(namespace, "members bind namespaces");
+                    match file.as_str() {
+                        "pkg/a.py" => {
+                            assert_eq!(ri.names, vec![("a".into(), "a".into())]);
+                        }
+                        "pkg/b.py" => {
+                            assert_eq!(ri.names, vec![("b".into(), "b".into())]);
+                        }
+                        other => panic!("unexpected expansion target {other}"),
+                    }
+                }
+                other => panic!("expected Internal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.seed-chain-unknown verifies=REQ-SI-503JSBGP exercises=impl.scc.resolve
+    fn seeded_chain_through_unknown_member_stays_unresolved() {
+        // Chained call through an imported-but-absent member
+        // (`from . import eco` where `eco` is not a file and only the
+        // `__init__.py` package resolved): the seeded root must be
+        // unresolved with NO callee id — emitting a synthesized
+        // `symbol/<pkg>/__init__.py/<member>` id would be a dangling
+        // target that fails `scc check-invariants`.
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("pkg/__init__.py", &[]);
+        let run = mk_symbol("run", SymbolKind::Function);
+        idx.add_file("pkg/main.py", std::slice::from_ref(&run));
+        let import = Import {
+            module: ".".into(),
+            names: vec![("eco".into(), "eco".into())],
+            line: 1,
+            r#type: ImportType::Member,
+        };
+        // No pkg/eco.py: no expansion, plain package binding for `eco`.
+        let resolved = idx.resolved_imports("pkg/main.py", std::slice::from_ref(&import));
+        assert_eq!(resolved.len(), 1);
+        let call = Call {
+            caller: Some("run".into()),
+            callee: "eco.transitive.graph".into(),
+            line: 5,
+            known_receiver: true,
+            ..Default::default()
+        }
+        .finish();
+        let out = resolve_calls(
+            "pkg/main.py",
+            std::slice::from_ref(&call),
+            std::slice::from_ref(&run),
+            &resolved,
+            &idx,
+            "repo",
+        );
+        assert_eq!(out[0].callee_id, None, "must not synthesize a dangling target");
+        assert_eq!(out[0].class, ResolutionClass::UnresolvedLikelyInternal);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.dot-package-mixed-fallback verifies=REQ-SI-503JSBGP exercises=impl.scc.resolve.python-import
+    fn python_dot_package_mixed_found_and_missing() {
+        // `from . import util, missing`: `util` expands to its submodule
+        // file while `missing` keeps the package fallback — and must NOT
+        // be rebound to `util.py` by the member-submodule probe.
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("pkg/__init__.py", &[]);
+        idx.add_file(
+            "pkg/util.py",
+            &[mk_symbol("helper", SymbolKind::Function)],
+        );
+        let run = mk_symbol("run", SymbolKind::Function);
+        idx.add_file("pkg/main.py", std::slice::from_ref(&run));
+        let import = Import {
+            module: ".".into(),
+            names: vec![("util".into(), "util".into()), ("missing".into(), "missing".into())],
+            line: 1,
+            r#type: ImportType::Member,
+        };
+        let rows = idx.resolved_imports("pkg/main.py", std::slice::from_ref(&import));
+        assert_eq!(rows.len(), 2, "expanded + fallback rows, got {rows:?}");
+        let expanded = rows.iter().find(|r| r.names == vec![("util".into(), "util".into())]).expect("util row");
+        match &expanded.target {
+            ImportTarget::Internal { file, namespace, .. } => {
+                assert_eq!(file, "pkg/util.py");
+                assert!(namespace);
+            }
+            other => panic!("expected Internal pkg/util.py, got {other:?}"),
+        }
+        let fallback = rows.iter().find(|r| r.names == vec![("missing".into(), "missing".into())]).expect("missing row");
+        match &fallback.target {
+            ImportTarget::Internal { file, namespace, .. } => {
+                assert_eq!(file, "pkg/__init__.py", "leftover must keep the package, not util.py");
+                assert!(!namespace);
+            }
+            other => panic!("expected Internal pkg/__init__.py, got {other:?}"),
+        }
+    }
+
+    fn file_import(module: &str) -> Import {
+        Import {
+            module: module.into(),
+            names: vec![],
+            line: 1,
+            r#type: ImportType::Module,
+        }
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.issue65-multicrate-root verifies=REQ-implement-phase-27-of-scc-x-ripwire-lessons-absorb-rust-step-a-path-p exercises=impl.scc.resolve.rust-import
+    fn issue65_multicrate_crate_root_uses_from_file() {
+        let mut idx = SymbolIndex::new("repo");
+        for f in [
+            "crates/a/src/lib.rs",
+            "crates/a/src/alpha.rs",
+            "crates/b/src/lib.rs",
+            "crates/b/src/beta.rs",
+            "crates/b/src/consumer.rs",
+            "crates/binpkg/src/lib.rs",
+            "crates/binpkg/src/bin/tool.rs",
+            "crates/binpkg/src/bin/helper.rs",
+        ] {
+            idx.add_file(f, &[]);
+        }
+        match idx.resolve_import("crates/b/src/consumer.rs", &rust_imp("crate::beta")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "crates/b/src/beta.rs"),
+            other => panic!("multi-crate crate:: must use consumer's crate, got {other:?}"),
+        }
+        match idx.resolve_import("crates/a/src/alpha.rs", &rust_imp("crate::alpha")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "crates/a/src/alpha.rs"),
+            other => panic!("crate a alpha, got {other:?}"),
+        }
+        match idx.resolve_import("crates/binpkg/src/bin/tool.rs", &rust_imp("crate::helper")) {
+            ImportTarget::Internal { file, .. } => {
+                assert_eq!(file, "crates/binpkg/src/bin/helper.rs")
+            }
+            other => panic!("src/bin binary crate:: must resolve in its own root, got {other:?}"),
+        }
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.resolve.issue65-mts-cts-pyi verifies=REQ-implement-phase-28-of-scc-x-ripwire-lessons-absorb-python-and-type-scr exercises=impl.scc.resolve.ts-import
+    fn issue65_mts_cts_and_pyi_imports_resolve() {
+        let mut idx = SymbolIndex::new("repo");
+        idx.add_file("src/app.mts", &[]);
+        idx.add_file("src/helper.mts", &[]);
+        idx.add_file("src/next_mod.mts", &[]);
+        idx.add_file("src/legacy.cts", &[]);
+        idx.add_file("src/next_legacy.cts", &[]);
+        idx.add_file("app.pyi", &[]);
+        idx.add_file("pkg/service.pyi", &[]);
+
+        match idx.resolve_import("src/app.mts", &file_import("./helper")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/helper.mts"),
+            other => panic!("mts import expected Internal src/helper.mts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./next_mod.mjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_mod.mts"),
+            other => panic!("NodeNext .mjs expected Internal src/next_mod.mts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./legacy")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/legacy.cts"),
+            other => panic!("cts import expected Internal src/legacy.cts, got {other:?}"),
+        }
+        match idx.resolve_import("src/app.mts", &file_import("./next_legacy.cjs")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "src/next_legacy.cts"),
+            other => panic!("NodeNext .cjs expected Internal src/next_legacy.cts, got {other:?}"),
+        }
+        match idx.resolve_import("app.pyi", &file_import("pkg.service")) {
+            ImportTarget::Internal { file, .. } => assert_eq!(file, "pkg/service.pyi"),
+            other => panic!("pyi import expected Internal pkg/service.pyi, got {other:?}"),
+        }
     }
 }

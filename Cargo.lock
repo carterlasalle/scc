@@ -1480,9 +1480,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "log",
  "once_cell",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "scc-api"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "scc-context",
  "scc-core",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "scc-cli"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "clap",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "scc-context"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "scc-core",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "scc-core"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "schemars",
@@ -1623,9 +1623,10 @@ dependencies = [
 
 [[package]]
 name = "scc-engine"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
+ "libc",
  "scc-api",
  "scc-context",
  "scc-core",
@@ -1644,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "scc-ffi"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "scc-api",
  "scc-engine",
@@ -1655,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "scc-graph"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "scc-core",
@@ -1668,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "scc-indexer"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "globset",
@@ -1693,20 +1694,22 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "ureq",
+ "url",
 ]
 
 [[package]]
 name = "scc-plugin-api"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
 name = "scc-plugin-host"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "scc-plugin-api",
@@ -1718,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "scc-store"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "chrono",
@@ -1813,6 +1816,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -2013,6 +2025,47 @@ dependencies = [
  "socket2",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_edit",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_write",
+ "winnow",
+]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tower"
@@ -2629,6 +2682,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "wit-bindgen"
