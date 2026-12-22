@@ -68,7 +68,7 @@ pub fn refresh_paths(root: &Path, config: &scc_indexer::Config, paths: &[String]
     // pipeline still runs whole-repo until per-stage merge writes land;
     // the closure bound below is the observable contract the merge work
     // must exploit (tight closure + full pipeline = the remaining gap).
-    let signals = component_signals(root, config);
+    let signals = component_signals(root, config)?;
     let (_scoped, closure) = scc_graph::recompile_scoped_with_owners(
         &store,
         &report.affected_files,
@@ -103,7 +103,7 @@ pub fn recompile_with_signals(
     config: &scc_indexer::Config,
     store: &scc_store::Store,
 ) -> crate::Result<scc_graph::RecompileReport> {
-    let signals = component_signals(root, config);
+    let signals = component_signals(root, config)?;
     Ok(scc_graph::CompilationPipeline::new(store)
         .component_signals(signals)
         .run()?)
@@ -118,16 +118,21 @@ pub fn recompile_with_signals(
 pub fn component_signals(
     root: &std::path::Path,
     config: &scc_indexer::Config,
-) -> Vec<scc_graph::components::ComponentSignal> {
+) -> crate::Result<Vec<scc_graph::components::ComponentSignal>> {
     let mut ap = crate::plugins::active(root, config);
     let mut out = Vec::new();
-    for plug in ap.plugins.clone() {
+    let specs = crate::plugins::ordered_extension_specs(
+        &ap,
+        "component-signal",
+        Some("components.signals"),
+        true,
+    )?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => p,
+            None => continue,
+        };
         let pid = plug.manifest.id.clone();
-        let provides = plug.manifest.operations.iter().any(|o| o == "components.signals")
-            || plug.manifest.extensions.iter().any(|e| e.extension_type == "component-signal");
-        if !provides {
-            continue;
-        }
         match scc_plugin_host::call(&plug, "components.signals", serde_json::json!({}), None) {
             Ok(v) => {
                 if let Some(arr) = v.get("signals").and_then(|x| x.as_array()) {
@@ -148,6 +153,12 @@ pub fn component_signals(
                 }
             }
             Err(e) => {
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "component signal plugin {} failed: {e}",
+                        spec.plugin_id
+                    )));
+                }
                 ap.diagnostics.push(scc_plugin_host::PluginDiagnostic {
                     plugin: pid, operation: "components.signals".into(),
                     error: e.to_string(), action: "skipped".into(),
@@ -155,7 +166,7 @@ pub fn component_signals(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // trace:exempt reason=internal-detail

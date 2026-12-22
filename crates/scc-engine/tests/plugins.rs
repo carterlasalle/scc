@@ -204,17 +204,22 @@ fn contribution_pipeline_validates_then_commits() {
     assert!(store.search_entities("ghost", 10).unwrap().is_empty());
     // Valid batch commits with provenance.
     let good = serde_json::json!({"entities": [
-        {"id": "plugin:acme/boundary", "kind": "plugin:acme/security_boundary", "name": "edge", "attributes": {}, "evidence": []}
+        {"id": "plugin:acme.t/boundary", "kind": "plugin:acme.t/security_boundary", "name": "edge", "attributes": {}, "evidence": []}
     ], "relationships": [], "evidence": []});
     let out = scc_engine::plugins::commit_contribution(&store, "acme.t", &good).unwrap();
     assert_eq!(out.get("entities"), Some(&serde_json::json!(1)));
     let found = store.search_entities("edge", 10).unwrap();
-    assert!(found.iter().any(|e| e.id == "plugin:acme/boundary"), "{found:?}");
+    assert!(found.iter().any(|e| e.id == "plugin:acme.t/boundary"), "{found:?}");
     // Custom kind without the plugin: namespace is rejected.
     let unscoped = serde_json::json!({"entities": [
         {"id": "x", "kind": "custom/thing", "name": "x", "attributes": {}, "evidence": []}
     ], "relationships": [], "evidence": []});
     assert!(scc_engine::plugins::commit_contribution(&store, "acme.t", &unscoped).is_err());
+    // A different plugin's namespace must not be spoofable either.
+    let spoofed = serde_json::json!({"entities": [
+        {"id": "plugin:acme.other/x", "kind": "plugin:acme.other/thing", "name": "x", "attributes": {}, "evidence": []}
+    ], "relationships": [], "evidence": []});
+    assert!(scc_engine::plugins::commit_contribution(&store, "acme.t", &spoofed).is_err());
 }
 
 #[test]
@@ -257,8 +262,8 @@ fn contribution_mid_batch_failure_leaves_no_partial_state() {
     let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
     let before = store.stats().unwrap()["entities"];
     let mixed = serde_json::json!({"entities": [
-        {"id": "plugin:acme/ok", "kind": "plugin:acme/thing", "name": "ok", "attributes": {}, "evidence": []},
-        {"id": "plugin:acme/bad", "kind": "plugin:acme/thing", "name": 42, "attributes": {}, "evidence": []}
+        {"id": "plugin:acme.t/ok", "kind": "plugin:acme.t/thing", "name": "ok", "attributes": {}, "evidence": []},
+        {"id": "plugin:acme.t/bad", "kind": "plugin:acme.t/thing", "name": 42, "attributes": {}, "evidence": []}
     ], "relationships": [], "evidence": []});
     assert!(scc_engine::plugins::commit_contribution(&store, "acme.t", &mixed).is_err());
     assert!(store.search_entities("ok", 10).unwrap().is_empty(), "partial entity must roll back");
@@ -1542,4 +1547,481 @@ fn lockfile_rejects_extra_unlocked_plugin() {
     let ap2 = scc_engine::plugins::active(&root, &cfg_enabled(&["acme.echo", "acme.extra"]));
     let err = scc_plugin_host::check_lockfile(&root, &ap2.plugins).unwrap_err();
     assert!(err.contains("acme.extra") && err.contains("unlocked"), "{err}");
+}
+// trace:exempt reason=test-helper
+fn write_issue60_plugin(
+    root: &std::path::Path,
+    id: &str,
+    operations: &[&str],
+    extensions: &str,
+    policy: Option<&str>,
+    script: &str,
+) {
+    let plugdir = root.join(".scc").join("plugins").join(id);
+    std::fs::create_dir_all(&plugdir).unwrap();
+    let ops: Vec<String> = operations.iter().map(|o| format!("\"{o}\"")).collect();
+    let policy_line = policy
+        .map(|p| format!("failure_policy = \"{p}\"\n"))
+        .unwrap_or_default();
+    let ext_section = if extensions.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n[extensions]\n{extensions}")
+    };
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        format!(
+            "[plugin]\nid = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [{}]\n{policy_line}\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n{ext_section}\n[permissions]\nrepo_read = true\ngraph_contribute = true\nevidence_contribute = true\n",
+            ops.join(", ")
+        ),
+    )
+    .unwrap();
+    std::fs::write(plugdir.join("plugin.py"), script).unwrap();
+    let path = root.join(".scc").join("config.yaml");
+    let mut enabled: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| l.trim().strip_prefix("- ").map(|s| s.trim().trim_matches('"').to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !enabled.iter().any(|x| x == id) {
+        enabled.push(id.to_string());
+    }
+    let ids: Vec<&str> = enabled.iter().map(String::as_str).collect();
+    enable_plugins(root, &ids);
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.reranker-preserves-order verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-ranking.symbols-hooks
+fn reranker_plugin_order_is_preserved() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.py"),
+        "def alpha():\n    return 1\ndef zeta():\n    return alpha()\n",
+    )
+    .unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let base = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "alpha", "limit": 10}),
+    )
+    .unwrap();
+    let base_ids: Vec<String> = base["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    write_issue60_plugin(
+        &root,
+        "acme.rr",
+        &["ranking.rerank"],
+        "\"reranker:acme.rr\" = {priority=1}\n",
+        None,
+        "import json, sys\nreq = json.load(sys.stdin)\nitems = req['input']['items'][::-1]\nprint(json.dumps({'output': {'order': items}}))\n",
+    );
+    let out = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "alpha", "limit": 10}),
+    )
+    .unwrap();
+    let got: Vec<String> = out["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    let mut want = base_ids;
+    want.reverse();
+    assert_eq!(got, want, "reranker order must survive finalization: {out}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.edge-weight-chain verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-ranking.symbols-hooks
+fn edge_weight_contributors_chain_over_running_value() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.py"),
+        "def alpha():\n    return 1\ndef zeta():\n    return alpha()\n",
+    )
+    .unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let veto_script = "import json, sys\nreq = json.load(sys.stdin)\nobj = req['input'].get('object', '')\nout = {'mode': 'veto', 'value': 0} if 'alpha' in obj else {}\nprint(json.dumps({'output': out}))\n";
+    write_issue60_plugin(
+        &root,
+        "acme.a",
+        &["ranking.edge_weight"],
+        "\"edge-weight:acme.veto\" = {priority=1}\n",
+        None,
+        veto_script,
+    );
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let score_of = |v: &serde_json::Value| -> f64 {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_str().unwrap_or("").contains("alpha"))
+            .unwrap()["rank"]
+            .as_f64()
+            .unwrap()
+    };
+    let before = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "", "limit": 10}),
+    )
+    .unwrap();
+    write_issue60_plugin(
+        &root,
+        "acme.b",
+        &["ranking.edge_weight"],
+        "\"edge-weight:acme.mult\" = {priority=2}\n",
+        None,
+        "import json, sys\nreq = json.load(sys.stdin)\nobj = req['input'].get('object', '')\nout = {'mode': 'multiply', 'value': 2.0} if 'alpha' in obj else {}\nprint(json.dumps({'output': out}))\n",
+    );
+    let after = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "", "limit": 10}),
+    )
+    .unwrap();
+    assert!(
+        (score_of(&before) - score_of(&after)).abs() < 1e-12,
+        "later multiply must not erase an earlier veto: {} vs {}",
+        score_of(&before),
+        score_of(&after)
+    );
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.extension-dag-sections verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.context-sections
+fn extension_dag_orders_context_sections() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hello():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    for (id, ext, prio, body) in [
+        ("acme.alpha", "context-section:acme.alpha", 20, "alpha"),
+        ("acme.beta", "context-section:acme.beta", 10, "beta"),
+    ] {
+        write_issue60_plugin(
+            &root,
+            id,
+            &["context.section"],
+            &format!("\"{ext}\" = {{priority={prio}}}\n"),
+            None,
+            &format!(
+                "import json\nprint(json.dumps({{'output': {{'section': 'order-{body}'}}}}))\n"
+            ),
+        );
+    }
+    let out = scc_engine::invoke(
+        &root,
+        "context.task",
+        serde_json::json!({"goal": "hello", "files": [], "symbols": [], "budget": null, "hook": false}),
+    )
+    .unwrap();
+    let content = out["pack"]["content"].as_str().unwrap();
+    let beta = content.find("order-beta").expect("beta section present");
+    let alpha = content.find("order-alpha").expect("alpha section present");
+    assert!(beta < alpha, "priority order must place beta before alpha: {content}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.selection-budget-request verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.budget-selection
+fn selection_ops_honor_request_budget() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let ranked = serde_json::json!([
+        {"id": "a", "kind": "symbol", "value": 3.0, "token_cost": 100},
+        {"id": "b", "kind": "symbol", "value": 2.0, "token_cost": 100},
+        {"id": "c", "kind": "symbol", "value": 1.0, "token_cost": 100}
+    ]);
+    for op in ["selection.budget", "selection.optimize", "surface.select"] {
+        let out = scc_engine::invoke(
+            &root,
+            op,
+            serde_json::json!({"ranked": ranked, "budget": 100}),
+        )
+        .unwrap();
+        assert_eq!(out["selected"].as_array().unwrap().len(), 1, "{op}: {out}");
+        assert_eq!(out["selected"][0], serde_json::json!("a"), "{op}: {out}");
+    }
+    let preview = scc_engine::invoke(
+        &root,
+        "selection.preview",
+        serde_json::json!({"ranked": ranked, "budget": 100}),
+    )
+    .unwrap();
+    assert_eq!(preview["after_budget"].as_array().unwrap().len(), 1, "{preview}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.semantic-no-renormalize verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-ranking.symbols-hooks
+fn semantic_provider_disables_missing_share_renormalization() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.py"),
+        "def alpha():\n    return 1\ndef zeta():\n    return alpha()\n",
+    )
+    .unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let base = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "alpha", "limit": 10}),
+    )
+    .unwrap();
+    write_issue60_plugin(
+        &root,
+        "acme.sem",
+        &["ranking.semantic"],
+        "\"semantic-provider:acme.sem\" = {priority=1}\n",
+        None,
+        "import json\nprint(json.dumps({'output': {'semantic': 0.0}}))\n",
+    );
+    let out = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "alpha", "limit": 10}),
+    )
+    .unwrap();
+    let base_rank = base["items"][0]["rank"].as_f64().unwrap();
+    let out_rank = out["items"][0]["rank"].as_f64().unwrap();
+    assert!(
+        out_rank < base_rank,
+        "provider semantic 0 is a real share (no 1/0.9 scale): base {base_rank} vs provider {out_rank}"
+    );
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.required-policy-errors verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.viewer-panels
+fn required_and_optional_panel_failures_follow_policy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    write_issue60_plugin(
+        &root,
+        "acme.bad",
+        &["viewer.panel", "context.section"],
+        "\"viewer-panel:acme.bad\" = {priority=1}\n\"context-section:acme.bad\" = {priority=1}\n",
+        Some("required"),
+        "import sys\nsys.exit(7)\n",
+    );
+    assert!(
+        scc_engine::invoke(&root, "viewer.panels", serde_json::json!({})).is_err(),
+        "required viewer panel failure must be an error"
+    );
+    assert!(
+        scc_engine::invoke(
+            &root,
+            "context.task",
+            serde_json::json!({"goal": "hi", "files": [], "symbols": [], "budget": null, "hook": false}),
+        )
+        .is_err(),
+        "required context section failure must be an error"
+    );
+    write_issue60_plugin(
+        &root,
+        "acme.req",
+        &["ranking.feature"],
+        "\"rank-feature:acme.r\" = {priority=1}\n",
+        Some("required"),
+        "import sys\nsys.exit(5)\n",
+    );
+    assert!(
+        scc_engine::invoke(
+            &root,
+            "ranking.symbols",
+            serde_json::json!({"goal": "hi", "limit": 5}),
+        )
+        .is_err(),
+        "required ranking hook failure must be an error"
+    );
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.optional-diagnostics verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.context-sections
+fn optional_plugin_failures_surface_diagnostics() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    write_issue60_plugin(
+        &root,
+        "acme.warn",
+        &["ranking.feature", "context.section"],
+        "\"rank-feature:acme.f\" = {priority=1}\n\"context-section:acme.c\" = {priority=1}\n",
+        None,
+        "import sys\nsys.exit(9)\n",
+    );
+    let ranked = scc_engine::invoke(
+        &root,
+        "ranking.symbols",
+        serde_json::json!({"goal": "hi", "limit": 5}),
+    )
+    .unwrap();
+    let diags = ranked["plugin_diagnostics"].as_array().expect("ranking diagnostics surfaced");
+    assert!(diags.iter().any(|d| d["plugin"] == "acme.warn"), "{ranked}");
+    let task = scc_engine::invoke(
+        &root,
+        "context.task",
+        serde_json::json!({"goal": "hi", "files": [], "symbols": [], "budget": null, "hook": false}),
+    )
+    .unwrap();
+    let warnings = task["pack"]["warnings"].as_array().expect("pack warnings");
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap_or("").contains("acme.warn")),
+        "context section diagnostic surfaced in warnings: {task}"
+    );
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.panel-unsafe-html verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.viewer-panels
+fn viewer_panel_rejects_script_event_and_javascript_urls() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    for (id, html) in [
+        ("acme.i", "<img src=x onerror=alert(1)>"),
+        ("acme.s", "<svg onload=alert(1)>"),
+        ("acme.a", "<a href=\"javascript:alert(1)\">x</a>"),
+    ] {
+        write_issue60_plugin(
+            &root,
+            id,
+            &["viewer.panel"],
+            &format!("\"viewer-panel:{id}.p\" = {{priority=1}}\n"),
+            None,
+            &format!("import json\nprint(json.dumps({{'output': {{'title': 'T', 'html': {html:?}}}}}))\n"),
+        );
+    }
+    let out = scc_engine::invoke(&root, "viewer.panels", serde_json::json!({})).unwrap();
+    assert_eq!(out["panels"].as_array().unwrap().len(), 0, "{out}");
+    assert_eq!(out["skipped"].as_array().unwrap().len(), 3, "{out}");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.origin-promotion-epoch verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-plugins.promote-sidecar
+fn contribution_preserves_origin_and_promotion_keeps_all_rows_and_bumps_epoch() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def alpha():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    write_issue60_plugin(&root, "acme.t", &[], "", None, "");
+    let store = scc_engine::workspace::open_store(&root).unwrap();
+    let ids: Vec<String> = store
+        .all_entities()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let (a, b) = (ids[0].clone(), ids[1].clone());
+    let batch = serde_json::json!({
+        "entities": [
+            {"id": "plugin:acme.t/zone", "kind": "plugin:acme.t/zone", "name": "zone", "attributes": {}, "evidence": []}
+        ],
+        "relationships": [
+            {"id": "plugin:acme.t/rel", "subject": a, "predicate": "calls", "object": b, "provenance": "INFERRED", "confidence": 0.5, "evidence": []}
+        ],
+        "evidence": []
+    });
+    let before = store.model_epoch().unwrap().evidence;
+    let out = scc_engine::plugins::commit_contribution(&store, "acme.t", &batch).unwrap();
+    assert_eq!(out["relationships"], serde_json::json!(1), "{out}");
+    let entity = store.get_entity("plugin:acme.t/zone").unwrap().unwrap();
+    assert_eq!(
+        entity.origin.as_ref().and_then(|o| o.get("plugin_id")).and_then(|v| v.as_str()),
+        Some("acme.t"),
+        "entity origin persisted: {:?}",
+        entity.origin
+    );
+    let rel = store
+        .all_relationships()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "plugin:acme.t/rel")
+        .unwrap();
+    assert_eq!(
+        rel.origin.as_ref().and_then(|o| o.get("plugin_id")).and_then(|v| v.as_str()),
+        Some("acme.t"),
+        "relationship origin persisted: {:?}",
+        rel.origin
+    );
+    assert!(store.model_epoch().unwrap().evidence > before, "contribution must bump Evidence epoch");
+
+    let epoch1 = store.model_epoch().unwrap().evidence;
+    scc_engine::invoke(
+        &root,
+        "plugins.promote",
+        serde_json::json!({
+            "plugin": "acme.t",
+            "assertions": [{"subject": a, "predicate": "calls", "object": b, "confidence": 0.9, "exact": true}],
+        }),
+    )
+    .unwrap();
+    scc_engine::invoke(
+        &root,
+        "plugins.promote",
+        serde_json::json!({
+            "plugin": "acme.t",
+            "assertions": [{"subject": a, "predicate": "imports", "object": b, "confidence": 0.8, "exact": false}],
+        }),
+    )
+    .unwrap();
+    let rels = store.all_relationships().unwrap();
+    let promoted: Vec<_> = rels
+        .iter()
+        .filter(|r| r.id.starts_with("plugin:acme.t/promoted/"))
+        .collect();
+    assert_eq!(promoted.len(), 2, "second promotion must not overwrite first: {promoted:?}");
+    assert!(store.model_epoch().unwrap().evidence > epoch1, "promotion must bump Evidence epoch");
+}
+
+#[test]
+// trace:v1 id=test.scc-engine-plugins.import-plugin-literal verifies=REQ-SI-503JSBGP exercises=impl.scc-engine-state.plugin-evidence
+fn import_plugin_literal_accepts_plugin_id_input() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.py"), "def alpha():\n    return 1\n").unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    write_issue60_plugin(
+        &root,
+        "acme.ev2",
+        &["evidence.import"],
+        "\"evidence-provider:acme.ev2\" = {priority=1}\n",
+        None,
+        "import json\nprint(json.dumps({'output': {'batch': {'entities': [{'id': 'plugin:acme.ev2/finding/1', 'kind': 'plugin:acme.ev2/finding', 'name': 'finding'}], 'relationships': [], 'evidence': []}}}))\n",
+    );
+    let missing = scc_engine::invoke(&root, "import.plugin", serde_json::json!({"file": "main.py"}));
+    assert!(missing.is_err(), "missing plugin id must fail clearly: {missing:?}");
+    let out = scc_engine::invoke(
+        &root,
+        "import.plugin",
+        serde_json::json!({"plugin": "acme.ev2", "file": "main.py"}),
+    )
+    .unwrap();
+    assert_eq!(out["symbols"], serde_json::json!(1), "{out}");
 }

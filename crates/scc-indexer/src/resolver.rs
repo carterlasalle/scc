@@ -199,7 +199,7 @@ pub fn resolve_repository_with_config(
     // plugins run as backends after the built-ins, through the same
     // SemanticResolver contract and validate-then-commit path. Absent
     // plugins = no-op; dead plugins degrade per file, never fatal.
-    for mut plugin in PluginResolver::all_with_config(root, config) {
+    for mut plugin in PluginResolver::all_with_config(root, config)? {
         let pid = plugin.plugin.manifest.id.clone();
         report.backends_used.push(format!("plugin:{pid}"));
         let mut fatal: Option<String> = None;
@@ -363,28 +363,48 @@ impl PluginResolver {
             || plugin.manifest.operations.iter().any(|o| o == "resolution.resolve")
     }
 
-    /// All declared plugin resolvers, in discovery order (deterministic),
-    /// resolved through the project config (`plugins.enabled` allow-list,
-    /// per-plugin config, effective grants). Empty enabled = none active.
+    /// All active plugin resolvers, in deterministic extension DAG order.
+    /// Resolved through project config (`plugins.enabled` allow-list,
+    /// per-plugin config, effective grants); empty enabled = none active.
     // trace:exempt reason=internal-detail
-    pub fn all_with_config(root: &Path, config: &crate::Config) -> Vec<Self> {
-        let (active, _) = scc_plugin_host::active_plugins(
+    pub fn all_with_config(root: &Path, config: &crate::Config) -> Result<Vec<Self>, String> {
+        let (plugins, _) = scc_plugin_host::active_plugins(
             root,
             &config.plugins.enabled,
             &config.plugins.config,
             &config.plugins.grants,
         );
-        active
-            .into_iter()
-            .filter(Self::declares)
-            .map(|plugin| Self { plugin })
-            .collect()
+        let refs = scc_plugin_host::ordered_extension_refs(&plugins)?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (pi, ei) in refs {
+            let p = &plugins[pi];
+            if p.manifest.extensions[ei].extension_type != "resolver" {
+                continue;
+            }
+            if seen.insert(pi) {
+                out.push(Self { plugin: p.clone() });
+            }
+        }
+        for (pi, p) in plugins.into_iter().enumerate() {
+            if seen.contains(&pi) {
+                continue;
+            }
+            if p.manifest
+                .operations
+                .iter()
+                .any(|o| o == "resolution.resolve")
+            {
+                out.push(Self { plugin: p });
+            }
+        }
+        Ok(out)
     }
 
     // trace:exempt reason=internal-detail
     pub fn all(root: &Path) -> Vec<Self> {
         match load_root_config(root) {
-            Ok(config) => Self::all_with_config(root, &config),
+            Ok(config) => Self::all_with_config(root, &config).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
     }
@@ -407,7 +427,13 @@ impl SemanticResolver for PluginResolver {
         let input = serde_json::json!({"file": file, "calls": calls});
         let out = match scc_plugin_host::call(&self.plugin, "resolution.resolve", input, None) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                if self.plugin.manifest.failure_policy == "required" {
+                    return Err(format!(
+                        "plugin {} resolution.resolve failed: {e}",
+                        self.plugin.manifest.id
+                    ));
+                }
                 return Ok(LspResult { unresolved: calls.len(), errors: 1, ..Default::default() });
             }
         };
@@ -422,7 +448,12 @@ impl SemanticResolver for PluginResolver {
                 unresolved: calls.len().saturating_sub(n),
                 ..Default::default()
             }),
-            Err(_) => Ok(LspResult { unresolved: calls.len(), errors: 1, ..Default::default() }),
+            Err(e) => {
+                if self.plugin.manifest.failure_policy == "required" {
+                    return Err(format!("plugin {pid}: {e}"));
+                }
+                Ok(LspResult { unresolved: calls.len(), errors: 1, ..Default::default() })
+            }
         }
     }
 }

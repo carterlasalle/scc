@@ -304,6 +304,8 @@ pub struct Entity {
     pub attributes: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    #[serde(rename = "_origin", default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<serde_json::Value>,
 }
 
 // trace:exempt reason=internal-detail
@@ -316,6 +318,7 @@ impl Entity {
             name: name.into(),
             attributes: BTreeMap::new(),
             evidence: Vec::new(),
+            origin: None,
         }
     }
 
@@ -446,6 +449,8 @@ pub struct Relationship {
     pub evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verified_at: String,
+    #[serde(rename = "_origin", default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<serde_json::Value>,
 }
 
 // trace:exempt reason=internal-detail
@@ -467,6 +472,7 @@ impl Relationship {
             confidence: provenance.default_confidence(),
             evidence: Vec::new(),
             verified_at: String::new(),
+            origin: None,
         }
     }
 
