@@ -218,11 +218,28 @@ fn score_task(
     let budget = pack["budget"].as_u64().unwrap_or(u64::MAX) as usize;
     let budget_ok = tokens <= budget;
 
-    // normalized pack entities by kind
+    // normalized pack entities by kind. Store/data ids are keyed by their
+    // binding identity (constructor/connection string/scope), so score
+    // against the entity's call-site label instead of the id slug.
+    let entities = crate::open_store(&root).ok();
     let mut pack_by_kind: std::collections::BTreeMap<String, BTreeSet<String>> =
         Default::default();
     for id in &ids {
-        if let Some((kind, name)) = normalize_id(id) {
+        if let Some((kind, mut name)) = normalize_id(id) {
+            if matches!(kind.as_str(), "store" | "data") {
+                if let Some(e) = entities
+                    .as_ref()
+                    .and_then(|s| s.get_entity(id).ok().flatten())
+                {
+                    if kind == "store" {
+                        name = scc_core::sanitize_key(&e.name);
+                    } else if let Some(label) =
+                        e.attributes.get("store_label").and_then(|v| v.as_str())
+                    {
+                        name = scc_core::sanitize_key(&format!("{label}.{}", e.name));
+                    }
+                }
+            }
             pack_by_kind.entry(kind).or_default().insert(name);
         }
     }

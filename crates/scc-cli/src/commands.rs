@@ -155,7 +155,10 @@ pub fn cmd_status(root: &Path) -> crate::Result<()> {
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-scan work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-NX53P4B7
 pub fn cmd_scan(root: &Path, path: Option<&str>, json: bool) -> crate::Result<()> {
     let config = load_config(root)?;
-    let v = scc_engine::status::scan(root, &config, path).map_err(engine_err)?;
+    let query = path
+        .map(|p| p.trim_start_matches("./"))
+        .filter(|p| !p.is_empty());
+    let v = scc_engine::status::scan(root, &config, query).map_err(engine_err)?;
     let indexed = v["indexed"].as_array().cloned().unwrap_or_default();
     let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
     let failed = v["failed"].as_array().cloned().unwrap_or_default();
@@ -167,8 +170,7 @@ pub fn cmd_scan(root: &Path, path: Option<&str>, json: bool) -> crate::Result<()
     // Single path: one verdict line (exit 0 indexed, 1 skipped/failed, 2 missing).
     // A failed file still appears in the live `indexed` list (scan reads
     // bytes; only extraction needs UTF-8), so the snapshot check wins.
-    if let Some(q) = path {
-        let q = q.trim_start_matches("./");
+    if let Some(q) = query {
         if let Some(f) = indexed.iter().find(|f| f.get("path").and_then(|p| p.as_str()) == Some(q)) {
             if failed.iter().any(|f| f.get("path").and_then(|p| p.as_str()) == Some(q)) {
                 let reason = failed
@@ -302,24 +304,50 @@ pub fn cmd_atlas(
 // trace:exempt reason=internal-detail
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-context-startup work=WORK-wave-15-2-heterogeneous-hierarchy-edges-semantic-scoring-explain-rank-caching
 pub fn cmd_context_startup(root: &Path, budget_tokens: Option<usize>, full_size: bool) -> crate::Result<()> {
-    let store = open_store(root)?;
-    let config = load_config(root)?;
-    let stale = crate::stale_paths(&store)?;
-    let engine = scc_engine::workspace::open_engine(&store, &config, stale).map_err(engine_err)?;
-    let (startup, text) = engine.context().startup(&scc_api::StartupRequest { budget: budget_tokens }).map_err(engine_err)?;
+    // Route through the operation registry so plugin startup sections are
+    // included exactly as they are for MCP/HTTP/SDK transports.
+    let input = if full_size {
+        serde_json::json!({"budget": budget_tokens, "model": true})
+    } else {
+        serde_json::json!({"budget": budget_tokens})
+    };
+    let out = scc_engine::invoke(root, "context.startup", input).map_err(engine_err)?;
+    let text = out.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if full_size {
         // Full-size accounting: what the pack cost, what didn't fit, and
         // how to see each dropped piece. Agents use this to decide the
         // next narrower command (surface/task/structural per section).
+        let model = out
+            .get("model")
+            .ok_or_else(|| crate::CliError::Other("context.startup did not return model data".into()))?;
         let delivered: usize = scc_core::estimate_tokens(&text);
+        let surface_tokens = model
+            .get("surface_render")
+            .and_then(|v| v.get("token_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let atlas_budget_used = model
+            .get("atlas_budget_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let coverage_len = model
+            .get("coverage")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let omissions: Vec<&str> = model
+            .get("omissions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|o| o.as_str()).collect())
+            .unwrap_or_default();
         println!("startup full-size accounting");
         println!("  delivered_tokens: {delivered}");
-        println!("  surface_tokens: {}", startup.surface_render.token_count);
-        println!("  atlas_budget_used: {}", startup.atlas_budget_used);
-        println!("  coverage_notes: {}", startup.coverage.len());
-        if startup.omissions.iter().any(|o| o != "none") {
+        println!("  surface_tokens: {surface_tokens}");
+        println!("  atlas_budget_used: {atlas_budget_used}");
+        println!("  coverage_notes: {coverage_len}");
+        if omissions.iter().any(|o| *o != "none") {
             println!("dropped/truncated sections:");
-            for o in &startup.omissions {
+            for o in omissions {
                 if o == "none" {
                     continue;
                 }
@@ -579,7 +607,11 @@ pub fn cmd_context_task_json(
 /// (labeled external; never mixed with repository facts).
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-context-docs work=WORK-wave-15-2-heterogeneous-hierarchy-edges-semantic-scoring-explain-rank-caching
 pub fn cmd_context_docs(root: &Path, dependency: &str) -> crate::Result<()> {
-    print!("{}", scc_engine::invoke(root, "context.external_docs", serde_json::json!({"dependency": dependency})).map_err(engine_err)?);
+    let out = scc_engine::invoke(root, "context.external_docs", serde_json::json!({"dependency": dependency})).map_err(engine_err)?;
+    match out {
+        serde_json::Value::String(text) => print!("{text}"),
+        other => println!("{}", serde_json::to_string_pretty(&other)?),
+    }
     Ok(())
 }
 
@@ -667,24 +699,37 @@ pub fn cmd_verify(
     json: bool,
     unbounded: bool,
 ) -> crate::Result<()> {
-    let store = open_store(root)?;
-    let config = load_config(root)?;
-    let stale = crate::stale_paths(&store)?;
-    let engine = scc_engine::workspace::open_engine(&store, &config, stale).map_err(engine_err)?;
-    let pack = engine.context().verify(unbounded).map_err(engine_err)?;
+    // Route through the operation registry so plugin verify diagnostics are
+    // included exactly as they are for MCP/HTTP/SDK transports.
+    let out = scc_engine::invoke(
+        root,
+        "context.verify",
+        serde_json::json!({"unbounded": unbounded}),
+    )
+    .map_err(engine_err)?;
+    let warnings: Vec<String> = out
+        .get("warnings")
+        .and_then(|w| w.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|w| w.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
     if warnings_only {
-        for w in &pack.warnings {
+        for w in &warnings {
             println!("⚠ {w}");
         }
         return Ok(());
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&pack)?);
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
     // trace:inherit impl.crates-scc-cli-src-commands.cmd-verify reason=trailing-newline-for-shell-glue
-    print!("{}", pack.content);
-    if !pack.content.ends_with('\n') {
+    let content = out.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    print!("{content}");
+    if !content.ends_with('\n') {
         println!();
     }
     Ok(())
@@ -1586,20 +1631,21 @@ pub fn cmd_timing(root: &Path, all: bool, last: usize, json: bool) -> crate::Res
 /// prints the bytes to be freed and asks for confirmation.
 // trace:v1 id=impl.scc-cli-clean work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn cmd_clean(root: &Path, force: bool) -> crate::Result<()> {
-    let db = root.join(".scc").join("scc.db");
-    let sidecars = [".scc/scc.db-wal", ".scc/scc.db-shm"];
+    let dir = crate::state_dir(root);
+    let db = dir.join(crate::DB_FILE);
+    let sidecar_names = ["scc.db-wal", "scc.db-shm"];
     let mut targets: Vec<std::path::PathBuf> = Vec::new();
     if db.exists() {
         targets.push(db.clone());
     }
-    for s in sidecars {
-        let p = root.join(s);
+    for s in sidecar_names {
+        let p = dir.join(s);
         if p.exists() {
             targets.push(p);
         }
     }
     if targets.is_empty() {
-        println!("nothing to clean (no .scc/scc.db at {})", root.display());
+        println!("nothing to clean (no {} at {})", crate::DB_FILE, dir.display());
         return Ok(());
     }
     let bytes: u64 = targets.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
@@ -1645,7 +1691,7 @@ pub fn cmd_doctor(root: &Path, json: bool, deep: bool, network: bool, strict: bo
     let rep = scc_engine::integrations::doctor_report(&store, &config, root, deep, network).map_err(engine_err)?;
     let rows = rep.integrations;
     let agent_rows = rep.agents;
-    let mut warnings = rep.warnings;
+    let warnings = rep.warnings;
     let (scc_version, rev, stale_len, dangling, stats) =
         (rep.scc_version, rep.revision, rep.stale_files, rep.dangling_edges, rep.stats);
     if json {
@@ -1700,9 +1746,6 @@ pub fn cmd_doctor(root: &Path, json: bool, deep: bool, network: bool, strict: bo
         } else {
             println!("SUMMARY  {warnings} warning(s); run `scc doctor --deep` / `--network` for handshake detail");
         }
-    }
-    if dangling > 0 {
-        warnings += 1;
     }
     // `scc check-invariants` remains the CI gate for graph integrity;
     // doctor reports health (warnings) by default and fails only on
@@ -2129,7 +2172,8 @@ pub fn cmd_plugin_disable(root: &Path, id: &str) -> crate::Result<()> {
 /// `scc plugin invoke <operation> [json-input]`.
 // trace:v1 id=impl.crates-scc-cli-src-commands.cmd-plugin-invoke work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn cmd_plugin_invoke(root: &Path, operation: &str, input: &str) -> crate::Result<()> {
-    let input: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::json!({}));
+    let input: serde_json::Value = serde_json::from_str(input)
+        .map_err(|e| crate::CliError::Other(format!("invalid JSON input: {e}")))?;
     let out = scc_engine::invoke(root, operation, input).map_err(engine_err)?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())

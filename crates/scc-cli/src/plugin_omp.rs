@@ -184,7 +184,7 @@ fn skill_md() -> &'static str {
 }
 
 // trace:exempt reason=internal-helper
-fn scc_bin() -> String {
+pub(crate) fn scc_bin() -> String {
     if let Ok(v) = std::env::var("SCC_BIN") {
         let v = v.trim().to_string();
         if !v.is_empty() {
@@ -513,6 +513,22 @@ mod tests {
         assert!(
             ts.contains("session_switch") && ts.contains("session_branch") && ts.contains("session_tree"),
             "injection marker must reset on switch/branch/tree: {ts}"
+        );
+        assert!(
+            ts.contains("getBranch"),
+            "resume check must scan the active branch, not every session entry: {ts}"
+        );
+        assert!(
+            ts.contains("[\"context\", \"task\", \"--budget\", \"1500\", \"--\", prompt]"),
+            "task prompt must be separated from flags with --: {ts}"
+        );
+        assert!(
+            ts.contains("[\"checkpoint\", \"load\", \"--inject\"], cwd, CONTEXT_MS, signal"),
+            "checkpoint load must honor the handler abort signal: {ts}"
+        );
+        assert!(
+            !ts.contains("isOpaqueMutation(event.toolName) || isFileMutation(event.toolName)"),
+            "edit/write results must not run dirty snapshot git spawns: {ts}"
         );
         assert!(
             ts.contains("hash-object") || ts.contains("porcelain"),
