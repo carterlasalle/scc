@@ -6,7 +6,7 @@
 //! equivalence tests exact (docs/TEST_PLAN.md §7).
 
 use crate::model::{
-    ExtractedFile, ImportType, Route, StoreOp, StoreRef, SymbolKind, Test,
+    store_ref_fingerprint, ExtractedFile, ImportType, Route, StoreOp, StoreRef, SymbolKind, Test,
     TestKind,
 };
 use crate::resolve::{ResolvedCall, ResolvedImport, SymbolIndex};
@@ -988,6 +988,70 @@ impl<'a> Writer<'a> {
     }
 
 // trace:v1 id=impl.crates-scc-indexer-src-write-writer.write-store-refs work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+    /// Insert or merge a store/data/topic entity shared by one binding.
+    /// Preserves sources, evidence, and per-file call-site labels whenever
+    /// the same binding key is written from more than one path.
+    fn upsert_store_entity(
+        &self,
+        mut entity: scc_core::Entity,
+        path: &str,
+        label: &str,
+    ) -> Result<(), scc_store::StoreError> {
+        let id = entity.id.clone();
+        let mut sources = self.store.entity_sources(&id).unwrap_or_default();
+        if !sources.iter().any(|s| s == path) {
+            sources.push(path.to_string());
+            sources.sort();
+        }
+        let existing = self.store.get_entity(&id)?;
+        let mut attrs = existing
+            .as_ref()
+            .map(|e| e.attributes.clone())
+            .unwrap_or_default();
+        let mut evidence = existing
+            .as_ref()
+            .map(|e| e.evidence.clone())
+            .unwrap_or_default();
+        for ev in entity.evidence {
+            if !evidence.contains(&ev) {
+                evidence.push(ev);
+            }
+        }
+        let mut labels_by_path: BTreeMap<String, Vec<String>> = attrs
+            .get("labels_by_path")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let entry = labels_by_path.entry(path.to_string()).or_default();
+        if !entry.iter().any(|l| l == label) {
+            entry.push(label.to_string());
+            entry.sort();
+        }
+        let mut labels: Vec<String> = labels_by_path.values().flatten().cloned().collect();
+        labels.sort();
+        labels.dedup();
+        for (k, v) in entity.attributes {
+            if k != "labels_by_path" {
+                attrs.entry(k).or_insert(v);
+            }
+        }
+        attrs.insert(
+            "labels_by_path".to_string(),
+            serde_json::to_value(&labels_by_path).unwrap_or(serde_json::json!({})),
+        );
+        attrs.insert(
+            "labels".to_string(),
+            serde_json::to_value(&labels).unwrap_or(serde_json::json!([])),
+        );
+        if entity.kind == kinds::DATA_STORE {
+            if let Some(first) = labels.first() {
+                entity.name = first.clone();
+            }
+        }
+        entity.attributes = attrs;
+        entity.evidence = evidence;
+        self.store.insert_entity(&entity, &sources)
+    }
+
     fn write_store_refs(
         &self,
         path: &str,
@@ -995,15 +1059,34 @@ impl<'a> Writer<'a> {
         file_id: &str,
     ) -> Result<(), scc_store::StoreError> {
         for sr in &ef.store_refs {
-            let store_id = entity_id(self.repo_id, kinds::DATA_STORE, &sr.store);
+            let binding_key = ef
+                .store_keys
+                .get(&store_ref_fingerprint(sr))
+                .cloned()
+                .unwrap_or_default();
+            let binding_key = if binding_key.is_empty() {
+                // Legacy/plugin extractors: at minimum isolate by
+                // file + enclosing scope so unrelated services never share
+                // a store entity by bare variable name.
+                format!(
+                    "{}::{}::{}",
+                    path,
+                    sr.caller.as_deref().unwrap_or("module"),
+                    sr.store
+                )
+            } else {
+                binding_key
+            };
+            let store_id = entity_id(self.repo_id, kinds::DATA_STORE, &binding_key);
             let mut se = scc_core::Entity::new(store_id.clone(), kinds::DATA_STORE, sr.store.clone());
+            se.attr("binding", serde_json::json!(binding_key.clone()));
             if let Some(tech) = &sr.technology {
                 se.attr("technology", serde_json::json!(tech));
             }
             let ev = self.ev(path, "store", &sr.store, sr.line);
             self.store.insert_evidence(&ev)?;
             se.evidence.push(ev.id.clone());
-            self.store.insert_entity(&se, &[path.to_string()])?;
+            self.upsert_store_entity(se, path, &sr.store)?;
 
             let caller_id = sr
                 .caller
@@ -1034,10 +1117,15 @@ impl<'a> Writer<'a> {
             if let Some(target) = &sr.target {
                 match sr.op {
                     StoreOp::Publish | StoreOp::Subscribe => {
-                        let topic_id = entity_id(self.repo_id, kinds::TOPIC, target);
+                        let topic_id = entity_id(
+                            self.repo_id,
+                            kinds::TOPIC,
+                            &format!("{}.{}", binding_key, target),
+                        );
                         let mut te = scc_core::Entity::new(topic_id.clone(), kinds::TOPIC, target.clone());
-                        te.attr("store", serde_json::json!(sr.store));
-                        self.store.insert_entity(&te, &[path.to_string()])?;
+                        te.attr("store", serde_json::json!(binding_key.clone()));
+                        te.attr("store_label", serde_json::json!(sr.store));
+                        self.upsert_store_entity(te, path, &sr.store)?;
                         let rel = Relationship::new(
                             rel_id(&["topic", &caller_id, predicate, &topic_id]),
                             caller_id.clone(),
@@ -1052,11 +1140,12 @@ impl<'a> Writer<'a> {
                         let data_id = entity_id(
                             self.repo_id,
                             kinds::DATA_ENTITY,
-                            &format!("{}.{}", sr.store, target),
+                            &format!("{}.{}.{}", sr.store, target, binding_key),
                         );
                         let mut de = scc_core::Entity::new(data_id.clone(), kinds::DATA_ENTITY, target.clone());
-                        de.attr("store", serde_json::json!(sr.store));
-                        self.store.insert_entity(&de, &[path.to_string()])?;
+                        de.attr("store", serde_json::json!(binding_key.clone()));
+                        de.attr("store_label", serde_json::json!(sr.store));
+                        self.upsert_store_entity(de, path, &sr.store)?;
                         // store contains data
                         let rel = Relationship::new(
                             rel_id(&["contains", &store_id, &data_id]),
@@ -1259,6 +1348,138 @@ mod tests {
         }
         let exps = store.entities_by_kind(scc_core::kinds::EXPORT).unwrap();
         assert_eq!(exps.len(), 2, "exports stay per file too: {exps:?}");
+    }
+
+    // trace:v1 id=test.scc.write.store-keys verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-write-writer.write-store-refs
+    #[test]
+    fn store_refs_key_by_binding_and_scope_legacy_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let writer = Writer::new(&store, "r", "rev");
+
+        let mut ef = ExtractedFile::default();
+        let sr = StoreRef {
+            caller: Some("fetch".into()),
+            store: "client".into(),
+            technology: None,
+            op: StoreOp::Read,
+            target: None,
+            line: 2,
+        };
+        ef.store_keys.insert(
+            store_ref_fingerprint(&sr),
+            "python:billing/service.py:fetch:httpx.Client".into(),
+        );
+        ef.store_refs.push(sr);
+        writer
+            .write_source("billing/service.py", "h1", &ef, &[], &[], &SymbolIndex::new("r"))
+            .unwrap();
+
+        let mut legacy = ExtractedFile::default();
+        legacy.store_refs.push(StoreRef {
+            caller: Some("fetch".into()),
+            store: "client".into(),
+            technology: None,
+            op: StoreOp::Read,
+            target: None,
+            line: 2,
+        });
+        writer
+            .write_source("shipping/service.py", "h2", &legacy, &[], &[], &SymbolIndex::new("r"))
+            .unwrap();
+
+        let stores = store.entities_by_kind(scc_core::kinds::DATA_STORE).unwrap();
+        assert_eq!(stores.len(), 2, "unrelated services keep distinct stores: {stores:?}");
+        let mut bindings: Vec<&str> = stores
+            .iter()
+            .map(|e| e.attributes["binding"].as_str().unwrap())
+            .collect();
+        bindings.sort();
+        assert_eq!(
+            bindings,
+            vec![
+                "python:billing/service.py:fetch:httpx.Client",
+                "shipping/service.py::fetch::client",
+            ]
+        );
+        assert!(stores.iter().all(|e| e.name == "client"), "label stays call-site name");
+    }
+
+    #[test]
+    fn shared_store_binding_merges_provenance_labels_and_survives_purge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let writer = Writer::new(&store, "r", "rev");
+        let shared = "python:sqlite3.connect:app.db";
+        for (path, caller, label) in [
+            ("a.py", "load_a", "handle"),
+            ("b.py", "load_b", "client"),
+        ] {
+            let mut ef = ExtractedFile::default();
+            let sr = StoreRef {
+                caller: Some(caller.into()),
+                store: label.into(),
+                technology: Some("sql".into()),
+                op: StoreOp::Read,
+                target: None,
+                line: 3,
+            };
+            ef.store_keys.insert(store_ref_fingerprint(&sr), shared.into());
+            ef.store_refs.push(sr);
+            writer
+                .write_source(path, "h", &ef, &[], &[], &SymbolIndex::new("r"))
+                .unwrap();
+        }
+        let stores = store.entities_by_kind(scc_core::kinds::DATA_STORE).unwrap();
+        assert_eq!(stores.len(), 1, "same binding key shares one entity: {stores:?}");
+        let id = stores[0].id.clone();
+        assert_eq!(
+            store.entity_sources(&id).unwrap(),
+            vec!["a.py".to_string(), "b.py".to_string()]
+        );
+        assert_eq!(
+            stores[0].attributes["labels"],
+            serde_json::json!(["client", "handle"])
+        );
+        assert_eq!(stores[0].name, "client");
+        store.purge_path("a.py").unwrap();
+        let left = store.get_entity(&id).unwrap().expect("shared store survives one purge");
+        assert_eq!(store.entity_sources(&id).unwrap(), vec!["b.py".to_string()]);
+        assert_eq!(left.attributes["labels"], serde_json::json!(["client"]));
+        store.purge_path("b.py").unwrap();
+        assert!(store.get_entity(&id).unwrap().is_none(), "last source purge deletes");
+    }
+
+    #[test]
+    fn same_named_topics_stay_distinct_per_store_binding() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let writer = Writer::new(&store, "r", "rev");
+        for (path, key) in [("a.py", "python:broker:a"), ("b.py", "python:broker:b")] {
+            let mut ef = ExtractedFile::default();
+            let sr = StoreRef {
+                caller: Some("emit".into()),
+                store: "producer".into(),
+                technology: Some("kafka".into()),
+                op: StoreOp::Publish,
+                target: Some("events".into()),
+                line: 2,
+            };
+            ef.store_keys.insert(store_ref_fingerprint(&sr), key.into());
+            ef.store_refs.push(sr);
+            writer
+                .write_source(path, "h", &ef, &[], &[], &SymbolIndex::new("r"))
+                .unwrap();
+        }
+        let topics = store.entities_by_kind(scc_core::kinds::TOPIC).unwrap();
+        assert_eq!(topics.len(), 2, "same topic name on different stores stays distinct: {topics:?}");
+        assert_ne!(topics[0].id, topics[1].id);
     }
 
     #[test]

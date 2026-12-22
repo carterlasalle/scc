@@ -537,12 +537,13 @@ fn boundary_name(line: &str, language: &str) -> Option<String> {
 
 /// Name of the nearest function/class declared on a line strictly above
 /// 1-based `line` in `content`, if any.
+// trace:exempt reason=internal-detail
 fn enclosing_symbol(content: &str, language: &str, line: u32) -> Option<String> {
     if line < 2 {
         return None;
     }
     let lines: Vec<&str> = content.lines().collect();
-    let mut i = (line - 1) as usize;
+    let mut i = ((line - 1) as usize).min(lines.len());
     while i > 0 {
         i -= 1;
         if let Some(name) = boundary_name(lines[i], language) {
@@ -675,6 +676,17 @@ const e = other.process.env["NESTED_SECRET"];
         // unsupported languages are skipped entirely
         assert!(scan_config_refs("x = os.getenv(\"K\")\n", "rust").is_empty());
         assert!(scan_config_refs("x = process.env.K\n", "go").is_empty());
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn enclosing_symbol_clamps_line_beyond_content() {
+        let content = "def main():\n    pass\n";
+        assert_eq!(
+            enclosing_symbol(content, "python", 999),
+            Some("main".to_string())
+        );
+        assert_eq!(enclosing_symbol("", "python", 999), None);
     }
 
     #[test]

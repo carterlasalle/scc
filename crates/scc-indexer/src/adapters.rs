@@ -484,6 +484,32 @@ pub struct ImportReport {
     pub errors: usize,
 }
 
+/// Run an adapter's evidence writes and its Evidence epoch bump in one
+/// IMMEDIATE transaction: a mid-import failure rolls the writes back instead
+/// of leaving committed rows with a stale epoch, and concurrent imports are
+/// serialized.
+pub(crate) fn atomic_import<T>(
+    store: &Store,
+    label: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    store
+        .batch_begin()
+        .map_err(|e| format!("{label}: begin: {e}"))?;
+    match f() {
+        Ok(v) => {
+            store
+                .batch_end()
+                .map_err(|e| format!("{label}: commit: {e}"))?;
+            Ok(v)
+        }
+        Err(e) => {
+            store.batch_abort();
+            Err(e)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shared helpers
 // ---------------------------------------------------------------------------
@@ -498,13 +524,56 @@ fn roles_of(v: &Value) -> u64 {
     v.get("symbol_roles").and_then(Value::as_u64).unwrap_or(0)
 }
 
-// trace:v1 id=impl.scc.indexer.adapters.range-of work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
-fn range_of(v: &Value) -> Option<(u64, u64)> {
-    let a = v.get("range")?.as_array()?;
-    if a.len() < 2 {
-        return None;
+/// SCIP source range in line/character coordinates.
+///
+/// SCIP encodes `range` as `[startLine, startChar, endChar]` for a
+/// single-line range or `[startLine, startChar, endLine, endChar]` for a
+/// multi-line range. Positions are compared lexicographically through a
+/// monotonic `u128` key so span arithmetic can never underflow.
+// trace:exempt reason=internal-detail
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScipRange {
+    start_line: u64,
+    start_char: u64,
+    end_line: u64,
+    end_char: u64,
+}
+
+impl ScipRange {
+    fn start_key(self) -> u128 {
+        ((self.start_line as u128) << 64) | self.start_char as u128
     }
-    Some((a[0].as_u64()?, a[1].as_u64()?))
+
+    fn end_key(self) -> u128 {
+        ((self.end_line as u128) << 64) | self.end_char as u128
+    }
+
+    fn contains(self, other: ScipRange) -> bool {
+        self.start_key() <= other.start_key() && other.end_key() <= self.end_key()
+    }
+
+    fn span(self) -> u128 {
+        self.end_key().saturating_sub(self.start_key())
+    }
+}
+
+// trace:v1 id=impl.scc.indexer.adapters.range-of work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+fn range_of(v: &Value) -> Option<ScipRange> {
+    let a = v.get("range")?.as_array()?;
+    let start_line = a.first()?.as_u64()?;
+    let start_char = a.get(1)?.as_u64()?;
+    let (end_line, end_char) = match a.len() {
+        3 => (start_line, a[2].as_u64()?),
+        4 => (a[2].as_u64()?, a[3].as_u64()?),
+        _ => return None,
+    };
+    let range = ScipRange {
+        start_line,
+        start_char,
+        end_line,
+        end_char,
+    };
+    (range.start_key() <= range.end_key()).then_some(range)
 }
 
 /// SCIP definition flag: roles include DEFINITION (0x1), or any relationship
@@ -699,9 +768,9 @@ struct ScipDoc {
     file: String,
     file_id: String,
     /// (symbol, range, entity id) — definition occurrences in this document.
-    defs: Vec<(String, (u64, u64), String)>,
+    defs: Vec<(String, ScipRange, String)>,
     /// (symbol, range) — reference/read occurrences in this document.
-    refs: Vec<(String, (u64, u64))>,
+    refs: Vec<(String, ScipRange)>,
     /// Referenced symbols from non-definition `symbols` entries (imports).
     imports: Vec<String>,
 }
@@ -732,7 +801,9 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    atomic_import(store, "scip", || {
     let mut report = ImportReport::default();
+    let mut persisted = false;
     let mut created: HashSet<String> = HashSet::new();
     let mut defs: HashMap<String, ScipDef> = HashMap::new();
     let mut docs: Vec<ScipDoc> = Vec::new();
@@ -773,6 +844,7 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         store
             .insert_entity(&fe, std::slice::from_ref(&source))
             .map_err(|e| format!("scip: entity: {e}"))?;
+        persisted = true;
 
         let mut doc = ScipDoc {
             file: file.to_string(),
@@ -939,8 +1011,8 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
             let subject = doc
                 .defs
                 .iter()
-                .filter(|(_, (s, e), _)| *s <= range.0 && range.1 <= *e)
-                .min_by_key(|(_, (s, e), _)| e - s)
+                .filter(|(_, def_range, _)| def_range.contains(*range))
+                .min_by_key(|(_, def_range, _)| def_range.span())
                 .map(|(_, _, id)| id.clone())
                 .unwrap_or_else(|| doc.file_id.clone());
             if !call_edges.insert((subject.clone(), target.entity.clone())) {
@@ -966,7 +1038,13 @@ pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<Impor
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("scip: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -995,7 +1073,9 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
         .ok_or("ccg: top-level JSON must be an object")?;
 
     let repo = &store.repo_id;
+    atomic_import(store, "ccg", || {
     let mut report = ImportReport::default();
+    let mut persisted = false;
     let source = source.to_string();
     let layers = root
         .get("layers")
@@ -1036,6 +1116,7 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
             store
                 .insert_entity(&e, std::slice::from_ref(&source))
                 .map_err(|e| format!("ccg: entity: {e}"))?;
+            persisted = true;
         }
     }
 
@@ -1080,6 +1161,7 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
             store
                 .insert_symbol(file, name, kind, None, 0, 0, true, None)
                 .map_err(|e| format!("ccg: symbol row: {e}"))?;
+            persisted = true;
             by_id.entry(id.clone()).or_insert_with(|| id.clone());
             by_name.entry(name.to_string()).or_insert_with(|| id.clone());
             report.symbols += 1;
@@ -1143,7 +1225,13 @@ pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<Import
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("ccg: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 #[cfg(test)]
@@ -1222,9 +1310,9 @@ mod tests {
           "language": "python",
           "relative_path": "a/util.py",
           "occurrences": [
-            {"range": [0, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 1},
-            {"range": [100, 130], "symbol": "scip-python python pkg a util#other", "symbol_roles": 1},
-            {"range": [105, 125], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 2}
+            {"range": [0, 0, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 1},
+            {"range": [10, 0, 30], "symbol": "scip-python python pkg a util#other", "symbol_roles": 1},
+            {"range": [10, 4, 12], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 2}
           ],
           "symbols": [
             {"symbol": "scip-python python pkg a util#helper", "documentation": ["Helper doc."],
@@ -1238,9 +1326,9 @@ mod tests {
           "language": "python",
           "relative_path": "b/main.py",
           "occurrences": [
-            {"range": [0, 30], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 1},
-            {"range": [5, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 2},
-            {"range": [6, 19], "symbol": "scip-python python pkg a util#other", "symbol_roles": 4}
+            {"range": [0, 0, 60], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 1},
+            {"range": [0, 5, 15], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 2},
+            {"range": [0, 20, 30], "symbol": "scip-python python pkg a util#other", "symbol_roles": 4}
           ],
           "symbols": [
             {"symbol": "scip-python python pkg b main#use_it",
@@ -1369,9 +1457,9 @@ mod tests {
               "documents": [
                 {"language": "python", "relative_path": "x.py",
                  "occurrences": [
-                   {"range": [0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 1},
-                   {"range": [40, 55], "symbol": "scip-python python pkg nowhere#thing", "symbol_roles": 2},
-                   {"range": [60, 70], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 2}
+                   {"range": [0, 0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 1},
+                   {"range": [40, 0, 15], "symbol": "scip-python python pkg nowhere#thing", "symbol_roles": 2},
+                   {"range": [60, 0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 2}
                  ],
                  "symbols": [{"symbol": "scip-python python pkg x#local_fn",
                               "relationships": [{"symbol": "scip-python python pkg x#local_fn", "is_definition": true, "symbol_roles": 1}]}],
@@ -1408,6 +1496,50 @@ mod tests {
             .unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].provenance, Provenance::Resolved);
+    }
+
+    #[test]
+    fn scip_ranges_use_line_and_column_without_underflow() {
+        let (store, dir) = store();
+        let p = write(
+            &dir,
+            "line_column.scip",
+            r#"{
+              "metadata": {"tool": {"name": "scip-python", "version": "1.2.3"}},
+              "documents": [
+                {"language": "python", "relative_path": "r.py",
+                 "occurrences": [
+                   {"range": [10, 2, 5], "symbol": "scip-python python pkg r#outer", "symbol_roles": 1},
+                   {"range": [20, 0, 5], "symbol": "scip-python python pkg r#callee", "symbol_roles": 1},
+                   {"range": [10, 2, 4], "symbol": "scip-python python pkg r#callee", "symbol_roles": 2}
+                 ],
+                 "symbols": [
+                   {"symbol": "scip-python python pkg r#outer", "relationships": [{"symbol": "scip-python python pkg r#outer", "is_definition": true, "symbol_roles": 1}]},
+                   {"symbol": "scip-python python pkg r#callee", "relationships": [{"symbol": "scip-python python pkg r#callee", "is_definition": true, "symbol_roles": 1}]}
+                 ]}
+              ]
+            }"#,
+        );
+
+        let rep = import_scip(&store, &p).unwrap();
+        assert_eq!(
+            rep,
+            ImportReport {
+                symbols: 2,
+                calls: 1,
+                imports: 0,
+                errors: 0
+            }
+        );
+        let outer = symbol_id("repo", "r.py", "outer");
+        let callee = symbol_id("repo", "r.py", "callee");
+        assert_eq!(
+            store
+                .relationships_between(&outer, predicates::CALLS, &callee)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

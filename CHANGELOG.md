@@ -69,6 +69,28 @@ noise-model fixes — no new features.
   commands split into argv without a shell while only explicitly approved
   `SCC_*` variables reach the child. Upgraded stores re-scan unchanged files
   once so stale configuration entities and FTS rows are purged.
+- **Binding-keyed store entities (#28).** `DATA_STORE` entities are keyed
+  by what the receiver binds to — constructor/import plus module/scope/slot,
+  or an opaque hash of the connection target / env reference — rather than
+  the variable name. Renamed receivers (`api = httpx.Client()`,
+  `handle = sqlite3.connect(...)`), aliases, injected/typed params, factory
+  arguments, captured locals, and forward definitions are detected;
+  matching connection targets still share one store across files, while
+  service-local clients, same-scope receivers, and SQLite `:memory:`
+  databases stay distinct. Credential-bearing connection strings are hashed
+  and never persisted raw. Shared entities merge sources/provenance/labels
+  and survive single-path purges, topic ids include the store binding, Go/
+  Java/Rust/TS receiver fields share a stable key across methods, and
+  upgrading an existing index forces one re-extraction so old label-keyed
+  stores do not survive. The call-site variable stays the entity label;
+  legacy/plugin extractors fall back to path + enclosing scope + label.
+- **Crash and memory hardening (#63).** SCIP ranges parse line/character
+  intervals instead of subtracting line from column; diagram/map/pack labels
+  truncate at UTF-8 character boundaries; single-file declared component
+  paths no longer slice out of bounds; scan checks file metadata size before
+  reading; LSP/Context7 cap `Content-Length` bodies; TraceLayer parses
+  escaped multibyte chars; and clustering stores sparse active-pair weights
+  instead of five dense `n x n` matrices.
 - **Impact closure, config authority, boundaries, and flow CFG (#64).**
   `impact_context` now feeds the transitive importer/caller closure into
   affected components, flows, contracts, invariants, tests, and risk; fails
