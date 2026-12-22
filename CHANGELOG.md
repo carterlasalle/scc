@@ -69,6 +69,16 @@ noise-model fixes — no new features.
   commands split into argv without a shell while only explicitly approved
   `SCC_*` variables reach the child. Upgraded stores re-scan unchanged files
   once so stale configuration entities and FTS rows are purged.
+- **Context compiler defects (#66).** Startup keeps `SYSTEM-CRITICAL
+  SYMBOLS` on the normal under-budget path and refreshes the rendered
+  surface on the overflow rebalance; rank stems only doubled consonants
+  and filters stale lexical hits; component `OWNS`, flow evidence, and
+  state-test matching use structured claims/real symbol-file edges; Atlas
+  matches uppercase provenance, treats production paths as production,
+  and filters stale flow graphs/invocation surfaces; structural source
+  keeps non-logging lookalikes and detects class constructors; stack loci
+  strip parenthesized wrappers; responsibility arrays feed embeddings,
+  BM25, and relevance.
 - **Binding-keyed store entities (#28).** `DATA_STORE` entities are keyed
   by what the receiver binds to — constructor/import plus module/scope/slot,
   or an opaque hash of the connection target / env reference — rather than

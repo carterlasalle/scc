@@ -139,6 +139,57 @@ impl<'a> TrustedGraphView<'a> {
         self.stale_entities.contains(id)
     }
 
+    /// Stale evidence OR placement on a stale path. Used by Atlas
+    /// entrypoints/flows whose actors may carry a stale `file` or
+    /// `implementation.paths` without stale evidence on the entity itself.
+    // trace:exempt reason=internal-detail
+    pub fn is_stale_entity_or_path(&self, e: &Entity) -> bool {
+        if self.is_stale_entity(&e.id)
+            || e.evidence.iter().any(|ev| self.stale_evidence.contains(ev))
+        {
+            return true;
+        }
+        for key in ["file", "path"] {
+            if let Some(path) = e.attributes.get(key).and_then(|v| v.as_str()) {
+                if self.is_stale_path(path) {
+                    return true;
+                }
+            }
+        }
+        if let Some(paths) = e
+            .attributes
+            .get("implementation")
+            .and_then(|i| i.get("paths"))
+            .and_then(|p| p.as_array())
+        {
+            if paths
+                .iter()
+                .filter_map(|p| p.as_str())
+                .any(|p| self.is_stale_path(p))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A flow actor is stale when its entity/component is stale or placed on
+    /// a stale path.
+    // trace:exempt reason=internal-detail
+    pub fn is_stale_actor(&self, actor: &str) -> bool {
+        if let Some(e) = self.graph.entities.get(actor) {
+            if self.is_stale_entity_or_path(e) {
+                return true;
+            }
+        }
+        if let Some(c) = self.graph.components.iter().find(|c| c.id == actor) {
+            if self.is_stale_entity_or_path(c) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn rel_allowed(&self, r: &Relationship) -> bool {
         if r.evidence.iter().any(|ev| self.stale_evidence.contains(ev)) {
             return false;
@@ -268,10 +319,10 @@ impl<'a> TrustedGraphView<'a> {
     pub fn flows(&self) -> Vec<Flow> {
         let mut out: Vec<Flow> = Vec::new();
         for f in &self.graph.flows {
-            let stale = f
-                .steps
-                .iter()
-                .any(|s| s.evidence.iter().any(|ev| self.stale_evidence.contains(ev)));
+            let stale = f.steps.iter().any(|s| {
+                s.evidence.iter().any(|ev| self.stale_evidence.contains(ev))
+                    || self.is_stale_actor(&s.actor)
+            });
             if stale {
                 continue;
             }

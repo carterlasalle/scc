@@ -4,7 +4,7 @@
 //! Deterministic and dependency-free (no embeddings in MVP).
 
 use scc_core::kinds;
-use scc_graph::TrustedGraphView;
+use scc_graph::{TrustPolicy, TrustedGraphView};
 use scc_store::Store;
 use std::collections::BTreeSet;
 
@@ -16,6 +16,28 @@ pub struct ScoredEntity {
     pub score: f64,
     /// Why this entity was selected (for evidence/debugging).
     pub reason: String,
+}
+
+/// One candidate excluded before selection. Machine-readable so pack
+/// callers can explain why a stale match did not reach PRIMARY TARGETS.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct CandidateExclusion {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    /// Search phase that produced the candidate: `lexical` or `substring`.
+    pub source: String,
+    /// Exclusion reason code: currently `stale`.
+    pub reason: String,
+}
+
+/// Surviving ranked candidates plus excluded stale candidates.
+#[derive(Debug, Clone, Default)]
+pub struct LexicalCandidateReport {
+    pub candidates: Vec<ScoredEntity>,
+    pub exclusions: Vec<CandidateExclusion>,
 }
 
 /// Tokenize free text into lowercase alphanumeric terms (>= 3 chars, no
@@ -51,10 +73,16 @@ pub fn stem_variants(term: &str) -> Vec<String> {
             if base.len() >= 4 {
                 out.push(base.to_string());
             }
-            // drop doubled consonants: running -> run
-            if base.len() >= 3 && base.ends_with(base.chars().last().unwrap()) {
-                let trimmed: String = base.chars().take(base.len() - 1).collect();
-                if trimmed.len() >= 3 {
+            // drop one of two doubled final consonants: running -> run
+            let chars: Vec<char> = base.chars().collect();
+            let last = chars.last().copied().unwrap_or(' ');
+            if chars.len() >= 3
+                && chars[chars.len() - 2] == last
+                && last.is_ascii_alphabetic()
+                && !matches!(last, 'a' | 'e' | 'i' | 'o' | 'u' | 'l' | 's' | 'z')
+            {
+                let trimmed: String = chars[..chars.len() - 1].iter().copied().collect();
+                if trimmed.chars().count() >= 3 {
                     out.push(trimmed);
                 }
             }
@@ -75,20 +103,34 @@ pub fn term_match(a: &str, b: &str) -> bool {
 }
 
 /// Lexical similarity of an entity to the goal terms: name matches weighted
-/// double; prefix matches count.
+/// double; prefix matches count. Uses the default trust policy.
 pub fn entity_similarity(e: &scc_core::Entity, goal_terms: &BTreeSet<String>) -> f64 {
+    entity_similarity_with_policy(e, goal_terms, &TrustPolicy::default())
+}
+
+/// [`entity_similarity`] with the configured trust policy applied to
+/// structured responsibility claims.
+pub fn entity_similarity_with_policy(
+    e: &scc_core::Entity,
+    goal_terms: &BTreeSet<String>,
+    policy: &TrustPolicy,
+) -> f64 {
     if goal_terms.is_empty() {
         return 0.0;
     }
     let name_terms = terms(&e.name);
     let mut attr_text = String::new();
-    for (k, v) in &e.attributes {
-        if k == "docstring" || k == "signature" || k == "responsibility" || k == "path" {
-            if let Some(s) = v.as_str() {
-                attr_text.push_str(s);
-                attr_text.push(' ');
-            }
+    for key in ["docstring", "signature", "path"] {
+        if let Some(s) = e.attributes.get(key).and_then(|v| v.as_str()) {
+            attr_text.push_str(s);
+            attr_text.push(' ');
         }
+    }
+    let responsibility =
+        scc_core::responsibility_text_with(e, |prov, confidence| policy.allows(prov, confidence));
+    if !responsibility.is_empty() {
+        attr_text.push_str(&responsibility);
+        attr_text.push(' ');
     }
     let attr_terms = terms(&attr_text);
     let name_hits: usize = goal_terms
@@ -158,17 +200,34 @@ pub fn collect_lexical_candidates_full(
     scorer: Option<&dyn SemanticScorer>,
     reranker: Option<&dyn Reranker>,
 ) -> Vec<ScoredEntity> {
+    collect_lexical_candidates_full_report(store, view, goal, symbols, limit, scorer, reranker)
+        .candidates
+}
+
+/// Candidate collection returning surviving candidates plus machine-readable
+/// stale exclusions for task-pack explanation output.
+pub fn collect_lexical_candidates_full_report(
+    store: &Store,
+    view: &TrustedGraphView,
+    goal: &str,
+    symbols: &[String],
+    limit: usize,
+    scorer: Option<&dyn SemanticScorer>,
+    reranker: Option<&dyn Reranker>,
+) -> LexicalCandidateReport {
     let goal_terms = terms(goal);
     let sem = |e: &scc_core::Entity| -> f64 { scorer.map(|s| s.score(goal, e)).unwrap_or(0.0) };
     let mut out: Vec<ScoredEntity> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut exclusions: Vec<CandidateExclusion> = Vec::new();
+    let mut excluded_seen: BTreeSet<(String, String)> = BTreeSet::new();
 
     let push = |e: &scc_core::Entity, base: f64, reason: &str,
                     out: &mut Vec<ScoredEntity>, seen: &mut BTreeSet<String>| {
         if !seen.insert(e.id.clone()) {
             return;
         }
-        let sim = entity_similarity(e, &goal_terms);
+        let sim = entity_similarity_with_policy(e, &goal_terms, view.policy());
         let score = base + sim + sem(e);
         out.push(ScoredEntity {
             id: e.id.clone(),
@@ -178,41 +237,105 @@ pub fn collect_lexical_candidates_full(
             reason: reason.to_string(),
         });
     };
+    let mut record_stale = |id: String, kind: String, name: String, source: &str| {
+        if excluded_seen.insert((id.clone(), source.to_string())) {
+            exclusions.push(CandidateExclusion {
+                id,
+                kind,
+                name,
+                source: source.to_string(),
+                reason: "stale".to_string(),
+            });
+        }
+    };
 
     // FTS entities
     if !goal_terms.is_empty() {
+        let entity_is_stale = |e: &scc_core::Entity| {
+            view.is_stale_entity(&e.id)
+                || e.attributes
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|f| view.is_stale_path(f))
+                || e.attributes
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| view.is_stale_path(p))
+        };
         let joined: Vec<&str> = goal_terms.iter().map(|s| s.as_str()).collect();
         let query = joined.join(" ");
-        if let Ok(hits) = store.search_entities(&query, limit) {
-            let rank = limit as f64;
-            for (i, e) in hits.iter().enumerate() {
-                push(e, (rank - i as f64) / rank, "lexical", &mut out, &mut seen);
+        // Overfetch before filtering: stale rows must not consume result
+        // slots or shift fresh candidates' lexical positions.
+        let search_window = limit.saturating_mul(8).max(64);
+        let rank = limit.max(1) as f64;
+        if let Ok(hits) = store.search_entities(&query, search_window) {
+            let mut fresh_i = 0usize;
+            for e in hits.iter() {
+                if entity_is_stale(e) {
+                    record_stale(e.id.clone(), e.kind.clone(), e.name.clone(), "lexical");
+                    continue;
+                }
+                if fresh_i >= limit {
+                    break;
+                }
+                let base = (rank - fresh_i as f64) / rank;
+                fresh_i += 1;
+                push(e, base, "lexical", &mut out, &mut seen);
             }
         }
-        if let Ok(hits) = store.search_symbols(&query, limit) {
-            let rank = limit as f64;
-            for (i, (name, sig, _kind, file, _line)) in hits.iter().enumerate() {
+        if let Ok(hits) = store.search_symbols(&query, search_window) {
+            let mut fresh_i = 0usize;
+            for (name, sig, _kind, file, _line) in hits.iter() {
                 let id = scc_core::symbol_id(&view.graph.repo_id, file, name);
+                if view.is_stale_entity(&id) || view.is_stale_path(file) {
+                    record_stale(id, kinds::SYMBOL.to_string(), name.clone(), "lexical");
+                    continue;
+                }
+                if fresh_i >= limit {
+                    break;
+                }
+                let base = (rank - fresh_i as f64) / rank;
+                fresh_i += 1;
                 let mut e = scc_core::Entity::new(id.clone(), kinds::SYMBOL, name.clone());
                 e.attr("file", serde_json::json!(file));
                 if !sig.is_empty() {
                     e.attr("signature", serde_json::json!(sig));
                 }
-                push(&e, (rank - i as f64) / rank, "lexical", &mut out, &mut seen);
+                push(&e, base, "lexical", &mut out, &mut seen);
             }
         }
         // substring fallback with stem variants (FTS prefix matching cannot
         // catch `normalization` → `normalize`)
+        const SUBSTRING_PER_VARIANT: usize = 6;
+        let substring_window = limit.saturating_mul(4).max(24);
         for term in &goal_terms {
             for variant in crate::rank::stem_variants(term) {
-                if let Ok(hits) = store.search_entities_like(&variant, 6) {
+                if let Ok(hits) = store.search_entities_like(&variant, substring_window) {
+                    let mut fresh_i = 0usize;
                     for e in hits.iter() {
+                        if entity_is_stale(e) {
+                            record_stale(e.id.clone(), e.kind.clone(), e.name.clone(), "substring");
+                            continue;
+                        }
+                        if fresh_i >= SUBSTRING_PER_VARIANT {
+                            break;
+                        }
+                        fresh_i += 1;
                         push(e, 0.6, "substring", &mut out, &mut seen);
                     }
                 }
-                if let Ok(hits) = store.search_symbols_like(&variant, 6) {
+                if let Ok(hits) = store.search_symbols_like(&variant, substring_window) {
+                    let mut fresh_i = 0usize;
                     for (name, sig, _kind, file, _line) in hits.iter() {
                         let id = scc_core::symbol_id(&view.graph.repo_id, file, name);
+                        if view.is_stale_entity(&id) || view.is_stale_path(file) {
+                            record_stale(id, kinds::SYMBOL.to_string(), name.clone(), "substring");
+                            continue;
+                        }
+                        if fresh_i >= SUBSTRING_PER_VARIANT {
+                            break;
+                        }
+                        fresh_i += 1;
                         let mut e = scc_core::Entity::new(id.clone(), kinds::SYMBOL, name.clone());
                         e.attr("file", serde_json::json!(file));
                         if !sig.is_empty() {
@@ -293,7 +416,10 @@ pub fn collect_lexical_candidates_full(
         rr.rerank(goal, &mut out);
     }
     out.truncate((limit + 8).max(20));
-    out
+    LexicalCandidateReport {
+        candidates: out,
+        exclusions,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +601,159 @@ mod tests {
         assert!(term_match("normalizer", "normalize"));
         assert!(!term_match("cat", "category"));
         assert!(!term_match("run", "running"));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.rank-stem-variants verifies=REQ-SCC-CTX exercises=impl.scc.rank
+    fn stem_variants_only_drop_doubled_consonants() {
+        let walked = stem_variants("walked");
+        assert!(walked.contains(&"walk".to_string()), "{walked:?}");
+        assert!(!walked.contains(&"wal".to_string()), "{walked:?}");
+        let running = stem_variants("running");
+        assert!(running.contains(&"run".to_string()), "{running:?}");
+        let walks = stem_variants("walks");
+        assert!(walks.contains(&"walk".to_string()), "{walks:?}");
+        assert!(!walks.contains(&"wal".to_string()), "{walks:?}");
+        let passed = stem_variants("passed");
+        assert!(passed.contains(&"pass".to_string()), "{passed:?}");
+        assert!(!passed.contains(&"pas".to_string()), "{passed:?}");
+        let agreeing = stem_variants("agreeing");
+        assert!(!agreeing.contains(&"agre".to_string()), "{agreeing:?}");
+        let freeing = stem_variants("freeing");
+        assert!(!freeing.contains(&"fre".to_string()), "{freeing:?}");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.rank-stale-candidates verifies=REQ-SCC-CTX exercises=impl.scc.rank
+    fn lexical_candidates_exclude_stale_hits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        store
+            .insert_evidence(&scc_core::Evidence::source("ev:a", "src/app.py"))
+            .unwrap();
+        let mut e = scc_core::Entity::new("s:hit", kinds::SYMBOL, "handleList");
+        e.attr("file", serde_json::json!("src/app.py"));
+        e.evidence.push("ev:a".into());
+        store.insert_entity(&e, &["src/app.py".into()]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let fresh_view = scc_graph::TrustedGraphView::new(
+            &graph,
+            &store,
+            &[],
+            scc_graph::TrustPolicy::default(),
+        );
+        let fresh = collect_lexical_candidates_full_report(
+            &store, &fresh_view, "handleList", &[], 10, None, None,
+        );
+        assert!(
+            fresh.candidates.iter().any(|c| c.id == "s:hit"),
+            "non-stale control must produce a candidate: {fresh:?}"
+        );
+        assert!(fresh.exclusions.is_empty(), "{fresh:?}");
+
+        let stale_view = scc_graph::TrustedGraphView::new(
+            &graph,
+            &store,
+            &["src/app.py".to_string()],
+            scc_graph::TrustPolicy::default(),
+        );
+        let stale = collect_lexical_candidates_full_report(
+            &store, &stale_view, "handleList", &[], 10, None, None,
+        );
+        assert!(stale.candidates.is_empty(), "stale lexical hit leaked: {stale:?}");
+        assert!(
+            stale
+                .exclusions
+                .iter()
+                .any(|x| x.id == "s:hit" && x.reason == "stale" && x.source == "lexical"),
+            "stale exclusion must be machine-readable: {stale:?}"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.rank-stale-overfetch verifies=REQ-SCC-CTX exercises=impl.scc.rank
+    fn stale_hits_do_not_consume_fresh_result_positions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = scc_store::Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        for (id, file, ev) in [
+            ("s:stale", "src/stale.py", "ev:stale"),
+            ("s:fresh", "src/fresh.py", "ev:fresh"),
+        ] {
+            store
+                .insert_evidence(&scc_core::Evidence::source(ev, file))
+                .unwrap();
+            let mut e = scc_core::Entity::new(id, kinds::SYMBOL, "handleList");
+            e.attr("file", serde_json::json!(file));
+            e.evidence.push(ev.into());
+            store.insert_entity(&e, &[file.into()]).unwrap();
+        }
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let view = scc_graph::TrustedGraphView::new(
+            &graph,
+            &store,
+            &["src/stale.py".to_string()],
+            scc_graph::TrustPolicy::default(),
+        );
+        let report = collect_lexical_candidates_full_report(
+            &store, &view, "handleList", &[], 1, None, None,
+        );
+        let fresh = report
+            .candidates
+            .iter()
+            .find(|c| c.id == "s:fresh")
+            .unwrap_or_else(|| panic!("fresh match lost its result slot: {report:?}"));
+        assert_eq!(fresh.reason, "lexical");
+        assert!(fresh.score >= 1.0, "fresh hit lost first-position score: {fresh:?}");
+        assert!(
+            report.exclusions.iter().any(|e| e.id == "s:stale"),
+            "stale row must be explained: {report:?}"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.rank-responsibility-similarity verifies=REQ-SCC-CTX exercises=impl.scc.rank
+    fn similarity_reads_structured_responsibility_claims() {
+        let mut e = scc_core::Entity::new(
+            scc_core::component_id("r", "x"),
+            "component",
+            "billing-core",
+        );
+        e.attr(
+            "responsibility",
+            serde_json::json!([
+                {"text": "normalizes radio transcripts", "provenance": "DECLARED", "confidence": 1.0},
+                {"text": "secret low confidence tokens", "provenance": "INFERRED", "confidence": 0.5}
+            ]),
+        );
+        let policy = scc_graph::TrustPolicy::default();
+        let allowed_terms = terms("normalize transcripts");
+        let s = entity_similarity_with_policy(&e, &allowed_terms, &policy);
+        assert!(s >= 2.0, "structured responsibility ignored: {s}");
+        let mut bare = e.clone();
+        bare.attributes.remove("responsibility");
+        assert_eq!(
+            entity_similarity_with_policy(&bare, &allowed_terms, &policy),
+            0.0,
+            "name must not satisfy the responsibility-only query"
+        );
+        let secret_terms = terms("secret low confidence");
+        assert_eq!(
+            entity_similarity_with_policy(&e, &secret_terms, &policy),
+            0.0,
+            "policy-rejected claim leaked into similarity"
+        );
+        assert!(
+            entity_similarity_with_policy(
+                &e,
+                &secret_terms,
+                &scc_graph::TrustPolicy::default().with_inferred_floor(0.0)
+            ) >= 3.0,
+            "explicit inference floor must admit the claim"
+        );
     }
 
     // trace:v1 id=impl.crates-scc-context-src-rank.boost-scorer work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
