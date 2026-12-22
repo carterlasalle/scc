@@ -832,7 +832,10 @@ impl Indexer {
         // leave history systematically one recompile behind.
         report.analysis_quality = persist_analysis_quality(&self.store)?;
         if recompute_derived {
-            persist_bm25_corpus(&self.store)?;
+            persist_bm25_corpus(
+                &self.store,
+                self.config.context.include_low_confidence_inference,
+            )?;
         }
         report.mutated = report.changed > 0 || report.removed > 0;
         report.duration_ms = started.elapsed().as_millis() as u64;
@@ -1273,7 +1276,10 @@ impl Indexer {
         apply_doc_mentions(&self.store)?;
         bridges::link_rpc_bridges(&self.store)?;
         report.analysis_quality = persist_analysis_quality(&self.store)?;
-        persist_bm25_corpus(&self.store)?;
+        persist_bm25_corpus(
+            &self.store,
+            self.config.context.include_low_confidence_inference,
+        )?;
         // Refresh sees only its changed paths: merge into the persisted
         // snapshot (drop healed + vanished entries, keep older ones) so a
         // watch-triggered refresh never wipes failures it didn't re-read.
@@ -1549,7 +1555,10 @@ const BM25_META: &str = "bm25_corpus";
 
 /// Persist corpus-wide BM25 stats in store meta (never FILE attributes).
 // trace:v1 id=impl.scc.index.persist-bm25 work=WORK-ripwire-lessons-phase2 satisfies=REQ-bm25-persist
-fn persist_bm25_corpus(store: &Store) -> Result<(), IndexError> {
+fn persist_bm25_corpus(
+    store: &Store,
+    include_low_confidence_inference: bool,
+) -> Result<(), IndexError> {
     const KINDS: &[&str] = &[
         kinds::SYMBOL,
         kinds::COMPONENT,
@@ -1589,15 +1598,22 @@ fn persist_bm25_corpus(store: &Store) -> Result<(), IndexError> {
                 .attributes
                 .get("signature")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if body.is_empty() {
-                body = e
-                    .attributes
-                    .get("responsibility")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
+            let floor = if include_low_confidence_inference {
+                0.0
+            } else {
+                0.85
+            };
+            let responsibility =
+                scc_core::responsibility_text_with_inferred_floor(e, floor);
+            if !responsibility.is_empty() {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(&responsibility);
             }
-            scc_core::LexDoc::from_parts(&e.id, &e.name, path, doc, body)
+            scc_core::LexDoc::from_parts(&e.id, &e.name, path, doc, &body)
         })
         .collect();
     let stats = scc_core::Bm25CorpusStats::from_docs(&docs);
@@ -1709,6 +1725,37 @@ mod tests {
             "IndexSearch Ruby must not count as parsed: {:?}",
             report.analysis_quality
         );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.index.bm25-responsibility verifies=REQ-bm25-persist exercises=impl.scc.index.persist-bm25
+    fn bm25_corpus_uses_structured_component_responsibility() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let mut e = scc_core::Entity::new(
+            scc_core::component_id(store.repo_id.as_str(), "orders"),
+            scc_core::kinds::COMPONENT,
+            "orders",
+        );
+        e.attr("signature", serde_json::json!("def render_dashboard():"));
+        e.attr(
+            "responsibility",
+            serde_json::json!([
+                {"text": "persist invoices", "provenance": "DECLARED", "confidence": 1.0},
+                {"text": "secretwidget", "provenance": "INFERRED", "confidence": 0.5}
+            ]),
+        );
+        store.insert_entity(&e, &["src/orders.py".into()]).unwrap();
+        persist_bm25_corpus(&store, false).unwrap();
+        let stored = store.meta_get("bm25_corpus").unwrap().expect("bm25 meta");
+        assert!(stored.contains("dashboard"), "signature dropped: {stored}");
+        assert!(stored.contains("invoices"), "responsibility dropped: {stored}");
+        assert!(!stored.contains("secretwidget"), "rejected claim leaked: {stored}");
+        persist_bm25_corpus(&store, true).unwrap();
+        let permissive = store.meta_get("bm25_corpus").unwrap().expect("bm25 meta");
+        assert!(permissive.contains("secretwidget"), "{permissive}");
     }
 
     #[test]
