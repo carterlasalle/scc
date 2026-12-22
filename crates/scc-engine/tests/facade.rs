@@ -90,3 +90,43 @@ fn namespace_chain_matches_flat_methods() {
     let hit = engine.graph_ns().query("hello", 5).unwrap();
     assert!(!hit.entities.is_empty(), "graph query via chain");
 }
+
+#[test]
+// trace:exempt reason=unit-test
+fn ranking_symbols_runs_plugin_hooks() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.py"),
+        "def alpha():\n    return 1\ndef zeta():\n    return alpha()\n",
+    )
+    .unwrap();
+    let plugdir = root.join(".scc").join("plugins").join("acme.feat");
+    std::fs::create_dir_all(&plugdir).unwrap();
+    std::fs::write(
+        plugdir.join("scc-plugin.toml"),
+        "[plugin]\nid = \"acme.feat\"\nname = \"F\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"ranking.feature\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"rank-feature:acme.f\" = {priority=1}\n\n[permissions]\nrepo_read = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugdir.join("plugin.py"),
+        "import json, sys\nreq = json.load(sys.stdin)\nsym = req['input'].get('symbol', '')\nscore = 1.0 if 'alpha' in sym else 0.0\nprint(json.dumps({'output': {'score': score, 'weight': 100.0, 'reason': 'acme-boost'}}))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".scc").join("config.yaml"),
+        "schema: 1\nplugins:\n  enabled:\n    - acme.feat\n",
+    )
+    .unwrap();
+    scc_engine::index::full(&root, &scc_indexer::Config::default()).unwrap();
+    let engine = scc_engine::facade::SccEngine::open(&root).unwrap();
+    let out = engine.ranking_symbols("zeta", 10, true).unwrap();
+    assert!(
+        out.items
+            .iter()
+            .any(|i| i.plugin_features.contains_key("acme.feat.feature")),
+        "facade ranking must run plugin hooks: {:?}",
+        out.items
+    );
+}

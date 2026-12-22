@@ -138,7 +138,7 @@ pub fn ingest_runtime(root: &Path, body: &str) -> crate::Result<()> {
     // Runtime-evidence plugins (§31 RuntimeEvidenceProvider): fan out the
     // same raw body; contributed edges land in runtime_edges (OBSERVED
     // path) via the normal ingest. Failures degrade to builtin-only.
-    ingest_plugin_runtime_edges(root, &store, body);
+    ingest_plugin_runtime_edges(root, &store, body)?;
     Ok(())
 }
 
@@ -152,26 +152,36 @@ pub fn ingest_plugin_runtime_edges(
     root: &Path,
     store: &scc_store::Store,
     body: &str,
-) {
-    let config = match crate::workspace::load_config(root) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+) -> crate::Result<()> {
+    let config = crate::workspace::load_config(root)?;
     let ap = crate::plugins::active(root, &config);
-    for plug in &ap.plugins {
-        let is_provider = plug.manifest.extensions.iter().any(|e| e.extension_type == "runtime-evidence")
-            || plug.manifest.operations.iter().any(|o| o == "runtime.evidence");
-        if !is_provider {
-            continue;
-        }
+    let specs = crate::plugins::ordered_extension_specs(
+        &ap,
+        "runtime-evidence",
+        Some("runtime.evidence"),
+        true,
+    )?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => p,
+            None => continue,
+        };
         let out = match scc_plugin_host::call(
-            plug,
+            &plug,
             "runtime.evidence",
             serde_json::json!({"body": body}),
             None,
         ) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "runtime evidence plugin {} failed: {e}",
+                        spec.plugin_id
+                    )));
+                }
+                continue;
+            }
         };
         let edges = out.get("edges").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         if edges.is_empty() {
@@ -181,6 +191,7 @@ pub fn ingest_plugin_runtime_edges(
         let text = payload.to_string();
         let _ = scc_indexer::runtime::ingest_simple_edges(store, &text);
     }
+    Ok(())
 }
 
 // trace:exempt reason=internal-detail
@@ -422,7 +433,6 @@ pub fn import_plugin_evidence(
         store.batch_write(|| -> crate::Result<serde_json::Value> {
             let committed =
                 crate::plugins::commit_contribution(&store, plugin_id, &batch)?;
-            store.bump_epoch(scc_store::ModelEpochKind::Evidence)?;
             crate::index::recompile(&store)?;
             Ok(committed)
         })?;

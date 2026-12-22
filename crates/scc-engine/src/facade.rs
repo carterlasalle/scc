@@ -45,7 +45,7 @@ impl SccEngine {
         operation: &str,
         input: serde_json::Value,
     ) -> crate::Result<serde_json::Value> {
-        crate::invoke::invoke(&self.root, operation, input)
+        crate::invoke::invoke_with(&self.root, &self.store, &self.config, operation, input)
     }
 
     /// Pin the current model session (§6): repo, revision, epochs,
@@ -215,14 +215,18 @@ impl SccEngine {
         explain: bool,
     ) -> crate::Result<scc_api::RankResult> {
         self.with_engine(|engine| {
-            engine.ranking().symbols(&scc_api::RankRequest {
+            let req = scc_api::RankRequest {
                 goal: Some(goal.to_string()),
                 profile: None,
                 limit,
                 explain,
                 include_features: false,
                 include_intermediate: false,
-            })
+            };
+            let ranker = engine.ranking();
+            let (out, _diagnostics) =
+                crate::invoke::ranking_symbols_with_plugins(&self.root, &self.config, &ranker, &req)?;
+            Ok(out)
         })
     }
 

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 // trace:exempt reason=internal-detail
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 // trace:exempt reason=internal-detail
 pub const FTS_ESCAPE: &str = "\"";
 // trace:exempt reason=internal-detail
@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
 ];
 
 /// v4: model epoch. `context_cache.revision` becomes `epoch` — the cache is
@@ -168,6 +169,11 @@ DELETE FROM symbols_fts;
 INSERT INTO symbols_fts (name, signature, symbol_kind, file)
 SELECT name, COALESCE(signature, ''), symbol_kind, file FROM symbols;
 "#;
+/// v12: persist contributor origin provenance on entities and relationships
+/// so plugin `_origin` survives typed decode instead of being dropped. Applied
+/// conditionally in [`apply_migrations`] so replaying migrations is idempotent.
+// trace:exempt reason=internal-detail
+const MIGRATION_12: &str = "";
 
 /// v6: observed trace-path signatures (Wave 6) — canonical root-to-leaf
 /// service paths per trace, aggregated across ingests. `count` is additive
@@ -1883,9 +1889,13 @@ impl Store {
     // trace:exempt reason=internal-detail
     pub fn insert_entity(&self, entity: &Entity, sources: &[String]) -> Result<()> {
         let _sp = self.nest()?;
+        let origin = match &entity.origin {
+            Some(v) => serde_json::to_string(v)?,
+            None => String::new(),
+        };
         self.conn.execute(
-            "INSERT OR REPLACE INTO entities (id, kind, name, attributes, evidence, sources)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO entities (id, kind, name, attributes, evidence, sources, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 entity.id,
                 entity.kind,
@@ -1893,6 +1903,7 @@ impl Store {
                 serde_json::to_string(&entity.attributes)?,
                 serde_json::to_string(&entity.evidence)?,
                 serde_json::to_string(sources)?,
+                origin,
             ],
         )?;
         // FTS5 has no unique constraint on `id`: INSERT OR REPLACE would
@@ -1918,7 +1929,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, kind, name, attributes, evidence FROM entities WHERE id = ?1",
+                "SELECT id, kind, name, attributes, evidence, origin FROM entities WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -1927,16 +1938,18 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(id, kind, name, attributes, evidence)| Entity {
+        Ok(row.map(|(id, kind, name, attributes, evidence, origin)| Entity {
             id,
             kind,
             name,
             attributes: serde_json::from_str(&attributes).unwrap_or_default(),
             evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+            origin: parse_origin(&origin),
         }))
     }
 
@@ -1964,7 +1977,7 @@ impl Store {
     // trace:v1 id=impl.scc.store.concept_occurrences work=WORK-SCC-001 satisfies=REQ-SCC-IR
     pub fn concept_occurrences(&self, concept_id: &str) -> Result<Vec<Entity>> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.id, e.kind, e.name, e.attributes, e.evidence FROM entities e
+            "SELECT e.id, e.kind, e.name, e.attributes, e.evidence, e.origin FROM entities e
              JOIN relationships r ON r.subject = e.id
              WHERE r.predicate = ?1 AND r.object = ?2 AND e.kind = ?3
              ORDER BY e.id",
@@ -1982,18 +1995,20 @@ impl Store {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             },
         )?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -2003,7 +2018,7 @@ impl Store {
     pub fn entities_by_kind(&self, kind: &str) -> Result<Vec<Entity>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, kind, name, attributes, evidence FROM entities WHERE kind = ?1 ORDER BY name")?;
+            .prepare("SELECT id, kind, name, attributes, evidence, origin FROM entities WHERE kind = ?1 ORDER BY name")?;
         let rows = stmt.query_map(params![kind], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2011,17 +2026,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -2036,7 +2053,7 @@ impl Store {
     fn all_entities_impl(&self) -> Result<Vec<Entity>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, kind, name, attributes, evidence FROM entities ORDER BY kind, name")?;
+            .prepare("SELECT id, kind, name, attributes, evidence, origin FROM entities ORDER BY kind, name")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2044,17 +2061,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -2101,9 +2120,13 @@ impl Store {
 
     // trace:exempt reason=internal-detail
     pub fn insert_relationship(&self, rel: &Relationship, source_path: &str) -> Result<()> {
+        let origin = match &rel.origin {
+            Some(v) => serde_json::to_string(v)?,
+            None => String::new(),
+        };
         self.conn.execute(
-            "INSERT OR REPLACE INTO relationships (id, subject, predicate, object, provenance, confidence, evidence, verified_at, source_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO relationships (id, subject, predicate, object, provenance, confidence, evidence, verified_at, source_path, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 rel.id,
                 rel.subject,
@@ -2114,6 +2137,7 @@ impl Store {
                 serde_json::to_string(&rel.evidence)?,
                 rel.verified_at,
                 source_path,
+                origin,
             ],
         )?;
         Ok(())
@@ -2188,11 +2212,12 @@ impl Store {
                 r.get::<_, f64>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, String>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, subject, predicate, object, provenance, confidence, evidence, verified_at) =
+            let (id, subject, predicate, object, provenance, confidence, evidence, verified_at, origin) =
                 row?;
             out.push(Relationship {
                 id,
@@ -2203,6 +2228,7 @@ impl Store {
                 confidence,
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
                 verified_at,
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -2441,6 +2467,7 @@ impl Store {
                 name,
                 attributes,
                 evidence: serde_json::from_str(&ev).unwrap_or_default(),
+                origin: None,
             });
         }
         Ok(out)
@@ -3039,7 +3066,7 @@ impl Store {
     pub fn search_entities(&self, query: &str, limit: usize) -> Result<Vec<Entity>> {
         let Some(q) = fts_query(query) else { return Ok(Vec::new()) };
         let mut stmt = self.conn.prepare(
-            "SELECT e.id, e.kind, e.name, e.attributes, e.evidence
+            "SELECT e.id, e.kind, e.name, e.attributes, e.evidence, e.origin
              FROM entities_fts f JOIN entities e ON e.id = f.id
              WHERE entities_fts MATCH ?1 ORDER BY bm25(entities_fts) LIMIT ?2",
         )?;
@@ -3050,17 +3077,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -3101,7 +3130,7 @@ impl Store {
     pub fn search_entities_like(&self, term: &str, limit: usize) -> Result<Vec<Entity>> {
         let pat = format!("%{}%", term.to_ascii_lowercase());
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, attributes, evidence FROM entities
+            "SELECT id, kind, name, attributes, evidence, origin FROM entities
              WHERE lower(name) LIKE ?1 OR lower(attributes) LIKE ?1
              ORDER BY CASE WHEN lower(name) LIKE ?1 THEN 0 ELSE 1 END, length(name)
              LIMIT ?2",
@@ -3113,17 +3142,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -3136,7 +3167,7 @@ impl Store {
     pub fn search_entities_like_kind(&self, kind: &str, term: &str, limit: usize) -> Result<Vec<Entity>> {
         let pat = format!("%{}%", term.to_ascii_lowercase());
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, attributes, evidence FROM entities
+            "SELECT id, kind, name, attributes, evidence, origin FROM entities
              WHERE kind = ?1 AND lower(name) LIKE ?2
              ORDER BY length(name) LIMIT ?3",
         )?;
@@ -3147,17 +3178,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, name, attributes, evidence) = r?;
+            let (id, kind, name, attributes, evidence, origin) = r?;
             out.push(Entity {
                 id,
                 kind,
                 name,
                 attributes: serde_json::from_str(&attributes).unwrap_or_default(),
                 evidence: serde_json::from_str(&evidence).unwrap_or_default(),
+                origin: parse_origin(&origin),
             });
         }
         Ok(out)
@@ -3239,12 +3272,49 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
             let target = (i + 1) as i64;
             if version < target {
                 tx.execute_batch(m)?;
+                if target == 12 {
+                    ensure_origin_columns(&tx)?;
+                }
             }
         }
         tx.pragma_update(None, "user_version", current)?;
         tx.commit()?;
     }
     Ok(())
+}
+
+// trace:exempt reason=internal-detail
+fn ensure_origin_columns(conn: &Connection) -> Result<()> {
+    for table in ["entities", "relationships"] {
+        let has_origin = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                if name == "origin" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_origin {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN origin TEXT NOT NULL DEFAULT ''"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// trace:exempt reason=internal-detail
+pub fn parse_origin(s: &str) -> Option<serde_json::Value> {
+    if s.is_empty() {
+        None
+    } else {
+        serde_json::from_str(s).ok()
+    }
 }
 
 // trace:exempt reason=internal-detail

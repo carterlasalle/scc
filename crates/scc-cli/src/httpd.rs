@@ -488,17 +488,15 @@ fn route(
         }
         ("POST", p) if p.starts_with("/v1/operations/") => {
             let id = p.trim_start_matches("/v1/operations/");
-            let desc = match scc_engine::ops::describe(id) {
-                Some(d) => d,
-                None => return json_err(404, format!("unknown operation '{id}' (see GET /v1/operations)")),
-            };
-            if desc.mutation != scc_engine::ops::MutationClass::Read {
-                return json_err(
-                    403,
-                    format!(
-                        "operation '{id}' mutates state or session state and is not allowed over the unauthenticated HTTP daemon; use the CLI"
-                    ),
-                );
+            if let Some(desc) = scc_engine::ops::describe(id) {
+                if desc.mutation != scc_engine::ops::MutationClass::Read {
+                    return json_err(
+                        403,
+                        format!(
+                            "operation '{id}' mutates state or session state and is not allowed over the unauthenticated HTTP daemon; use the CLI"
+                        ),
+                    );
+                }
             }
             let input: serde_json::Value = if body.trim().is_empty() {
                 serde_json::json!({})
@@ -508,6 +506,9 @@ fn route(
                     Err(_) => return json_err(400, "invalid JSON body".to_string()),
                 }
             };
+            // Custom plugin operations and `import.<plugin-id>` are not in
+            // the static registry; invoke() is the authority on whether an
+            // operation exists. Unknown ids still map to 404.
             match scc_engine::invoke(root, id, input) {
                 Ok(output) => Ok((200, "application/json".to_string(), serde_json::to_string(&serde_json::json!({
                     "operation": id,
@@ -515,7 +516,14 @@ fn route(
                     "scc_version": env!("CARGO_PKG_VERSION"),
                     "output": output,
                 }))?)),
-                Err(e) => json_err(500, e.to_string()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.starts_with("unknown operation ") {
+                        json_err(404, msg)
+                    } else {
+                        json_err(500, msg)
+                    }
+                }
             }
         }
         ("GET", "/healthz") => Ok((200, "text/plain".to_string(), "ok".into())),
@@ -809,5 +817,60 @@ mod tests {
             !enc.contains("COMPONENT NOT FOUND"),
             "encoded id must resolve the component: {enc}"
         );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn post_operation_routes_custom_plugin_and_import_plugin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.py"), "def hi():\n    return 1\n").unwrap();
+        crate::commands::cmd_index(&root, true).unwrap();
+        let plugdir = root.join(".scc").join("plugins").join("acme.echo");
+        std::fs::create_dir_all(&plugdir).unwrap();
+        std::fs::write(
+            plugdir.join("scc-plugin.toml"),
+            "[plugin]\nid = \"acme.echo\"\nname = \"E\"\nversion = \"1.0.0\"\napi = \"1\"\noperations = [\"acme.echo\", \"evidence.import\"]\n\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n\n[extensions]\n\"evidence-provider:acme.echo\" = {priority=1}\n\n[permissions]\nrepo_read = true\nevidence_contribute = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugdir.join("plugin.py"),
+            "import json, sys\nreq = json.load(sys.stdin)\nop = req.get('operation', '')\nout = {'echo': req['input'].get('text', '')} if op == 'acme.echo' else {'batch': {'entities': [], 'relationships': [], 'evidence': []}}\nprint(json.dumps({'output': out}))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".scc").join("config.yaml"),
+            "schema: 1\nplugins:\n  enabled:\n    - acme.echo\n",
+        )
+        .unwrap();
+        let (status, _, body) = route(
+            &root,
+            "POST",
+            "/v1/operations/acme.echo",
+            "{\"text\": \"hello\"}",
+            "127.0.0.1:7777",
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"hello\""), "{body}");
+        let (status, _, body) = route(
+            &root,
+            "POST",
+            "/v1/operations/import.acme.echo",
+            "{\"file\": \"main.py\"}",
+            "127.0.0.1:7777",
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{body}");
+        let (status, _, _) = route(
+            &root,
+            "POST",
+            "/v1/operations/nope.unknown",
+            "{}",
+            "127.0.0.1:7777",
+        )
+        .unwrap();
+        assert_eq!(status, 404);
     }
 }

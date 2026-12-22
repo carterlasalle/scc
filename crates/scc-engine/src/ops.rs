@@ -273,12 +273,23 @@ pub fn input_schema(id: &str) -> Option<serde_json::Value> {
         }
         "graph.traverse" => serde_json::to_value(schemars::schema_for!(TraverseRequest)).unwrap_or(serde_json::json!({})),
         "graph.explain" => free(&[("subject", "string"), ("predicate", "string"), ("object", "string")]),
+        "operations.describe" | "operations.schema" => free(&[("id", "string")]),
         "plugins.describe" => free(&[("id", "string")]),
         "plugins.inspect" => free(&[("id", "string")]),
         "plugins.enable" | "plugins.disable" => free(&[("id", "string")]),
+        "plugins.contribute" => free(&[("plugin", "string"), ("batch", "object")]),
+        "plugins.promote" => free(&[("plugin", "string"), ("assertions", "array")]),
+        "plugins.invoke" => free(&[("operation", "string"), ("input", "object")]),
+        "plugins.list" | "plugins.graph" | "plugins.check" | "plugins.doctor" => free(&[]),
+        "viewer.panels" => free(&[]),
+        "import.plugin" => free(&[("plugin", "string"), ("file", "string")]),
         "graph.entity.get" | "graph.entity" => free(&[("id", "string")]),
         "ranking.symbols" | "ranking.global" | "ranking.task" | "ranking.entities" | "surface.rank" => {
             serde_json::to_value(schemars::schema_for!(RankRequest)).unwrap_or(serde_json::json!({}))
+        }
+        "selection.mmr" | "selection.quotas" | "selection.budget" | "selection.optimize"
+        | "surface.select" | "selection.preview" => {
+            serde_json::to_value(schemars::schema_for!(SelectionRequest)).unwrap_or(serde_json::json!({}))
         }
         _ => return None,
     };
@@ -309,10 +320,11 @@ pub fn capabilities() -> serde_json::Value {
             {"id": "renderer.extend", "description": "Export/diagram rendering via export.* operations and exporter:<format> extensions"},
         ],
         "extension_points": [
-            "candidate-provider", "seed-provider", "rank-feature", "rank-edge", "criticality-provider", "novelty-provider", "risk-provider", "semantic-provider", "runtime-evidence", "edge-weight",
+            "candidate-provider", "seed-provider", "rank-feature", "rank-node", "rank-edge", "criticality-provider", "novelty-provider", "risk-provider", "semantic-provider", "runtime-evidence", "edge-weight",
             "reranker", "similarity", "blend-profile", "coverage", "verify-diagnostic",
             "context-section", "startup-section", "exporter", "viewer-panel",
             "quota-policy", "budget-optimizer", "diversity-policy",
+            "component-signal", "extractor", "resolver", "evidence-provider",
             "operation",
         ],
         "mutation_classes": ["Read", "Write", "Watch"],
