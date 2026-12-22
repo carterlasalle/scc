@@ -373,7 +373,8 @@ fn component_short(view: &TrustedGraphView, id: &str) -> String {
     const MAX_COMPONENT_DISPLAY: usize = 120;
     if name.len() > MAX_COMPONENT_DISPLAY {
         let roots = name.matches('+').count() + 1;
-        format!("{}… (+{} dirs)", &name[..100], roots.saturating_sub(1).max(1))
+        let cut = name.floor_char_boundary(100);
+        format!("{}… (+{} dirs)", &name[..cut], roots.saturating_sub(1).max(1))
     } else {
         name.to_string()
     }
@@ -2652,6 +2653,30 @@ mod tests {
         assert!(!body.contains("OUTSIDE_SECRET"), "{body}");
         assert!(!body.contains("/etc/passwd"), "{body}");
         assert!(!body.contains("secret.py"), "{body}");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn component_short_truncates_on_char_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let long = "日本語".repeat(60);
+        let id = "component:long";
+        store
+            .insert_entity(&Entity::new(id, kinds::COMPONENT, long.as_str()), &[])
+            .unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let short = component_short(&ctx.view, id);
+        assert!(short.contains("… (+1 dirs)"), "{short}");
+        assert!(short.starts_with("日本語"), "{short}");
     }
 
     #[test]

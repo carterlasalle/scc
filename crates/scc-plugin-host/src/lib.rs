@@ -8,10 +8,23 @@
 
 use scc_plugin_api::{Permission, PluginManifest, PluginRequest, PluginResponse};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
 
 // trace:exempt reason=internal-detail
 pub const MANIFEST_FILE: &str = "scc-plugin.toml";
+
+// trace:exempt reason=internal-detail
+const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+// trace:exempt reason=internal-detail
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 // trace:exempt reason=internal-detail
@@ -65,8 +78,23 @@ pub fn discover(repo_root: &Path) -> Vec<LoadedPlugin> {
             if !path.is_dir() { continue; }
             let manifest_path = path.join(MANIFEST_FILE);
             let Ok(text) = std::fs::read_to_string(&manifest_path) else { continue; };
-            let Ok(manifest) = PluginManifest::from_toml(&text) else { continue; };
-            if manifest.check_api_compatible().is_err() { continue; }
+            let manifest = match PluginManifest::from_toml(&text) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!(
+                        "scc: skipping plugin manifest {}: {e}",
+                        manifest_path.display()
+                    );
+                    continue;
+                }
+            };
+            if let Err(e) = manifest.check_api_compatible() {
+                eprintln!(
+                    "scc: skipping plugin manifest {}: {e}",
+                    manifest_path.display()
+                );
+                continue;
+            }
             if !seen.insert(manifest.id.clone()) { continue; }
             // Default grants come from the manifest; apply_grants narrows
             // them from project config before any plugin can run.
@@ -174,13 +202,13 @@ pub fn require_permission(plugin: &LoadedPlugin, need: Permission) -> Result<(),
 /// receives a scrubbed environment allowlist rather than the parent's.
 // trace:exempt reason=internal-detail
 pub fn call(plugin: &LoadedPlugin, operation: &str, input: serde_json::Value, timeout_override_ms: Option<u64>) -> Result<serde_json::Value, HostError> {
-    require_grant(plugin, operation)?;
     // WASM runtime: declared via the checked-in WIT (spec §14) but not yet
     // hosted — fail loudly with an actionable diagnostic, never silently
     // misload a .wasm artifact as a process command.
     if plugin.manifest.runtime == scc_plugin_api::PluginRuntime::Wasm {
         return Err(HostError::UnsupportedRuntime(plugin.manifest.id.clone()));
     }
+    require_grant(plugin, operation)?;
     let req = PluginRequest { operation: operation.into(), input, config: plugin.config.clone() };
     let body = serde_json::to_string(&req).map_err(|e| HostError::Failed(plugin.manifest.id.clone(), e.to_string()))?;
     let timeout = std::time::Duration::from_millis(timeout_override_ms.unwrap_or(plugin.manifest.timeout_ms));
@@ -193,17 +221,19 @@ pub fn call(plugin: &LoadedPlugin, operation: &str, input: serde_json::Value, ti
             cmd.env(key, v);
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| HostError::Failed(plugin.manifest.id.clone(), format!("spawn: {e}")))?;
-    use std::io::Write;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let out = wait_with_timeout(&mut child, timeout).map_err(|e| HostError::Failed(plugin.manifest.id.clone(), e))?;
+    let out = drive_child(&mut child, body, timeout)
+        .map_err(|e| HostError::Failed(plugin.manifest.id.clone(), e))?;
     let resp: PluginResponse = serde_json::from_slice(&out).map_err(|e| HostError::Failed(plugin.manifest.id.clone(), format!("bad response: {e}")))?;
     if let Some(err) = resp.error {
         return Err(HostError::Failed(plugin.manifest.id.clone(), err));
@@ -261,30 +291,140 @@ fn require_grant(plugin: &LoadedPlugin, operation: &str) -> Result<(), HostError
 }
 
 // trace:exempt reason=internal-detail
-fn wait_with_timeout(child: &mut std::process::Child, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
-    let start = std::time::Instant::now();
+fn drain_bounded<R: Read>(
+    mut reader: R,
+    limit: usize,
+    exceeded: Option<&AtomicBool>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut over = false;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = stdout.read_to_end(&mut out);
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if over {
+                    continue;
                 }
-                if !status.success() { return Err(format!("exit {}", status)); }
-                return Ok(out);
-            }
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("timeout".into());
+                let room = limit.saturating_sub(out.len());
+                if n > room {
+                    out.extend_from_slice(&buf[..room]);
+                    over = true;
+                    if let Some(flag) = exceeded {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    out.extend_from_slice(&buf[..n]);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(e) => return Err(format!("wait: {e}")),
+            Err(_) => break,
         }
     }
+    out
+}
+
+// trace:exempt reason=internal-detail
+fn terminate_tree(child: &mut std::process::Child, pgid: u32) {
+    #[cfg(unix)]
+    {
+        if pgid > 0 {
+            unsafe {
+                kill(-(pgid as i32), 9);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pgid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// trace:exempt reason=internal-detail
+fn drive_child(
+    child: &mut std::process::Child,
+    body: String,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let pgid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_writer = Arc::clone(&exceeded);
+
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(body.as_bytes());
+        }
+    });
+    let stdout_reader = std::thread::spawn(move || {
+        stdout
+            .map(|r| drain_bounded(r, MAX_STDOUT_BYTES, Some(&exceeded_writer)))
+            .unwrap_or_default()
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        stderr
+            .map(|r| drain_bounded(r, MAX_STDERR_BYTES, None))
+            .unwrap_or_default()
+    });
+
+    let start = std::time::Instant::now();
+    let mut exited = None;
+    let mut failure = None;
+    loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    terminate_tree(child, pgid);
+                    failure = Some(format!("wait: {e}"));
+                    break;
+                }
+            }
+        }
+        if exited.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() && writer.is_finished() {
+            break;
+        }
+        if exceeded.load(Ordering::Relaxed) {
+            terminate_tree(child, pgid);
+            failure = Some(format!("stdout exceeds {MAX_STDOUT_BYTES} bytes"));
+            break;
+        }
+        if start.elapsed() >= timeout {
+            terminate_tree(child, pgid);
+            failure = Some("timeout".into());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    let status = exited.expect("child exit status recorded before loop break");
+    let out = stdout_reader.join().unwrap_or_default();
+    let err = stderr_reader.join().unwrap_or_default();
+    let _ = writer.join();
+    if exceeded.load(Ordering::Relaxed) {
+        return Err(format!("stdout exceeds {MAX_STDOUT_BYTES} bytes"));
+    }
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err);
+        let err = err.trim();
+        return Err(if err.is_empty() {
+            format!("exit {status}")
+        } else {
+            format!("exit {status}: {err}")
+        });
+    }
+    Ok(out)
 }
 
 // trace:exempt reason=internal-detail
@@ -479,7 +619,97 @@ pub fn check_lockfile(repo_root: &Path, plugins: &[LoadedPlugin]) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-// trace:exempt reason=internal-detail
+    use super::{HostError, LoadedPlugin, MANIFEST_FILE};
+    use scc_plugin_api::PluginManifest;
+
+    // trace:exempt reason=test-helper
+    fn temp_plugin(script: &str, timeout_ms: u64) -> (tempfile::TempDir, LoadedPlugin) {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("plugin.py"), script).unwrap();
+        let manifest = PluginManifest::from_toml(&format!(
+            "[plugin]\nid = \"acme.pipe\"\nname = \"Pipe\"\nversion = \"1\"\napi = \"1\"\noperations = [\"acme.pipe\"]\ntimeout_ms = {timeout_ms}\n[runtime]\ncommand = [\"python3\", \"plugin.py\"]\n"
+        ))
+        .unwrap();
+        let plugin = LoadedPlugin {
+            manifest,
+            dir: dir.path().to_path_buf(),
+            config: serde_json::json!({}),
+            grants: vec![],
+        };
+        (dir, plugin)
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn large_plugin_response_does_not_deadlock() {
+        let (_dir, p) = temp_plugin(
+            "import sys\nsys.stdout.write('{\"output\":{\"blob\":\"' + 'x'*200000 + '\"}}')\n",
+            3000,
+        );
+        let out = super::call(&p, "acme.pipe", serde_json::json!({}), Some(3000)).unwrap();
+        assert_eq!(out["blob"].as_str().unwrap().len(), 200_000);
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn large_plugin_input_and_output_do_not_deadlock() {
+        let (_dir, p) = temp_plugin(
+            "import json, sys\nreq = json.loads(sys.stdin.read())\ntext = req['input']['text']\nassert len(text) == 200000, len(text)\nsys.stdout.write(json.dumps({'output': {'blob': 'y'*200000}}))\nsys.stdout.flush()\n",
+            3000,
+        );
+        let input = serde_json::json!({"text": "z".repeat(200_000)});
+        let out = super::call(&p, "acme.pipe", input, Some(3000)).unwrap();
+        assert_eq!(out["blob"].as_str().unwrap().len(), 200_000);
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    #[cfg(unix)]
+    fn inherited_pipe_descendant_cannot_hang_past_timeout() {
+        let (_dir, p) = temp_plugin(
+            "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n",
+            300,
+        );
+        let start = std::time::Instant::now();
+        let err = super::call(&p, "acme.pipe", serde_json::json!({}), Some(400))
+            .expect_err("descendant holding stdout must time out");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{err}");
+        assert!(err.to_string().contains("timeout"), "{err}");
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn wasm_manifest_is_discovered_and_rejected_as_unsupported() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let plugdir = dir.path().join(".scc").join("plugins").join("acme.wasm");
+        std::fs::create_dir_all(&plugdir).unwrap();
+        std::fs::write(
+            plugdir.join(MANIFEST_FILE),
+            "[plugin]\nid = \"acme.wasm\"\nname = \"W\"\nversion = \"1\"\napi = \"1\"\noperations = [\"acme.wasm\"]\n[runtime]\ntype = \"wasm\"\n",
+        )
+        .unwrap();
+        let plugins = super::discover(dir.path());
+        assert_eq!(plugins.len(), 1, "WASM manifest must not vanish at discovery");
+        match super::call(&plugins[0], "acme.wasm", serde_json::json!({}), None) {
+            Err(HostError::UnsupportedRuntime(id)) => assert_eq!(id, "acme.wasm"),
+            other => panic!("expected UnsupportedRuntime, got {other:?}"),
+        }
+    }
+
+    #[test]
+// trace:exempt reason=unit-test
+    fn plugin_stderr_is_reported_on_failure() {
+        let (_dir, p) = temp_plugin(
+            "import sys\nsys.stderr.write('boom: stderr detail\\n')\nsys.exit(3)\n",
+            3000,
+        );
+        match super::call(&p, "acme.pipe", serde_json::json!({}), Some(3000)) {
+            Err(HostError::Failed(_, msg)) => assert!(msg.contains("boom: stderr detail"), "{msg}"),
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    // trace:exempt reason=internal-detail
     fn plugin_with(perms: Vec<scc_plugin_api::Permission>, grants: Vec<scc_plugin_api::Permission>) -> super::LoadedPlugin {
         super::LoadedPlugin {
             manifest: scc_plugin_api::PluginManifest {

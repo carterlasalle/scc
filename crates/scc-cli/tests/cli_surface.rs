@@ -87,3 +87,25 @@ fn cli_surface_export_and_flows() {
     assert!(flows.contains("serve"), "flows must mention serve: {flows}");
     assert!(flows.contains("deploy"), "flows must mention deploy: {flows}");
 }
+
+#[test]
+fn scan_accepts_dot_slash_path() {
+    let repo = common::copy_fixture("cli-service");
+    let dir = common::workdir(repo.path());
+    common::run_ok(&dir, &["index", "--quiet"]);
+    let out = common::run_ok(&dir, &["scan", "./cli.py"]);
+    assert!(out.contains("cli.py: indexed"), "{out}");
+}
+
+#[test]
+fn plugin_invoke_rejects_invalid_json() {
+    let repo = common::copy_fixture("cli-service");
+    let dir = common::workdir(repo.path());
+    let out = common::run(&dir, &["plugin", "invoke", "context.overview", "{bad"]);
+    assert!(!out.status.success(), "invalid JSON must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid JSON input"),
+        "must report the parse error, not silently use {{}}: {stderr}"
+    );
+}

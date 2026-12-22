@@ -246,6 +246,7 @@ pub fn import_gitnexus_text(store: &Store, text: &str, source: &str) -> Result<G
 
     let version = root.get("version").and_then(Value::as_str);
     let source = source.to_string();
+    super::atomic_import(store, "gitnexus", || {
     let mut report = GitnexusReport::default();
 
     if let Some(repos) = root.get("repositories").and_then(Value::as_array) {
@@ -306,7 +307,13 @@ pub fn import_gitnexus_text(store: &Store, text: &str, source: &str) -> Result<G
         )?;
     }
 
+    if report.symbols > 0 || report.edges > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("gitnexus: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ SCC_STATE="$("$SCC_BIN" state-path 2>/dev/null)" || exit 0
 # Wave 2 (§37): the Atlas is already in context; UserPromptSubmit injects
 # a small task focus ONLY when context.inject_task_focus is true (the CLI
 # itself is the gatekeeper — prints nothing when disabled).
-"$SCC_BIN" context task "$prompt" --hook 2>/dev/null
+"$SCC_BIN" context task --hook -- "$prompt" 2>/dev/null
 "#;
 
 const POST_TOOL_USE: &str = r#"#!/usr/bin/env bash
@@ -154,40 +154,83 @@ pub fn install(root: &Path) -> crate::Result<()> {
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
         }
         let command = format!("{}", script_path.display());
-        let entry = serde_json::json!([{
+        let entry = serde_json::json!({
             "matcher": if event == "PostToolUse" { "Edit|Write|MultiEdit|NotebookEdit" } else { "*" },
             "hooks": [{"type": "command", "command": command}]
-        }]);
+        });
         new_entries.push((event.to_string(), entry));
     }
 
     // merge with existing settings.json if present (P0 §12): SCC hooks are
-    // APPENDED to the per-event arrays so existing hooks (Serena, security,
-    // RTK, ...) survive installation
+    // appended to the per-event arrays so existing hooks (Serena, security,
+    // RTK, ...) survive installation. Re-running replaces SCC's own entries
+    // instead of duplicating them, and JSONC comments/trailing commas parse
+    // instead of wiping the user's settings.
     let settings_path = claude_dir.join("settings.json");
     let mut settings: serde_json::Value = if settings_path.exists() {
         let text = std::fs::read_to_string(&settings_path)?;
-        serde_json::from_str(&text).unwrap_or(serde_json::json!({}))
+        crate::parse_jsonc(&text)
+            .map_err(|e| crate::CliError::Other(format!("cannot parse {}: {e}", settings_path.display())))?
     } else {
         serde_json::json!({})
     };
-    let existing_hooks: serde_json::Map<String, serde_json::Value> = settings
-        .get("hooks")
-        .and_then(|h| h.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let mut merged = existing_hooks;
-    for (event, entry) in new_entries {
-        let scc_entry = entry;
-        match merged.get_mut(&event) {
-            Some(serde_json::Value::Array(existing)) => {
-                // append SCC's matcher entry to whatever already runs
-                existing.push(scc_entry);
-            }
-            _ => {
-                merged.insert(event, scc_entry);
-            }
+    if !settings.is_object() {
+        return Err(crate::CliError::Other(format!(
+            "{} must contain a JSON object",
+            settings_path.display()
+        )));
+    }
+    let existing_hooks: serde_json::Map<String, serde_json::Value> = match settings.get("hooks") {
+        Some(serde_json::Value::Object(h)) => h.clone(),
+        Some(serde_json::Value::Null) | None => serde_json::Map::new(),
+        Some(_) => {
+            return Err(crate::CliError::Other(format!(
+                "{}: \"hooks\" must be an object",
+                settings_path.display()
+            )))
         }
+    };
+    let scc_commands: Vec<String> = scripts
+        .iter()
+        .map(|(file, _, _)| hook_dir.join(file).display().to_string())
+        .collect();
+    // trace:exempt reason=internal-helper
+    fn entry_is_scc(entry: &serde_json::Value, commands: &[String]) -> bool {
+        match entry {
+            serde_json::Value::Array(items) => {
+                items.iter().any(|item| entry_is_scc(item, commands))
+            }
+            serde_json::Value::Object(obj) => obj
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|hooks| {
+                    hooks.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|c| commands.iter().any(|cmd| cmd == c))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+    let mut grouped: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    for (event, entry) in new_entries {
+        grouped.entry(event).or_default().push(entry);
+    }
+    let mut merged = existing_hooks;
+    for (event, entries) in grouped {
+        let mut list = match merged.remove(&event) {
+            Some(serde_json::Value::Array(existing)) => existing
+                .into_iter()
+                .filter(|e| !entry_is_scc(e, &scc_commands))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        list.extend(entries);
+        merged.insert(event, serde_json::Value::Array(list));
     }
     settings["hooks"] = serde_json::Value::Object(merged);
     std::fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
@@ -311,17 +354,58 @@ mod tests {
             .iter()
             .find(|e| e.to_string().contains("session_start.sh"))
             .expect("SCC hook appended");
-        assert!(scc_entry[0].get("hooks").is_some(), "matcher entry: {scc_entry:?}");
+        assert_eq!(
+            scc_entry.get("matcher").and_then(|m| m.as_str()),
+            Some("*"),
+            "matcher entry must be a plain object: {scc_entry:?}"
+        );
+        assert!(scc_entry.get("hooks").is_some(), "matcher entry: {scc_entry:?}");
+        assert!(
+            scc_entry[0].get("hooks").is_none(),
+            "must not wrap the matcher entry in a nested array: {scc_entry:?}"
+        );
         let upd_entry = ss
             .iter()
             .find(|e| e.to_string().contains("check_update.sh"))
             .expect("SCC update reminder appended");
-        assert!(upd_entry[0].get("hooks").is_some(), "matcher entry: {upd_entry:?}");
+        assert!(upd_entry.get("hooks").is_some(), "matcher entry: {upd_entry:?}");
 
         let ups = hooks["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(ups.len(), 2, "existing + SCC UserPromptSubmit: {ups:?}");
         assert!(ups.iter().any(|e| e.to_string().contains("security")));
         assert!(ups.iter().any(|e| e.to_string().contains("user_prompt_submit.sh")));
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn install_is_idempotent_and_preserves_jsonc_settings() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let claude = dir.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join("settings.json"),
+            "{\n  // user comment\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"SessionStart\": [\n      {\"matcher\": \"*\", \"hooks\": [{\"type\": \"command\", \"command\": \"/keep/me\"}]},\n    ],\n  },\n}\n",
+        )
+        .unwrap();
+
+        install(dir.path()).unwrap();
+        let once = std::fs::read_to_string(claude.join("settings.json")).unwrap();
+        install(dir.path()).unwrap();
+        let twice = std::fs::read_to_string(claude.join("settings.json")).unwrap();
+        assert_eq!(once, twice, "rerun must be byte-identical (no duplicate entries)");
+        let settings: serde_json::Value = serde_json::from_str(&twice).unwrap();
+        assert_eq!(settings["theme"], "dark", "existing JSONC keys survive: {twice}");
+        let ss = settings["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            ss.len(),
+            3,
+            "existing + SCC SessionStart + SCC check_update after rerun: {ss:?}"
+        );
+        assert!(ss.iter().all(|e| e.is_object()), "no nested hook arrays: {ss:?}");
+        assert!(
+            ss.iter().any(|e| e.to_string().contains("/keep/me")),
+            "existing hook preserved: {ss:?}"
+        );
     }
 
     #[test]
