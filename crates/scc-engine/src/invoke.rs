@@ -796,7 +796,7 @@ pub(crate) fn invoke_with(
             }
             crate::plugins::require_active_permission(
                 root,
-                &config,
+                config,
                 plugin,
                 scc_plugin_api::Permission::GraphContribute,
             )?;
