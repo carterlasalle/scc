@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 // trace:exempt reason=internal-detail
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 // trace:exempt reason=internal-detail
 pub const FTS_ESCAPE: &str = "\"";
 // trace:exempt reason=internal-detail
@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
 ];
 
 /// v4: model epoch. `context_cache.revision` becomes `epoch` — the cache is
@@ -174,6 +175,14 @@ SELECT name, COALESCE(signature, ''), symbol_kind, file FROM symbols;
 /// conditionally in [`apply_migrations`] so replaying migrations is idempotent.
 // trace:exempt reason=internal-detail
 const MIGRATION_12: &str = "";
+
+/// v13: record the callee token's 0-based UTF-8 byte column on call-site
+/// evidence (issue #34) so semantic resolvers query the exact call site
+/// instead of searching the source line for the callee text. Applied
+/// conditionally in [`apply_migrations`] so replaying migrations is
+/// idempotent.
+// trace:exempt reason=internal-detail
+const MIGRATION_13: &str = "";
 
 /// v6: observed trace-path signatures (Wave 6) — canonical root-to-leaf
 /// service paths per trace, aggregated across ingests. `count` is additive
@@ -2354,14 +2363,15 @@ impl Store {
     // trace:exempt reason=internal-detail
     pub fn insert_evidence(&self, ev: &Evidence) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO evidence (id, type, path, symbol, start_line, end_line, revision, content_hash, extractor, extractor_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR REPLACE INTO evidence (id, type, path, symbol, start_line, start_column, end_line, revision, content_hash, extractor, extractor_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 ev.id,
                 evidence_type_str(&ev.r#type),
                 ev.path,
                 ev.symbol,
                 ev.start_line.map(|l| l as i64),
+                ev.start_column.map(|c| c as i64),
                 ev.end_line.map(|l| l as i64),
                 ev.revision,
                 ev.content_hash,
@@ -2377,7 +2387,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, type, path, symbol, start_line, end_line, revision, content_hash, extractor, extractor_version FROM evidence WHERE id = ?1",
+                "SELECT id, type, path, symbol, start_line, start_column, end_line, revision, content_hash, extractor, extractor_version FROM evidence WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -2387,20 +2397,22 @@ impl Store {
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<i64>>(4)?,
                         r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<i64>>(6)?,
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(id, typ, path, symbol, sl, el, rev, hash, ext, extv)| Evidence {
+        Ok(row.map(|(id, typ, path, symbol, sl, sc, el, rev, hash, ext, extv)| Evidence {
             id,
             r#type: parse_evidence_type(&typ),
             path,
             symbol,
             start_line: sl.map(|v| v as u32),
+            start_column: sc.map(|v| v as u32),
             end_line: el.map(|v| v as u32),
             revision: rev,
             content_hash: hash,
@@ -2413,7 +2425,7 @@ impl Store {
     pub fn all_evidence(&self) -> Result<Vec<Evidence>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, type, path, symbol, start_line, end_line, revision, content_hash, extractor, extractor_version FROM evidence ORDER BY id")?;
+            .prepare("SELECT id, type, path, symbol, start_line, start_column, end_line, revision, content_hash, extractor, extractor_version FROM evidence ORDER BY id")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2422,21 +2434,23 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, typ, path, symbol, sl, el, rev, hash, ext, extv) = row?;
+            let (id, typ, path, symbol, sl, sc, el, rev, hash, ext, extv) = row?;
             out.push(Evidence {
                 id,
                 r#type: parse_evidence_type(&typ),
                 path,
                 symbol,
                 start_line: sl.map(|v| v as u32),
+                start_column: sc.map(|v| v as u32),
                 end_line: el.map(|v| v as u32),
                 revision: rev,
                 content_hash: hash,
@@ -2451,7 +2465,7 @@ impl Store {
     pub fn evidence_for_path(&self, path: &str) -> Result<Vec<Evidence>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, type, path, symbol, start_line, end_line, revision, content_hash, extractor, extractor_version FROM evidence WHERE path = ?1 ORDER BY id")?;
+            .prepare("SELECT id, type, path, symbol, start_line, start_column, end_line, revision, content_hash, extractor, extractor_version FROM evidence WHERE path = ?1 ORDER BY id")?;
         let rows = stmt.query_map(params![path], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -2460,21 +2474,23 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, typ, path, symbol, sl, el, rev, hash, ext, extv) = row?;
+            let (id, typ, path, symbol, sl, sc, el, rev, hash, ext, extv) = row?;
             out.push(Evidence {
                 id,
                 r#type: parse_evidence_type(&typ),
                 path,
                 symbol,
                 start_line: sl.map(|v| v as u32),
+                start_column: sc.map(|v| v as u32),
                 end_line: el.map(|v| v as u32),
                 revision: rev,
                 content_hash: hash,
@@ -3388,6 +3404,9 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
                 if target == 12 {
                     ensure_origin_columns(&tx)?;
                 }
+                if target == 13 {
+                    ensure_evidence_columns(&tx)?;
+                }
             }
         }
         tx.pragma_update(None, "user_version", current)?;
@@ -3399,6 +3418,29 @@ fn apply_migrations(conn: &Connection) -> Result<()> {
 // trace:exempt reason=internal-detail
 fn sqlite_quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+// trace:exempt reason=internal-detail
+fn ensure_evidence_columns(conn: &Connection) -> Result<()> {
+    let has_start_column = {
+        let mut stmt = conn.prepare("PRAGMA table_info(evidence)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "start_column" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_start_column {
+        conn.execute_batch(
+            "ALTER TABLE evidence ADD COLUMN start_column INTEGER",
+        )?;
+    }
+    Ok(())
 }
 
 // trace:exempt reason=internal-detail

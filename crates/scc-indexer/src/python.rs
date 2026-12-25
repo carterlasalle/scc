@@ -91,7 +91,8 @@ fn node_text<'a>(node: Option<Node<'a>>, src: &'a [u8]) -> &'a str {
 }
 
 /// Collapse internal whitespace runs to single spaces; trim ends.
-fn collapse(s: &str) -> String {
+// trace:exempt reason=internal-detail
+pub(crate) fn collapse(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pending_ws = false;
     for ch in s.chars() {
@@ -1577,6 +1578,7 @@ impl PythonExtractor {
                         caller,
                         callee,
                         line: node.start_position().row as u32 + 1,
+                        column: Some(crate::callsite::python_token_column(fn_node)),
                         known_receiver,
                         conditional,
                         lexical_order,
@@ -3771,6 +3773,26 @@ mod tests {
 
         assert_eq!(calls[4].caller.as_deref(), Some("Svc.run"));
         assert_eq!(calls[4].callee, "done");
+    }
+
+    #[test]
+    fn call_columns_are_callee_token_byte_columns() {
+        let ef = extract(
+            "def f(a, b):\n    return a.m() + b.m()  # m is documented in m.md\n",
+        );
+        assert_eq!(ef.calls.len(), 2);
+        assert_eq!(ef.calls[0].callee, "a.m");
+        assert_eq!(ef.calls[0].column, Some(13));
+        assert_eq!(ef.calls[1].callee, "b.m");
+        assert_eq!(ef.calls[1].column, Some(21));
+
+        // Non-ASCII prefix: the recorded column is a UTF-8 byte offset and
+        // converts to a different UTF-16 code-unit offset for LSP.
+        let unicode = extract("def g(a):\n    café = 1; a.m()\n");
+        let call = unicode.calls.iter().find(|c| c.callee == "a.m").unwrap();
+        assert_eq!(call.column, Some(17));
+        let line = "    café = 1; a.m()";
+        assert_eq!(crate::callsite::utf16_column(line, 17), 16);
     }
 
     #[test]

@@ -556,6 +556,11 @@ pub struct Evidence {
     pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_line: Option<u32>,
+    /// 0-based UTF-8 byte column of the referenced token in `start_line`.
+    /// Recorded for call-site evidence so semantic resolvers query the exact
+    /// callee token (converted to UTF-16 for LSP) instead of searching text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_column: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -578,6 +583,7 @@ impl Evidence {
             path: Some(path.into()),
             symbol: None,
             start_line: None,
+            start_column: None,
             end_line: None,
             revision: None,
             content_hash: None,

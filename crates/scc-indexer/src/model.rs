@@ -128,6 +128,12 @@ pub struct Call {
     /// `self.resolve`, `db.query`.
     pub callee: String,
     pub line: u32,
+    /// 0-based UTF-8 byte column of the callee name token in `line` (`m` in
+    /// `a.m()`, `helper` in `helper()`). Recorded from the AST at extraction
+    /// time so semantic resolvers query the exact call site rather than
+    /// searching the line text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
     /// Whether the callee root is a local/imported binding or something
     /// unknown (e.g. an arbitrary member on a parameter).
     pub known_receiver: bool,

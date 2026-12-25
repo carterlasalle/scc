@@ -466,6 +466,7 @@ mod tests {
             path: Some("main.py".into()),
             symbol: None,
             start_line: None,
+            start_column: None,
             end_line: None,
             revision: None,
             content_hash: None,
