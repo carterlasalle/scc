@@ -295,15 +295,78 @@ pub fn resilient_index<T>(
     }
 }
 
-/// Keep `.scc/` cache out of git while preserving committable project
-/// files (`intent.yaml`, `plugins.toml`, `plugins.lock`). A bare `.scc/`
-/// line would make git (and our gitignore-respecting walker) prune the
-/// whole directory including project files. Idempotent.
+/// Keep `.scc/` cache out of git without dirtying a tracked file: the rules
+/// go to `<git-dir>/info/exclude`, which is per-checkout and untracked, so
+/// `git status` stays clean and the first indexed revision is not stamped
+/// `-dirty` (`resolve_git`, scc-indexer). Editing `.gitignore` instead shows
+/// up as ` M .gitignore` and flips every revision to `<sha>-dirty`.
+///
+/// The rules are `.scc/*` plus explicit re-includes, because a bare `.scc/`
+/// line prunes the whole directory for git and for our
+/// gitignore-respecting walker, hiding the committable project files
+/// (`intent.yaml`, `plugins.toml`, `plugins.lock`). Outside a git checkout
+/// there is no exclude file (and nothing git could report as dirty), so
+/// `.gitignore` is still the target. Idempotent.
 // trace:v1 id=impl.scc-engine-workspace.ensure-scc-ignored work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn ensure_scc_ignored(root: &Path) {
     const WANT: [&str; 4] = [".scc/*", "!.scc/intent.yaml", "!.scc/plugins.toml", "!.scc/plugins.lock"];
-    let gi = root.join(".gitignore");
-    let content = std::fs::read_to_string(&gi).unwrap_or_default();
+    match git_common_dir(root) {
+        Some(git) => {
+            write_ignore_rules(&git.join("info").join("exclude"), &WANT);
+            // A bare `.scc/` line in the tracked `.gitignore` outranks
+            // `info/exclude` (git gives `.gitignore` higher precedence), so
+            // it still prunes `.scc/intent.yaml`. Repair that one line;
+            // every other user rule is left alone.
+            let gi = root.join(".gitignore");
+            if let Ok(content) = std::fs::read_to_string(&gi) {
+                if content.lines().any(|l| l.trim() == ".scc/" || l.trim() == ".scc") {
+                    write_ignore_rules(&gi, &[]);
+                }
+            }
+        }
+        None => {
+            write_ignore_rules(&root.join(".gitignore"), &WANT);
+        }
+    }
+}
+
+/// Directory git reads `info/exclude` from for `root`: `.git` itself in a
+/// normal checkout, or the shared dir a linked worktree/submodule points at
+/// (its `.git` is a `gitdir:` pointer file with an optional `commondir`).
+/// Mirrors `git rev-parse --git-path info/exclude`.
+// trace:exempt reason=internal-detail
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = pointer.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if gitdir.is_empty() {
+        return None;
+    }
+    let gitdir = root.join(gitdir);
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|c| c.lines().next().map(|l| l.trim().to_string()))
+        .filter(|c| !c.is_empty());
+    let Some(common) = common else {
+        return Some(gitdir);
+    };
+    let common = Path::new(&common);
+    Some(if common.is_absolute() {
+        common.to_path_buf()
+    } else {
+        gitdir.join(common)
+    })
+}
+
+/// Apply `want` to the ignore file at `path`: drop stale bare `.scc/` lines,
+/// append missing rules, write only when something changed.
+// trace:exempt reason=internal-detail
+fn write_ignore_rules(path: &Path, want: &[&str]) {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
     let mut changed = false;
     lines.retain(|l| {
@@ -313,17 +376,21 @@ pub fn ensure_scc_ignored(root: &Path) {
         }
         !bare
     });
-    for line in WANT {
-        if !lines.iter().any(|l| l.trim() == line) {
-            lines.push(line.to_string());
+    for line in want {
+        if !lines.iter().any(|l| l.trim() == *line) {
+            lines.push((*line).to_string());
             changed = true;
         }
     }
-    if changed {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        let _ = std::fs::write(&gi, out);
+    if !changed {
+        return;
     }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let _ = std::fs::write(path, out);
 }
 
 // trace:exempt reason=existing
@@ -525,6 +592,77 @@ pub fn open_session(store: &Store, config: &Config) -> crate::Result<Session> {
 pub fn session_is_current(store: &Store, config: &Config, session: &Session) -> crate::Result<bool> {
     let live = open_session(store, config)?;
     Ok(live == *session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WANT: [&str; 4] = [".scc/*", "!.scc/intent.yaml", "!.scc/plugins.toml", "!.scc/plugins.lock"];
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn rules_go_to_the_git_exclude_and_leave_gitignore_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        ensure_scc_ignored(root);
+        let ex = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        for line in WANT {
+            assert!(ex.contains(line), "{line} missing from {ex}");
+        }
+        assert!(
+            !root.join(".gitignore").exists(),
+            "the tracked ignore file must not be created"
+        );
+        ensure_scc_ignored(root);
+        assert_eq!(
+            ex,
+            std::fs::read_to_string(root.join(".git/info/exclude")).unwrap(),
+            "idempotent"
+        );
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn linked_worktree_writes_the_common_dir_exclude() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let gitdir = root.join("main/.git/worktrees/linked");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..").unwrap();
+        std::fs::write(root.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        ensure_scc_ignored(root);
+        let ex = std::fs::read_to_string(root.join("main/.git/info/exclude")).unwrap();
+        assert!(ex.contains(".scc/*"), "{ex}");
+        assert!(!root.join(".gitignore").exists());
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn without_git_the_rules_still_land_in_gitignore() {
+        let dir = tempfile::TempDir::new().unwrap();
+        ensure_scc_ignored(dir.path());
+        let gi = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(gi.contains(".scc/*"), "{gi}");
+        assert!(gi.contains("!.scc/intent.yaml"), "{gi}");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn bare_scc_line_in_gitignore_is_repaired_but_no_rules_are_appended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n.scc/\n").unwrap();
+        ensure_scc_ignored(root);
+        let gi = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(gi.contains("target/"), "{gi}");
+        assert!(!gi.lines().any(|l| l.trim() == ".scc/" || l.trim() == ".scc"), "{gi}");
+        assert!(!gi.contains(".scc/*"), "rules belong in the exclude file: {gi}");
+        let ex = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(ex.contains(".scc/*"), "{ex}");
+    }
 }
 
 

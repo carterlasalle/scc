@@ -103,6 +103,12 @@ noise-model fixes — no new features.
   `self`/`this`/qualified callees to CFG branch/async evidence in
   deterministic order, entrypoint store/retry access reaches flows, and
   branch FlowGraph edges project the `branches` attribute workflows use.
+- **`init`/`index` leave the worktree clean.** The `.scc/` ignore rules
+  (`.scc/*` plus the `!` re-includes) now go to the untracked
+  `<git-dir>/info/exclude` — the shared git dir for linked worktrees —
+  instead of rewriting the tracked `.gitignore`, so a fresh checkout stays
+  clean and the first recorded revision is a bare `<sha>`, not
+  `<sha>-dirty` (#33).
 
 ## [0.2.11] — 2026-10-06
 
