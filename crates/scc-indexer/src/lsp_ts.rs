@@ -962,10 +962,10 @@ mod tests {
     }
 
     impl EnvGuard {
+        // trace:exempt reason=unit-test
         fn hold() -> (std::sync::MutexGuard<'static, ()>, Self) {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            // Poison-resistant: a panicking sibling must not wedge the suite.
-            let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // Shared process-env lock across the indexer crate's test modules.
+            let guard = crate::test_support::env_lock();
             let prev_ts = std::env::var_os("SCC_TSSERVER_PATH");
             let prev_path = std::env::var_os("PATH");
             std::env::remove_var("SCC_TSSERVER_PATH");

@@ -59,6 +59,16 @@ noise-model fixes — no new features.
   ids instead of colliding (second file's symbols attached to the first
   file's id, `INSERT OR REPLACE` dropping a field/export). Benchmark
   recall scoring strips the digest back to the slug.
+- **Secret leaks and adapter injection fixes (#58).** Config-reference
+  scanning only accepts read-key positions in executable code (ignoring
+  comments, strings, larger identifiers, and assignment targets), `.env`
+  parsing honors `export ` and keeps `#` inside quotes, remote identity
+  strips userinfo at the last `@` (including scp-like `u:p@host:path`) and
+  migrates legacy leaked repository IDs, CBM SQLite snapshots open read-only
+  with quoted identifiers, `git check-ignore` receives `--`, and Context7
+  commands split into argv without a shell while only explicitly approved
+  `SCC_*` variables reach the child. Upgraded stores re-scan unchanged files
+  once so stale configuration entities and FTS rows are purged.
 - **Context compiler defects (#66).** Startup keeps `SYSTEM-CRITICAL
   SYMBOLS` on the normal under-budget path and refreshes the rendered
   surface on the overflow rebalance; rank stems only doubled consonants
