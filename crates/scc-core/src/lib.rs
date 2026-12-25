@@ -91,6 +91,21 @@ impl Provenance {
     pub fn is_trusted(&self) -> bool {
         !matches!(self, Provenance::Stale)
     }
+
+    /// Parse a serialized provenance class (claim attributes use the
+    /// uppercase `as_str()` form).
+    // trace:exempt reason=internal-detail
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "EXTRACTED" => Some(Provenance::Extracted),
+            "RESOLVED" => Some(Provenance::Resolved),
+            "OBSERVED" => Some(Provenance::Observed),
+            "DECLARED" => Some(Provenance::Declared),
+            "INFERRED" => Some(Provenance::Inferred),
+            "STALE" => Some(Provenance::Stale),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +304,8 @@ pub struct Entity {
     pub attributes: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    #[serde(rename = "_origin", default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<serde_json::Value>,
 }
 
 // trace:exempt reason=internal-detail
@@ -301,6 +318,7 @@ impl Entity {
             name: name.into(),
             attributes: BTreeMap::new(),
             evidence: Vec::new(),
+            origin: None,
         }
     }
 
@@ -309,6 +327,83 @@ impl Entity {
         self.attributes.insert(key.to_string(), value.into());
         self
     }
+}
+
+// trace:exempt reason=internal-detail
+fn responsibility_claim_allowed<F>(
+    claim: &serde_json::Value,
+    allow: &F,
+) -> bool
+where
+    F: Fn(Provenance, f64) -> bool,
+{
+    let Some(prov) = claim.get("provenance").and_then(|p| p.as_str()) else {
+        return true;
+    };
+    let prov = Provenance::parse(prov).unwrap_or(Provenance::Inferred);
+    let confidence = claim
+        .get("confidence")
+        .and_then(|c| c.as_f64())
+        .unwrap_or(1.0);
+    allow(prov, confidence)
+}
+
+/// Plain text of an entity's `responsibility` claims under a
+/// provenance/confidence policy. The structured attribute is an array of
+/// `{text, provenance, confidence}` claims on compiled components; legacy
+/// fixtures may still carry a plain string or object.
+// trace:exempt reason=internal-detail
+pub fn responsibility_text_with<F>(e: &Entity, allow: F) -> String
+where
+    F: Fn(Provenance, f64) -> bool,
+{
+    let claim_text = |c: &serde_json::Value| -> Option<String> {
+        let text = c
+            .as_str()
+            .or_else(|| c.get("text").and_then(|t| t.as_str()))?;
+        if text.is_empty() {
+            return None;
+        }
+        if c.is_object() && !responsibility_claim_allowed(c, &allow) {
+            return None;
+        }
+        Some(text.to_string())
+    };
+    match e.attributes.get("responsibility") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(claims)) => claims
+            .iter()
+            .filter_map(claim_text)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(serde_json::Value::Object(claim)) => {
+            let value = serde_json::Value::Object(claim.clone());
+            claim_text(&value).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Flatten responsibility claims under the default trust policy
+/// (`INFERRED` requires the default 0.85 confidence floor; `STALE` never
+/// enters retrieval).
+// trace:exempt reason=internal-detail
+pub fn responsibility_text(e: &Entity) -> String {
+    responsibility_text_with_inferred_floor(e, 0.85)
+}
+
+/// Flatten responsibility claims using the configured low-confidence
+/// inference floor (indexer/embedding config exposes only this toggle).
+// trace:exempt reason=internal-detail
+pub fn responsibility_text_with_inferred_floor(
+    e: &Entity,
+    min_inferred_confidence: f64,
+) -> String {
+    responsibility_text_with(e, |prov, confidence| match prov {
+        Provenance::Stale => false,
+        Provenance::Inferred => confidence >= min_inferred_confidence,
+        _ => true,
+    })
 }
 
 // trace:exempt reason=internal-detail
@@ -354,6 +449,8 @@ pub struct Relationship {
     pub evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verified_at: String,
+    #[serde(rename = "_origin", default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<serde_json::Value>,
 }
 
 // trace:exempt reason=internal-detail
@@ -375,6 +472,7 @@ impl Relationship {
             confidence: provenance.default_confidence(),
             evidence: Vec::new(),
             verified_at: String::new(),
+            origin: None,
         }
     }
 
@@ -1091,9 +1189,27 @@ pub fn sanitize_key(input: &str) -> String {
 }
 
 /// `repo://{repo}/{kind}/{key}` stable identifier.
+///
+/// Injective in the raw key bytes: readable slug plus a 6-hex digest of the
+/// exact raw key (the `component_id` approach from 8f13177, #19) — so source
+/// names that collapse under [`sanitize_key`] (`data_utils.py` vs
+/// `data-utils.py`, `foo_bar` vs `FOO_BAR`, `ParseUrl` vs `parseurl`,
+/// distinct non-ASCII names) never share an id. `#26`: this previously
+/// merged distinct FILE entities (second file's symbols attached to the
+/// first file's id, imports pointing at the wrong file) and distinct
+/// FIELD/EXPORT entities (`INSERT OR REPLACE` silently dropped one).
+/// The `name` attribute keeps the exact raw bytes, so display is unchanged;
+/// `symbol_id`/`occurrence_id`/`component_id` already encoded losslessly and
+/// are untouched. Deterministic: same bytes, same id (stable re-indexes).
 // trace:v1 id=impl.crates-scc-core-src-lib.entity-id work=WORK-wave-15-2-heterogeneous-hierarchy-edges-semantic-scoring-explain-rank-caching
 pub fn entity_id(repo: &str, kind: &str, key: &str) -> String {
-    format!("repo://{}/{}/{}", sanitize_key(repo), kind, sanitize_key(key))
+    let slug = sanitize_key(key);
+    let digest = &fnv1a64_hex(key.as_bytes())[..6];
+    format!(
+        "repo://{}/{}/{slug}~{digest}",
+        sanitize_key(repo),
+        kind
+    )
 }
 
 /// Occurrence entity id: collision-free per (concept key, path, owner,
@@ -1157,17 +1273,42 @@ pub fn component_id(repo: &str, raw_name: &str) -> String {
         // `UNIQUE constraint failed: components.id`.
         let a = component_id("r", "foo_bar");
         let b = component_id("r", "foo-bar");
-        let legacy_a = entity_id("r", "component", "foo_bar");
-        let legacy_b = entity_id("r", "component", "foo-bar");
-        assert_eq!(
-            legacy_a, legacy_b,
-            "precondition: legacy ids really collide ({legacy_a})"
-        );
         assert_ne!(a, b, "injective ids must differ: {a} vs {b}");
         assert!(a.starts_with("repo://r/component/foo-bar~"));
         assert!(b.starts_with("repo://r/component/foo-bar~"));
         // determinism: same bytes, same id (stable across re-indexes)
         assert_eq!(a, component_id("r", "foo_bar"));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-core-entity-id-injective verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-core-src-lib.entity-id
+    fn entity_id_is_injective_over_sanitize_collisions() {
+        // #26: `entity_id` must not merge distinct raw keys — FILE,
+        // FIELD and EXPORT ids previously collapsed the same pairs
+        // `sanitize_key` merges (second file's symbols attached to the
+        // first file's id, `INSERT OR REPLACE` dropping a field/export).
+        for (kind, a, b) in [
+            ("file", "a/data_utils.py", "a/data-utils.py"),
+            ("field", "Order.foo_bar", "Order.FOO_BAR"),
+            ("field", "Person.caf\u{e9}", "Person.cafe"),
+            ("export", "$store", "_store"),
+            ("export", "ParseUrl", "parseurl"),
+        ] {
+            let ia = entity_id("r", kind, a);
+            let ib = entity_id("r", kind, b);
+            assert_ne!(ia, ib, "{kind} ids must differ: {a:?} vs {b:?}");
+            assert!(ia.contains('~') && ib.contains('~'), "ids carry the digest: {ia} vs {ib}");
+        }
+        // non-ASCII-only names must not truncate to empty or equal keys
+        assert_ne!(
+            entity_id("r", "field", "Person.\u{540d}\u{524d}"),
+            entity_id("r", "field", "Person.\u{5e74}\u{9f62}")
+        );
+        // determinism: same bytes, same id (stable across re-indexes)
+        assert_eq!(
+            entity_id("r", "file", "a/data_utils.py"),
+            entity_id("r", "file", "a/data_utils.py")
+        );
     }
 
 /// Inverse of `encode_component`: percent-decodes `%XX` sequences back to

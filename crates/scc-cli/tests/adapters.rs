@@ -172,8 +172,17 @@ fn context7_docs_via_mcp() {
     .unwrap();
     run_ok(&root, &["index", "--quiet"]);
     let out = run_ok(&root, &["context", "docs", "fastapi/fastapi"]);
-    assert!(out.contains("CONTEXT7 EXTERNAL DOCUMENTATION"), "{out}");
+    assert!(out.starts_with("<!-- CONTEXT7 EXTERNAL DOCUMENTATION"), "raw text, not a JSON-quoted string: {out}");
     assert!(out.contains("FastAPI route docs"), "{out}");
+    let doctor = run_ok(&root, &["doctor", "--network", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    let row = report["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "context7")
+        .expect("context7 row");
+    assert_eq!(row["reachable"], true, "doctor --network must probe configured Context7: {doctor}");
 }
 
 #[test]

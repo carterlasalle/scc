@@ -13,6 +13,7 @@ pub struct HindsightReport {
 
 /// A durable lesson record (accepts the common Hindsight bank shapes).
 #[derive(Debug, Clone, serde::Deserialize)]
+// trace:v1 id=impl.scc-indexer.adapters.hindsight.lesson work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub struct Lesson {
     #[serde(default)]
     pub id: Option<String>,
@@ -42,13 +43,22 @@ impl Lesson {
 
 /// Import a hindsight bank export: a JSONL file (one lesson per line) or a
 /// JSON array. Stored as entities kind=lesson with INFERRED provenance.
+// trace:v1 id=impl.scc-indexer-hindsight.import-file work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<HindsightReport, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("hindsight: {e}"))?;
-    let lessons = parse_lessons(&text);
+    import_hindsight_text(store, &text)
+}
+
+/// Hindsight import from already-read text.
+// trace:v1 id=impl.scc-indexer-hindsight.import-text work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn import_hindsight_text(store: &Store, text: &str) -> Result<HindsightReport, String> {
+    let lessons = parse_lessons(text);
+    super::atomic_import(store, "hindsight", || {
     let mut report = HindsightReport {
         lessons: lessons.len(),
         ..Default::default()
     };
+    let mut persisted = false;
     let mut n = 0usize;
     for lesson in lessons {
         let body = lesson.body();
@@ -81,49 +91,51 @@ pub fn import_hindsight(store: &Store, path: &std::path::Path) -> Result<Hindsig
         store
             .insert_entity(&e, &["hindsight:bank".into()])
             .map_err(|e| e.to_string())?;
+        persisted = true;
+    }
+    if persisted {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("hindsight: bump evidence epoch: {e}"))?;
     }
     Ok(report)
+    })
 }
 
+// trace:v1 id=impl.scc-indexer.adapters.hindsight.parse-lessons work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 fn parse_lessons(text: &str) -> Vec<Lesson> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    if trimmed.contains('\n') {
-        let lines: Vec<Lesson> = trimmed
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Lesson>(l.trim()).ok())
-            .collect();
-        if !lines.is_empty() {
-            return lines;
-        }
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    match v {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|x| serde_json::from_value::<Lesson>(x.clone()).ok())
-            .collect(),
-        serde_json::Value::Object(ref o) => {
-            // possible wrappers: {"memories": [...]}, {"data": [...]}
-            for key in ["memories", "data", "items"] {
-                if let Some(arr) = o.get(key).and_then(|v| v.as_array()) {
-                    return arr
-                        .iter()
-                        .filter_map(|x| serde_json::from_value::<Lesson>(x.clone()).ok())
-                        .collect();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return match &v {
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| serde_json::from_value::<Lesson>(x.clone()).ok())
+                .collect(),
+            serde_json::Value::Object(o) => {
+                // possible wrappers: {"memories": [...]}, {"data": [...]}
+                for key in ["memories", "data", "items"] {
+                    if let Some(arr) = o.get(key).and_then(|v| v.as_array()) {
+                        return arr
+                            .iter()
+                            .filter_map(|x| serde_json::from_value::<Lesson>(x.clone()).ok())
+                            .collect();
+                    }
                 }
+                serde_json::from_value::<Lesson>(v.clone())
+                    .ok()
+                    .into_iter()
+                    .collect()
             }
-            serde_json::from_value::<Lesson>(v.clone())
-                .ok()
-                .into_iter()
-                .collect()
-        }
-        _ => Vec::new(),
+            _ => Vec::new(),
+        };
     }
+    trimmed
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Lesson>(l.trim()).ok())
+        .collect()
 }
 
 /// Read back stored lessons (for context-pack enrichment). Returns

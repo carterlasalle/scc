@@ -45,47 +45,153 @@ pub struct CochangePair {
     pub commits: u32,
 }
 
-/// Extract co-change pairs from the git history of `root` via
-/// `git log --name-only --pretty=format:%H`. Pairs with fewer than
+/// Cap on history scanned for co-change pairs: newest commits only, so a
+/// long history cannot make indexing unbounded.
+pub const COCHANGE_MAX_COMMITS: usize = 5000;
+
+/// Machine-readable result of a co-change history scan, including the
+/// completeness signal when history beyond `COCHANGE_MAX_COMMITS` is omitted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CochangeHistory {
+    pub pairs: Vec<CochangePair>,
+    /// True when commits older than `max_commits` were omitted.
+    pub truncated: bool,
+    /// Number of newest commits included in this scan (`<= max_commits`).
+    pub scanned_commits: usize,
+    /// History cap for this scan.
+    #[serde(default = "default_max_commits")]
+    pub max_commits: usize,
+}
+
+fn default_max_commits() -> usize {
+    COCHANGE_MAX_COMMITS
+}
+
+impl Default for CochangeHistory {
+    fn default() -> Self {
+        Self {
+            pairs: Vec::new(),
+            truncated: false,
+            scanned_commits: 0,
+            max_commits: COCHANGE_MAX_COMMITS,
+        }
+    }
+}
+
+/// Extract co-change pairs from the git history of `root`, returning the
+/// completeness metadata alongside the pairs. Pairs with fewer than
 /// `min_commits` shared commits are filtered out. Not a git repository (or
 /// git unavailable) yields `Ok(empty)`. Deterministic: sorted by commits
 /// descending, then `a`, then `b`.
+// trace:v1 id=impl.scc-graph.cochange-history work=WORK-SCC-004 satisfies=REQ-SCC-IR
+pub fn cochange_history(root: &Path, min_commits: u32) -> Result<CochangeHistory, String> {
+    if !root.is_dir() {
+        return Ok(CochangeHistory::default());
+    }
+    let Some(head) = head_commit(root) else {
+        return Ok(CochangeHistory::default());
+    };
+    cochange_history_at(root, &head, min_commits, COCHANGE_MAX_COMMITS)
+}
+
+/// Extract co-change pairs from the git history of `root` via
+/// `git log --max-count=N -z --name-only --pretty=format:%H`. Pairs with
+/// fewer than `min_commits` shared commits are filtered out. Not a git
+/// repository (or git unavailable) yields `Ok(empty)`. Deterministic: sorted
+/// by commits descending, then `a`, then `b`.
 // trace:v1 id=impl.scc-graph.cochange-pairs work=WORK-SCC-004 satisfies=REQ-SCC-IR
 pub fn cochange_pairs(root: &Path, min_commits: u32) -> Result<Vec<CochangePair>, String> {
+    cochange_history(root, min_commits).map(|history| history.pairs)
+}
+
+fn head_commit(root: &Path) -> Option<String> {
     if !root.is_dir() {
-        return Ok(Vec::new());
+        return None;
     }
     let out = Command::new("git")
-        .args(["log", "--name-only", "--pretty=format:%H"])
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if head.is_empty() {
+        None
+    } else {
+        Some(head)
+    }
+}
+
+fn cochange_history_at(
+    root: &Path,
+    head: &str,
+    min_commits: u32,
+    max_commits: usize,
+) -> Result<CochangeHistory, String> {
+    if !root.is_dir() {
+        return Ok(CochangeHistory {
+            max_commits,
+            ..Default::default()
+        });
+    }
+    let fetch_count = (max_commits + 1).to_string();
+    let out = Command::new("git")
+        .args([
+            "log",
+            "-z",
+            "--name-only",
+            "--pretty=format:%x1eCOMMIT%x1e%H",
+            "--max-count",
+            fetch_count.as_str(),
+            head,
+        ])
         .current_dir(root)
         .output()
         .map_err(|e| format!("git log failed: {e}"))?;
     if !out.status.success() {
         // not a git repository (or git unavailable) — no signal
-        return Ok(Vec::new());
+        return Ok(CochangeHistory {
+            max_commits,
+            ..Default::default()
+        });
     }
-    let text = String::from_utf8_lossy(&out.stdout);
 
+    let mut history = CochangeHistory {
+        max_commits,
+        ..Default::default()
+    };
     let mut files: HashSet<String> = HashSet::new();
     let mut counts: BTreeMap<(String, String), u32> = BTreeMap::new();
     let mut in_commit = false;
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
-            // blank line = commit separator: close the current commit
+    for token in out.stdout.split(|&b| b == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(header) = parse_commit_marker(token) {
             if in_commit {
                 record_commit(&files, &mut counts);
                 files.clear();
                 in_commit = false;
             }
-            continue;
-        }
-        if is_commit_hash(line) && !in_commit {
+            if history.scanned_commits >= max_commits {
+                history.truncated = true;
+                break;
+            }
+            history.scanned_commits += 1;
             in_commit = true;
+            // The first path follows the hash on a newline; later paths are
+            // separate NUL tokens.
+            let first = &token[header..];
+            let first = first.strip_prefix(b"\n").unwrap_or(first);
+            if !first.is_empty() {
+                add_path_token(&mut files, first);
+            }
             continue;
         }
-        if in_commit && !is_skip_path(line) {
-            files.insert(line.to_string());
+        if in_commit {
+            add_path_token(&mut files, token);
         }
     }
     if in_commit {
@@ -103,7 +209,15 @@ pub fn cochange_pairs(root: &Path, min_commits: u32) -> Result<Vec<CochangePair>
             .then_with(|| x.a.cmp(&y.a))
             .then_with(|| x.b.cmp(&y.b))
     });
-    Ok(pairs)
+    history.pairs = pairs;
+    Ok(history)
+}
+
+fn add_path_token(files: &mut HashSet<String>, token: &[u8]) {
+    let path = String::from_utf8_lossy(token);
+    if !path.is_empty() && !is_skip_path(&path) {
+        files.insert(path.into_owned());
+    }
 }
 
 /// The repo's current git HEAD, or `"nogit"` when git is unavailable, the
@@ -111,18 +225,23 @@ pub fn cochange_pairs(root: &Path, min_commits: u32) -> Result<Vec<CochangePair>
 /// the natural cache key: pairs change exactly when history changes, and
 /// HEAD moves invalidate the cache automatically.
 pub fn cache_key(root: &Path) -> String {
-    if !root.is_dir() {
-        return "nogit".to_string();
-    }
-    match Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        }
-        _ => "nogit".to_string(),
+    head_commit(root).unwrap_or_else(|| "nogit".to_string())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CachedCochange {
+    History(CochangeHistory),
+    Pairs(Vec<CochangePair>),
+}
+
+fn decode_cached_history(raw: &str) -> Option<CochangeHistory> {
+    match serde_json::from_str::<CachedCochange>(raw).ok()? {
+        CachedCochange::History(history) => Some(history),
+        CachedCochange::Pairs(pairs) => Some(CochangeHistory {
+            pairs,
+            ..Default::default()
+        }),
     }
 }
 
@@ -131,7 +250,45 @@ pub fn cache_key(root: &Path) -> String {
 /// recomputed, never fatal.
 pub fn cached_pairs(store: &Store, key: &str) -> Option<Vec<CochangePair>> {
     let raw = store.meta_get(key).ok().flatten()?;
-    serde_json::from_str(&raw).ok()
+    decode_cached_history(&raw).map(|history| history.pairs)
+}
+
+/// Complete co-change history for the store's repo, served from the
+/// HEAD-keyed store cache when present. On a cache miss, computes fresh
+/// (with the per-commit caps and completeness metadata applied) and
+/// persists the result under `cochange:<HEAD>` — the second
+/// `scc index`/`scc atlas` run at the same HEAD skips the git pass entirely.
+/// HEAD is resolved once and used for both the cache key and the history
+/// scan, so a concurrent HEAD move cannot store one commit's history under
+/// another commit's key. Pruning old cache keys is best-effort and never
+/// hides computed results. Non-fatal like `cochange_pairs`: no git repo or
+/// git failure yields empty history.
+pub fn cached_cochange_history(store: &Store) -> Result<CochangeHistory, String> {
+    let head = head_commit(&store.root);
+    let key = format!(
+        "{COCHANGE_CACHE_PREFIX}{}",
+        head.as_deref().unwrap_or("nogit")
+    );
+    if let Some(raw) = store.meta_get(&key).ok().flatten() {
+        if let Some(history) = decode_cached_history(&raw) {
+            let _ = store.meta_prune_prefix(COCHANGE_CACHE_PREFIX, &key);
+            return Ok(history);
+        }
+    }
+    let history = match head {
+        Some(head) => cochange_history_at(
+            &store.root,
+            &head,
+            COCHANGE_MIN_COMMITS,
+            COCHANGE_MAX_COMMITS,
+        )?,
+        None => CochangeHistory::default(),
+    };
+    if let Ok(raw) = serde_json::to_string(&history) {
+        let _ = store.meta_set(&key, &raw);
+    }
+    let _ = store.meta_prune_prefix(COCHANGE_CACHE_PREFIX, &key);
+    Ok(history)
 }
 
 /// Co-change pairs for the store's repo, served from the HEAD-keyed store
@@ -141,14 +298,7 @@ pub fn cached_pairs(store: &Store, key: &str) -> Option<Vec<CochangePair>> {
 /// entirely. Non-fatal like `cochange_pairs`: no git repo or git failure
 /// yields empty pairs.
 pub fn cached_cochange_pairs(store: &Store) -> Result<Vec<CochangePair>, String> {
-    let key = format!("{COCHANGE_CACHE_PREFIX}{}", cache_key(&store.root));
-    if let Some(pairs) = cached_pairs(store, &key) {
-        return Ok(pairs);
-    }
-    let pairs = cochange_pairs(&store.root, COCHANGE_MIN_COMMITS)?;
-    let raw = serde_json::to_string(&pairs).map_err(|e| e.to_string())?;
-    store.meta_set(&key, &raw).map_err(|e| e.to_string())?;
-    Ok(pairs)
+    cached_cochange_history(store).map(|history| history.pairs)
 }
 
 /// Annotate each store component whose implementation paths contain BOTH
@@ -162,6 +312,23 @@ pub fn cached_cochange_pairs(store: &Store) -> Result<Vec<CochangePair>, String>
 /// on co-change is a future tuning step. Returns the number of components
 /// annotated.
 pub fn enrich_components(store: &Store, pairs: &[CochangePair]) -> Result<usize, String> {
+    enrich_components_with_metadata(store, pairs, None)
+}
+
+/// Enrich components and include the co-change history completeness signal
+/// in each annotated component's `cochange` attribute.
+pub fn enrich_components_with_history(
+    store: &Store,
+    history: &CochangeHistory,
+) -> Result<usize, String> {
+    enrich_components_with_metadata(store, &history.pairs, Some(history))
+}
+
+fn enrich_components_with_metadata(
+    store: &Store,
+    pairs: &[CochangePair],
+    history: Option<&CochangeHistory>,
+) -> Result<usize, String> {
     let mut comps = store.components().map_err(|e| e.to_string())?;
     let mut changed = 0usize;
     for comp in &mut comps {
@@ -191,8 +358,13 @@ pub fn enrich_components(store: &Store, pairs: &[CochangePair]) -> Result<usize,
             .take(5)
             .map(|p| json!(format!("{} <-> {} ×{}", p.a, p.b, p.commits)))
             .collect();
-        comp.attributes
-            .insert("cochange".to_string(), json!({"pairs": rendered, "top": top}));
+        let mut attr = json!({"pairs": rendered, "top": top});
+        if let Some(history) = history {
+            attr["truncated"] = json!(history.truncated);
+            attr["scanned_commits"] = json!(history.scanned_commits);
+            attr["max_commits"] = json!(history.max_commits);
+        }
+        comp.attributes.insert("cochange".to_string(), attr);
         changed += 1;
     }
     if changed > 0 {
@@ -222,11 +394,24 @@ fn record_commit(files: &HashSet<String>, counts: &mut BTreeMap<(String, String)
     }
 }
 
-/// A commit header line from `--pretty=format:%H`: 40 hex chars (SHA-1) or
-/// 64 (SHA-256).
-fn is_commit_hash(line: &str) -> bool {
-    let n = line.len();
-    (n == 40 || n == 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
+const COMMIT_MARKER: &[u8] = b"\x1eCOMMIT\x1e";
+
+/// If `token` starts with the explicit commit-record marker followed by a
+/// valid SHA-1/SHA-256 and end/newline, return the byte offset where the
+/// path section begins (after the marker and hash). Path tokens — including
+/// 40/64-hex filenames — never start with the marker, so they cannot be
+/// mistaken for commit headers.
+fn parse_commit_marker(token: &[u8]) -> Option<usize> {
+    let after_marker = token.strip_prefix(COMMIT_MARKER)?;
+    for len in [64usize, 40] {
+        if after_marker.len() >= len
+            && after_marker[..len].iter().all(|b| b.is_ascii_hexdigit())
+            && (after_marker.len() == len || after_marker[len] == b'\n')
+        {
+            return Some(COMMIT_MARKER.len() + len);
+        }
+    }
+    None
 }
 
 /// `.scc/` state files and lockfiles never participate in co-change pairing.
@@ -532,6 +717,7 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-persist-meta verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
     fn cached_cochange_pairs_persists_meta_key() {
         let tmp = tempfile::TempDir::new().unwrap();
         git_init(tmp.path());
@@ -553,8 +739,11 @@ mod tests {
         // meta key present after the run → second run at the same HEAD
         // takes the cache path and never re-runs git
         let raw = store.meta_get(&key).unwrap().expect("cochange cache key present");
-        let decoded: Vec<CochangePair> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(decoded, pairs);
+        let decoded: CochangeHistory = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.pairs, pairs);
+        assert!(!decoded.truncated);
+        assert_eq!(decoded.scanned_commits, 2);
+        assert_eq!(decoded.max_commits, COCHANGE_MAX_COMMITS);
         // second call is served from cache and is identical (deterministic)
         assert_eq!(cached_cochange_pairs(&store).unwrap(), pairs);
     }
@@ -607,5 +796,157 @@ mod tests {
         let pairs = cochange_pairs(tmp.path(), 1).unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].commits, 1);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-empty-newline verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
+    fn issue65_empty_commits_and_newline_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        git_init(tmp.path());
+        write(tmp.path(), "src/a.py", "a = 1\n");
+        write(tmp.path(), "weird\nname.py", "w = 1\n");
+        commit_all(tmp.path(), "c1");
+        write(tmp.path(), "src/a.py", "a = 2\n");
+        write(tmp.path(), "weird\nname.py", "w = 2\n");
+        commit_all(tmp.path(), "c2");
+        let out = Command::new("git")
+            .args(["commit", "-q", "--allow-empty", "-m", "empty"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "empty commit failed");
+
+        let pairs = cochange_pairs(tmp.path(), 2).unwrap();
+        assert_eq!(
+            pairs,
+            vec![CochangePair {
+                a: "src/a.py".into(),
+                b: "weird\nname.py".into(),
+                commits: 2,
+            }],
+            "empty commit SHA must not become a filename and newline paths must survive"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-cache-prune verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
+    fn issue65_cache_prunes_old_head_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        git_init(tmp.path());
+        write(tmp.path(), "src/a.py", "a = 1\n");
+        write(tmp.path(), "src/b.py", "b = 1\n");
+        commit_all(tmp.path(), "c1");
+        let store = Store::open(&tmp.path().join("scc.db"), tmp.path()).unwrap();
+
+        let _ = cached_cochange_pairs(&store).unwrap();
+        let key1 = format!("{COCHANGE_CACHE_PREFIX}{}", cache_key(tmp.path()));
+        assert!(store.meta_get(&key1).unwrap().is_some(), "first key cached");
+
+        write(tmp.path(), "src/a.py", "a = 2\n");
+        write(tmp.path(), "src/b.py", "b = 2\n");
+        commit_all(tmp.path(), "c2");
+        let _ = cached_cochange_pairs(&store).unwrap();
+        let key2 = format!("{COCHANGE_CACHE_PREFIX}{}", cache_key(tmp.path()));
+        assert_ne!(key1, key2);
+        assert!(
+            store.meta_get(&key1).unwrap().is_none(),
+            "old HEAD cache row must be pruned"
+        );
+        assert!(store.meta_get(&key2).unwrap().is_some(), "new key cached");
+
+        // Cached hits must also prune older HEAD rows.
+        store.meta_set(&key1, "[]").unwrap();
+        let _ = cached_cochange_pairs(&store).unwrap();
+        assert!(
+            store.meta_get(&key1).unwrap().is_none(),
+            "cached path must prune old HEAD rows"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-hash-files verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
+    fn issue65_hash_named_files_do_not_split_commits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        git_init(tmp.path());
+        let hash40 = "a".repeat(40);
+        let hash64 = "b".repeat(64);
+        write(tmp.path(), "src/a.py", "a = 1\n");
+        write(tmp.path(), &hash40, "h = 1\n");
+        write(tmp.path(), &hash64, "h = 2\n");
+        commit_all(tmp.path(), "c1");
+        write(tmp.path(), "src/a.py", "a = 2\n");
+        write(tmp.path(), &hash40, "h = 3\n");
+        write(tmp.path(), &hash64, "h = 4\n");
+        commit_all(tmp.path(), "c2");
+
+        let pairs = cochange_pairs(tmp.path(), 2).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                CochangePair { a: hash40.clone(), b: hash64.clone(), commits: 2 },
+                CochangePair { a: hash40.clone(), b: "src/a.py".into(), commits: 2 },
+                CochangePair { a: hash64.clone(), b: "src/a.py".into(), commits: 2 },
+            ],
+            "40/64-hex filenames must stay paths, not commit headers"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-enrich-signal verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
+    fn issue65_history_truncation_propagates_to_components() {
+        let (store, _t) = store_for();
+        let mut api = scc_core::Entity::new(
+            scc_core::entity_id(&store.repo_id, kinds::COMPONENT, "api"),
+            kinds::COMPONENT,
+            "api",
+        );
+        api.attr("implementation", json!({"paths": ["src/api"], "symbols": []}));
+        store.replace_components(&[api]).unwrap();
+        let history = CochangeHistory {
+            pairs: vec![CochangePair {
+                a: "src/api/a.py".into(),
+                b: "src/api/b.py".into(),
+                commits: 3,
+            }],
+            truncated: true,
+            scanned_commits: 5000,
+            max_commits: 5000,
+        };
+        assert_eq!(enrich_components_with_history(&store, &history).unwrap(), 1);
+        let comps = store.components().unwrap();
+        let cc = &comps[0].attributes["cochange"];
+        assert_eq!(cc["truncated"], true);
+        assert_eq!(cc["scanned_commits"], 5000);
+        assert_eq!(cc["max_commits"], 5000);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc-graph.cochange.issue65-truncation verifies=REQ-SCC-IR exercises=impl.scc-graph.cochange-history
+    fn issue65_truncation_signal_exposed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        git_init(tmp.path());
+        write(tmp.path(), "src/a.py", "a = 1\n");
+        write(tmp.path(), "src/b.py", "b = 1\n");
+        commit_all(tmp.path(), "c1");
+        write(tmp.path(), "src/a.py", "a = 2\n");
+        write(tmp.path(), "src/b.py", "b = 2\n");
+        commit_all(tmp.path(), "c2");
+        write(tmp.path(), "src/a.py", "a = 3\n");
+        write(tmp.path(), "src/b.py", "b = 3\n");
+        commit_all(tmp.path(), "c3");
+
+        let head = head_commit(tmp.path()).unwrap();
+        let capped = cochange_history_at(tmp.path(), &head, 1, 2).unwrap();
+        assert!(capped.truncated, "history older than max_commits must be marked truncated");
+        assert_eq!(capped.scanned_commits, 2);
+        assert_eq!(capped.max_commits, 2);
+        assert_eq!(capped.pairs.len(), 1);
+        assert_eq!(capped.pairs[0].commits, 2);
+
+        let full = cochange_history(tmp.path(), 1).unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.scanned_commits, 3);
+        assert_eq!(full.max_commits, COCHANGE_MAX_COMMITS);
+        assert_eq!(full.pairs[0].commits, 3);
     }
 }

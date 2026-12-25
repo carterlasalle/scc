@@ -207,8 +207,10 @@ fn is_test_path(path: &Path, language: Language) -> bool {
     let dirs = dir.split('/').collect::<Vec<_>>();
     match language {
         Language::Python => {
-            name.starts_with("test_")
+            let is_python_name = name.ends_with(".py") || name.ends_with(".pyi");
+            (name.starts_with("test_") && is_python_name)
                 || name.ends_with("_test.py")
+                || name.ends_with("_test.pyi")
                 || dirs.contains(&"tests")
                 || dirs.contains(&"test")
         }
@@ -217,8 +219,18 @@ fn is_test_path(path: &Path, language: Language) -> bool {
                 || name.ends_with(".spec.ts")
                 || name.ends_with(".test.tsx")
                 || name.ends_with(".spec.tsx")
+                || name.ends_with(".test.mts")
+                || name.ends_with(".spec.mts")
+                || name.ends_with(".test.cts")
+                || name.ends_with(".spec.cts")
                 || name.ends_with(".test.js")
                 || name.ends_with(".spec.js")
+                || name.ends_with(".test.jsx")
+                || name.ends_with(".spec.jsx")
+                || name.ends_with(".test.mjs")
+                || name.ends_with(".spec.mjs")
+                || name.ends_with(".test.cjs")
+                || name.ends_with(".spec.cjs")
                 || dirs.contains(&"__tests__")
         }
         Language::Java => {
@@ -453,6 +465,17 @@ pub fn scan_repo_with_stats(
             stats.unsupported += 1;
             continue;
         };
+        let metadata_size = match abs.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => {
+                stats.unreadable += 1;
+                continue;
+            }
+        };
+        if metadata_size > MAX_INDEXED_BYTES {
+            stats.oversized += 1;
+            continue; // skip oversized files before reading them into memory
+        }
         let bytes = match std::fs::read(abs) {
             Ok(b) => b,
             Err(_) => {
@@ -462,7 +485,7 @@ pub fn scan_repo_with_stats(
         };
         if bytes.len() as u64 > MAX_INDEXED_BYTES {
             stats.oversized += 1;
-            continue; // skip oversized files
+            continue; // file grew between stat and read; re-check after read
         }
         let size = bytes.len() as u64;
         let hash = hash_bytes(&bytes);
@@ -655,6 +678,7 @@ fn git_ignore_rules(root: &Path, paths: &[String]) -> std::collections::HashMap<
             .arg(root)
             .arg("check-ignore")
             .arg("-v")
+            .arg("--")
             .args(chunk)
             .stderr(std::process::Stdio::null())
             .output()
@@ -802,6 +826,22 @@ pub fn relative_of(root: &Path, abs: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn oversized_file_is_skipped_from_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let big = tmp.path().join("big.py");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_INDEXED_BYTES + 1).unwrap();
+        drop(file);
+        std::fs::write(tmp.path().join("small.py"), "def f():\n    pass\n").unwrap();
+        let (files, stats) =
+            scan_repo_with_stats(tmp.path(), &IndexConfig::default()).unwrap();
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.indexed, 1);
+        assert!(files.iter().all(|f| f.path != "big.py"), "{files:?}");
+    }
 
     #[test]
     // trace:v1 id=test.scc-scan-matcher-parity verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-scan.matching-ignore-pattern
@@ -1055,6 +1095,33 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.scan.security-option-like-paths work=WORK-SI-MMMJA4G6 verifies=REQ-SI-NX53P4B7 exercises=impl.crates-scc-indexer-src-scan.explain-scan
+    fn security_explain_scan_handles_option_like_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(root)
+            .status();
+        if init.map(|s| !s.success()).unwrap_or(true) {
+            eprintln!("git unavailable — skipping");
+            return;
+        }
+        std::fs::write(root.join(".gitignore"), "-ignored.py\n").unwrap();
+        std::fs::write(root.join("-ignored.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join("kept.py"), "x = 1\n").unwrap();
+        let exp = explain_scan(root, &IndexConfig::default()).unwrap();
+        assert!(exp.indexed.iter().any(|f| f.path == "kept.py"));
+        let skipped = exp
+            .skipped
+            .iter()
+            .find(|s| s.path == "-ignored.py")
+            .expect("option-like path must be skipped as gitignored");
+        assert_eq!(skipped.reason, "gitignored");
+    }
+
+    #[test]
     fn scan_respects_gitignore() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
@@ -1070,5 +1137,25 @@ mod tests {
         assert!(paths.contains(&"src/main.py"));
         assert!(!paths.contains(&"ignored.py"));
         assert!(!paths.iter().any(|p| p.contains("node_modules")));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.scan.issue65-test-extensions verifies=REQ-SI-NX53P4B7 exercises=impl.crates-scc-indexer-src-scan.scan-repo-with-stats
+    fn issue65_scan_classifies_new_test_extensions() {
+        for p in [
+            "src/app.test.mts",
+            "src/app.spec.cts",
+            "src/app.test.jsx",
+            "src/app.spec.mjs",
+            "src/app.test.cjs",
+            "src/test_service.pyi",
+            "src/service_test.pyi",
+        ] {
+            assert_eq!(
+                classify(Path::new(p)).unwrap().1,
+                FileKind::Test,
+                "{p} must classify as test"
+            );
+        }
     }
 }

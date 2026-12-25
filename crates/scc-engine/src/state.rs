@@ -3,7 +3,7 @@
 //! Value-returning operations; the CLI renders. Import bumps the evidence
 //! epoch and recompiles the derived layer (moved with the code).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 // trace:exempt reason=internal-detail
@@ -40,55 +40,83 @@ pub fn beads(root: &Path, limit: usize) -> crate::Result<Vec<String>> {
     Ok(scc_indexer::adapters::beads::active_beads(root, limit))
 }
 
-// trace:exempt reason=internal-detail
+// trace:v1 id=impl.scc-engine-state.import-contained work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn import_evidence(root: &Path, format: &str, file: &str) -> crate::Result<scc_indexer::adapters::ImportReport> {
-    let store = crate::workspace::open_store(root)?;
-    let report = match format {
-        "scip" => scc_indexer::adapters::import_scip(&store, std::path::Path::new(file)),
-        "ccg" => scc_indexer::adapters::import_ccg(&store, std::path::Path::new(file)),
-        "gitnexus" => scc_indexer::adapters::gitnexus::import_gitnexus(&store, std::path::Path::new(file))
-            .map(|r| scc_indexer::adapters::ImportReport {
-                symbols: r.symbols,
-                calls: r.edges,
-                imports: 0,
-                errors: r.errors,
-            }),
-        "beads" => scc_indexer::adapters::beads::import_beads(&store, std::path::Path::new(file))
-            .map(|r| scc_indexer::adapters::ImportReport {
-                symbols: r.tasks,
-                calls: r.dependencies,
-                imports: r.active,
-                errors: r.errors,
-            }),
-        "cbm" => scc_indexer::adapters::cbm::import_cbm(&store, std::path::Path::new(file))
-            .map(|r| scc_indexer::adapters::ImportReport {
-                symbols: r.symbols,
-                calls: r.relationships,
-                imports: 0,
-                errors: r.errors,
-            }),
-        "hindsight" => scc_indexer::adapters::hindsight::import_hindsight(&store, std::path::Path::new(file))
-            .map(|r| scc_indexer::adapters::ImportReport {
-                symbols: r.lessons,
-                calls: 0,
-                imports: 0,
-                errors: r.errors,
-            }),
-        "tracelayer" => scc_indexer::adapters::tracelayer::import_tracelayer(&store, std::path::Path::new(file))
-            .map(|r| scc_indexer::adapters::ImportReport {
-                symbols: r.requirements + r.implementations + r.tests + r.decisions,
-                calls: r.relationships,
-                imports: r.work_items,
-                errors: r.errors,
-            }),
-        other => {
-            return import_plugin_evidence(root, other, file);
-        }
+    if file.trim().is_empty() {
+        return Err(crate::EngineError::Other(
+            "import requires a file path inside the repository root".into(),
+        ));
     }
-    .map_err(crate::EngineError::Other)?;
-    store.bump_epoch(scc_store::ModelEpochKind::Evidence)?;
-    crate::index::recompile(&store)?;
-    Ok(report)
+    if !matches!(
+        format,
+        "scip" | "ccg" | "gitnexus" | "beads" | "cbm" | "hindsight" | "tracelayer"
+    ) {
+        return import_plugin_evidence(root, format, file);
+    }
+    let (mut handle, source) =
+        crate::workspace::open_contained_file(root, Path::new(file))?;
+    let mut bytes = Vec::new();
+    handle.read_to_end(&mut bytes)?;
+    let store = crate::workspace::open_store(root)?;
+    store.batch_write(|| -> crate::Result<scc_indexer::adapters::ImportReport> {
+        let report = if format == "cbm" {
+            scc_indexer::adapters::cbm::import_cbm_bytes(&store, &bytes)
+                .map(|r| scc_indexer::adapters::ImportReport {
+                    symbols: r.symbols,
+                    calls: r.relationships,
+                    imports: 0,
+                    errors: r.errors,
+                })
+                .map_err(crate::EngineError::Other)?
+        } else {
+            let text = std::str::from_utf8(&bytes).map_err(|e| {
+                crate::EngineError::Other(format!("{format}: input is not valid UTF-8: {e}"))
+            })?;
+            match format {
+                "scip" => scc_indexer::adapters::import_scip_text(&store, text, &source),
+                "ccg" => scc_indexer::adapters::import_ccg_text(&store, text, &source),
+                "gitnexus" => scc_indexer::adapters::gitnexus::import_gitnexus_text(
+                    &store, text, &source,
+                )
+                .map(|r| scc_indexer::adapters::ImportReport {
+                    symbols: r.symbols,
+                    calls: r.edges,
+                    imports: 0,
+                    errors: r.errors,
+                }),
+                "beads" => scc_indexer::adapters::beads::import_beads_text(&store, text)
+                    .map(|r| scc_indexer::adapters::ImportReport {
+                        symbols: r.tasks,
+                        calls: r.dependencies,
+                        imports: r.active,
+                        errors: r.errors,
+                    }),
+                "hindsight" => {
+                    scc_indexer::adapters::hindsight::import_hindsight_text(&store, text)
+                        .map(|r| scc_indexer::adapters::ImportReport {
+                            symbols: r.lessons,
+                            calls: 0,
+                            imports: 0,
+                            errors: r.errors,
+                        })
+                }
+                "tracelayer" => scc_indexer::adapters::tracelayer::import_tracelayer_text(
+                    &store, text, &source,
+                )
+                .map(|r| scc_indexer::adapters::ImportReport {
+                    symbols: r.requirements + r.implementations + r.tests + r.decisions,
+                    calls: r.relationships,
+                    imports: r.work_items,
+                    errors: r.errors,
+                }),
+                _ => unreachable!("built-in import format checked above"),
+            }
+            .map_err(crate::EngineError::Other)?
+        };
+        store.bump_epoch(scc_store::ModelEpochKind::Evidence)?;
+        crate::index::recompile(&store)?;
+        Ok(report)
+    })
 }
 
 // trace:exempt reason=internal-detail
@@ -110,7 +138,7 @@ pub fn ingest_runtime(root: &Path, body: &str) -> crate::Result<()> {
     // Runtime-evidence plugins (§31 RuntimeEvidenceProvider): fan out the
     // same raw body; contributed edges land in runtime_edges (OBSERVED
     // path) via the normal ingest. Failures degrade to builtin-only.
-    ingest_plugin_runtime_edges(root, &store, body);
+    ingest_plugin_runtime_edges(root, &store, body)?;
     Ok(())
 }
 
@@ -124,26 +152,36 @@ pub fn ingest_plugin_runtime_edges(
     root: &Path,
     store: &scc_store::Store,
     body: &str,
-) {
-    let config = match crate::workspace::load_config(root) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+) -> crate::Result<()> {
+    let config = crate::workspace::load_config(root)?;
     let ap = crate::plugins::active(root, &config);
-    for plug in &ap.plugins {
-        let is_provider = plug.manifest.extensions.iter().any(|e| e.extension_type == "runtime-evidence")
-            || plug.manifest.operations.iter().any(|o| o == "runtime.evidence");
-        if !is_provider {
-            continue;
-        }
+    let specs = crate::plugins::ordered_extension_specs(
+        &ap,
+        "runtime-evidence",
+        Some("runtime.evidence"),
+        true,
+    )?;
+    for spec in specs {
+        let plug = match ap.plugins.iter().find(|p| p.manifest.id == spec.plugin_id).cloned() {
+            Some(p) => p,
+            None => continue,
+        };
         let out = match scc_plugin_host::call(
-            plug,
+            &plug,
             "runtime.evidence",
             serde_json::json!({"body": body}),
             None,
         ) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                if spec.policy == "required" {
+                    return Err(crate::EngineError::Other(format!(
+                        "runtime evidence plugin {} failed: {e}",
+                        spec.plugin_id
+                    )));
+                }
+                continue;
+            }
         };
         let edges = out.get("edges").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         if edges.is_empty() {
@@ -153,6 +191,7 @@ pub fn ingest_plugin_runtime_edges(
         let text = payload.to_string();
         let _ = scc_indexer::runtime::ingest_simple_edges(store, &text);
     }
+    Ok(())
 }
 
 // trace:exempt reason=internal-detail
@@ -180,7 +219,12 @@ pub fn embeddings_build(root: &Path) -> crate::Result<serde_json::Value> {
     if store.snapshot_status()?.is_none() {
         return Err(crate::EngineError::Other("not indexed — run `scc index` first".into()));
     }
-    let n = scc_indexer::embed::embed_repository(&store, &cfg).map_err(crate::EngineError::Other)?;
+    let n = scc_indexer::embed::embed_repository_with_trust(
+        &store,
+        &cfg,
+        config.context.include_low_confidence_inference,
+    )
+    .map_err(crate::EngineError::Other)?;
     store.cache_clear()?;
     Ok(serde_json::json!({"stored": n, "model": cfg.model}))
 }
@@ -350,6 +394,16 @@ pub fn import_plugin_evidence(
     plugin_id: &str,
     file: &str,
 ) -> crate::Result<scc_indexer::adapters::ImportReport> {
+    let (mut handle, _source) =
+        crate::workspace::open_contained_file(root, Path::new(file))?;
+    let mut bytes = Vec::new();
+    handle.read_to_end(&mut bytes)?;
+    let mut tmp = tempfile::NamedTempFile::new()
+        .map_err(|e| crate::EngineError::Other(format!("plugin import temp file: {e}")))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| crate::EngineError::Other(format!("plugin import temp file: {e}")))?;
+    let plugin_file = tmp.path().to_string_lossy().to_string();
+
     let config = crate::workspace::load_config(root)?;
     let ap = crate::plugins::active(root, &config);
     let plug = ap
@@ -369,18 +423,19 @@ pub fn import_plugin_evidence(
     let out = scc_plugin_host::call(
         &plug,
         "evidence.import",
-        serde_json::json!({"file": file}),
+        serde_json::json!({"file": plugin_file}),
         None,
     )
     .map_err(|e| crate::EngineError::Other(format!("plugin {plugin_id} evidence.import: {e}")))?;
     let batch = out.get("batch").cloned().unwrap_or(serde_json::json!({}));
     let store = crate::workspace::open_store(root)?;
     let committed =
-        crate::plugins::commit_contribution(&store, plugin_id, &batch)?;
-    store
-        .bump_epoch(scc_store::ModelEpochKind::Evidence)
-        ?;
-    crate::index::recompile(&store)?;
+        store.batch_write(|| -> crate::Result<serde_json::Value> {
+            let committed =
+                crate::plugins::commit_contribution(&store, plugin_id, &batch)?;
+            crate::index::recompile(&store)?;
+            Ok(committed)
+        })?;
     Ok(scc_indexer::adapters::ImportReport {
         symbols: committed.get("entities").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         calls: committed.get("relationships").and_then(|v| v.as_u64()).unwrap_or(0) as usize,

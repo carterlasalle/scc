@@ -1,18 +1,19 @@
 # trace:exempt reason=vendored-copy (byte-identical copy of plugins/ for crates.io packaging; canonical marker lives at the plugins/ original)
 name: scc
 # trace:exempt reason=vendored-copy (byte-identical copy of plugins/ for crates.io packaging; canonical marker lives at the plugins/ original)
-version: 0.2.11
+version: 0.2.12
 description: >-
   System Context Compiler — evidence-backed system context for coding tasks.
-  Provides system_overview, task_context, component_context, flow_context,
-  impact_context, and verify_context tools backed by the local `scc` CLI.
+  Provides ten semantic context tools backed by the local `scc` CLI.
 provides_tools:
   - system_overview
+  - system_atlas
   - task_context
   - component_context
   - flow_context
   - impact_context
   - verify_context
-provides_hooks:
-  - post_tool_call
+  - system_context
+  - surface_map
+  - structural_source
 author: SCC

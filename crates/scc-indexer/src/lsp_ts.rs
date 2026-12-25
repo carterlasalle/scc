@@ -27,7 +27,7 @@
 //!   callee text inside the source line.
 #![allow(clippy::too_many_arguments)]
 
-use crate::lsp::{uri_to_path, LspResult, REQUEST_TIMEOUT};
+use crate::lsp::{uri_to_path, workspace_relative, LspResult, REQUEST_TIMEOUT};
 use crate::write::{evidence_id, rel_id};
 use scc_core::{resolution::confidence, Evidence, EvidenceType, Provenance, Relationship};
 use scc_store::Store;
@@ -67,7 +67,7 @@ enum QueryOutcome {
 }
 
 /// JSON-RPC/LSP client driving one typescript-language-server process.
-// trace:v1 id=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+// trace:v1 id=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
 pub struct TsLspResolver {
     child: Option<Child>,
     writer: Box<dyn Write + Send>,
@@ -77,6 +77,8 @@ pub struct TsLspResolver {
     /// Absolute workspace root (cwd of the server, `file://` prefix base).
     workspace: PathBuf,
     ts_version: String,
+    /// Absolute `tsserver.js` to pass as `initializationOptions.tsserver.path`.
+    tsserver_path: Option<PathBuf>,
     opened: HashSet<String>,
     stderr_join: Option<JoinHandle<()>>,
     /// Cold-start budget: retries left while the configured TS project may
@@ -99,15 +101,201 @@ impl Drop for TsLspResolver {
 // server lifecycle
 // ---------------------------------------------------------------------------
 
+/// Directory components the server searches (relative to the workspace root,
+/// walking up through parents) for a workspace TypeScript. Mirrors
+/// `MODULE_FOLDERS` in `typescript-language-server` (`lib/cli.mjs`).
+const WORKSPACE_TS_LIB_FOLDERS: &[&str] = &[
+    "node_modules/typescript/lib",
+    ".vscode/pnpify/typescript/lib",
+    ".yarn/sdks/typescript/lib",
+    ".pnpm/sdks/typescript/lib",
+];
+
 /// Version of the installed `typescript-language-server` (`X.Y.Z`), or `None`
 /// when the binary is absent.
 pub fn tsserver_version() -> Option<String> {
-    if let Ok(out) = Command::new("typescript-language-server").arg("--version").output() {
+    if let Ok(out) = Command::new("typescript-language-server")
+        .arg("--version")
+        .output()
+    {
         if out.status.success() {
             return parse_version(&String::from_utf8_lossy(&out.stdout));
         }
     }
     None
+}
+
+/// Read the `version` field of the `package.json` one directory above a
+/// `typescript/lib` folder, or `None` when unreadable. Used for status text.
+fn workspace_typescript_version(lib_dir: &Path) -> Option<String> {
+    let pkg = lib_dir.parent()?.join("package.json");
+    let text = std::fs::read_to_string(pkg).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// Locate a usable TypeScript `tsserver.js` for `workspace_root`, mirroring
+/// the server's own lookup order (`LspServer::findTypescriptVersion`):
+///
+/// 1. `SCC_TSSERVER_PATH` (a `tsserver.js` file, or a dir resolved to
+///    `<dir>/tsserver.js` / `<dir>/lib/tsserver.js`),
+/// 2. a workspace TypeScript (each `WORKSPACE_TS_LIB_FOLDERS` candidate,
+///    walking up through parents, whose `tsserver.js` exists),
+/// 3. a TypeScript next to the server binary (the server's
+///    `bundledVersion()`: `require("typescript")` relative to `cli.mjs`).
+///
+/// Returns the absolute `tsserver.js` path plus a source label
+/// (`"SCC_TSSERVER_PATH"`, `"workspace"`, or `"bundled"`). `None` means the
+/// server would fail `initialize` with "Could not find a valid TypeScript
+/// installation".
+pub fn find_typescript_server(workspace_root: &Path) -> Option<(PathBuf, &'static str)> {
+    if let Some(p) = typescript_server_from_env() {
+        return Some((p, "SCC_TSSERVER_PATH"));
+    }
+    if let Some(p) = workspace_typescript_server(workspace_root) {
+        return Some((p, "workspace"));
+    }
+    if let Some(p) = bundled_typescript_server() {
+        return Some((p, "bundled"));
+    }
+    None
+}
+
+/// The `SCC_TSSERVER_PATH` override: a `tsserver.js` file directly, or a
+/// directory resolved to `<dir>/tsserver.js` / `<dir>/lib/tsserver.js`.
+fn typescript_server_from_env() -> Option<PathBuf> {
+    let raw = std::env::var_os("SCC_TSSERVER_PATH")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    [
+        p.clone(),
+        p.join("tsserver.js"),
+        p.join("lib").join("tsserver.js"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+/// The server's workspace lookup: for each ancestor dir (innermost first),
+/// the first `WORKSPACE_TS_LIB_FOLDERS` candidate whose `tsserver.js` exists
+/// wins. A `lib/` without `tsserver.js` (e.g. TypeScript 7) does not poison
+/// siblings; only a `lib/` that itself holds `tsserver.js` is selected.
+fn workspace_typescript_server(workspace_root: &Path) -> Option<PathBuf> {
+    let mut dir: Option<&Path> = Some(workspace_root);
+    while let Some(d) = dir {
+        for folder in WORKSPACE_TS_LIB_FOLDERS {
+            let tsserver = d.join(folder).join("tsserver.js");
+            if tsserver.is_file() {
+                return Some(tsserver);
+            }
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The server's `bundledVersion()`: nearest `node_modules/typescript` walking
+/// up from the real `cli.mjs` behind the `typescript-language-server`
+/// binary, then `<pkg>/lib/tsserver.js`.
+fn bundled_typescript_server() -> Option<PathBuf> {
+    let cli = bundled_server_cli()?;
+    let dir = cli.parent()?;
+    let mut cur: Option<&Path> = Some(dir);
+    while let Some(d) = cur {
+        let tsserver = d
+            .join("node_modules")
+            .join("typescript")
+            .join("lib")
+            .join("tsserver.js");
+        if tsserver.is_file() {
+            return Some(tsserver);
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Locate the real `cli.mjs` behind the `typescript-language-server` binary
+/// on PATH (resolving symlinks, e.g. `.../.bin/typescript-language-server`
+/// -> `../typescript-language-server/lib/cli.mjs`).
+fn bundled_server_cli() -> Option<PathBuf> {
+    let bin = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join("typescript-language-server"))
+        .find(|p| p.is_file())?;
+    let resolved = std::fs::canonicalize(&bin).unwrap_or(bin);
+    if resolved
+        .extension()
+        .is_some_and(|e| e == "mjs" || e == "js")
+    {
+        return Some(resolved);
+    }
+    let dir = resolved.parent()?;
+    [
+        dir.join("..")
+            .join("typescript-language-server")
+            .join("lib")
+            .join("cli.mjs"),
+        dir.join("cli.mjs"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+/// Human-readable TypeScript status for one workspace: the version the
+/// server would use (with its source), or why none is usable. Used by
+/// `scc doctor` so the `lsp-tsserver` row reports what `--resolve` needs,
+/// not only whether the binary exists.
+pub fn typescript_status(workspace_root: &Path) -> String {
+    match find_typescript_server(workspace_root) {
+        Some((path, source)) => {
+            let version = path
+                .parent()
+                .and_then(workspace_typescript_version)
+                .map(|v| format!("TypeScript {v}"))
+                .unwrap_or_else(|| "TypeScript".to_string());
+            format!("{version} ({source}) at \"{}\"", path.display())
+        }
+        None => match unusable_workspace_typescript(workspace_root) {
+            Some(desc) => format!(
+                "{desc} provides no tsserver.js; install a TypeScript with tsserver.js \
+                 (npm i -D typescript@5) or set SCC_TSSERVER_PATH"
+            ),
+            None => "no TypeScript found (workspace, SCC_TSSERVER_PATH, or server-bundled) — \
+                     install with: npm install -g typescript-language-server typescript"
+                .to_string(),
+        },
+    }
+}
+
+/// Describe workspace TypeScript installs that exist but provide no
+/// `tsserver.js` (e.g. TypeScript 7). The server's
+/// `describeUnusableWorkspaceVersions` equivalent.
+fn unusable_workspace_typescript(workspace_root: &Path) -> Option<String> {
+    let mut descs: Vec<String> = Vec::new();
+    let mut dir: Option<&Path> = Some(workspace_root);
+    while let Some(d) = dir {
+        for folder in WORKSPACE_TS_LIB_FOLDERS {
+            let lib = d.join(folder);
+            if lib.is_dir() && !lib.join("tsserver.js").is_file() {
+                match workspace_typescript_version(&lib) {
+                    Some(v) => descs.push(format!("TypeScript {v} at \"{}\"", lib.display())),
+                    None => descs.push(format!("TypeScript at \"{}\"", lib.display())),
+                }
+            }
+        }
+        dir = d.parent();
+    }
+    if descs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The TypeScript of the workspace ({})",
+        descs.join(", ")
+    ))
 }
 
 fn parse_version(text: &str) -> Option<String> {
@@ -128,8 +316,20 @@ pub fn start_tsserver(workspace_root: &Path) -> Result<TsLspResolver, String> {
         "tsserver not found — install with: npm install -g typescript-language-server typescript"
             .to_string()
     })?;
-    let workspace = std::fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let workspace =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let (tsserver_path, _source) = find_typescript_server(&workspace).ok_or_else(|| {
+        match unusable_workspace_typescript(&workspace) {
+            Some(desc) => format!(
+                "{desc} provides no tsserver.js; no other valid TypeScript installation was found \
+                 — install a TypeScript with tsserver.js (npm i -D typescript@5) or set \
+                 SCC_TSSERVER_PATH to a tsserver.js"
+            ),
+            None => "Could not find a valid TypeScript installation — install with: npm install -g \
+                     typescript-language-server typescript, or set SCC_TSSERVER_PATH to a tsserver.js"
+                .to_string(),
+        }
+    })?;
 
     let mut cmd = Command::new("typescript-language-server");
     cmd.arg("--stdio")
@@ -156,21 +356,100 @@ pub fn start_tsserver(workspace_root: &Path) -> Result<TsLspResolver, String> {
         Box::new(stdout),
         Box::new(stdin),
         Some(child),
+        Some(tsserver_path),
     )?;
     resolver.stderr_join = Some(stderr_join);
     Ok(resolver)
+}
+
+/// LSP language id for a TypeScript/JavaScript source path.
+fn language_id(file: &str) -> &'static str {
+    if file.ends_with(".tsx") {
+        "typescriptreact"
+    } else if file.ends_with(".jsx") {
+        "javascriptreact"
+    } else if file.ends_with(".js") || file.ends_with(".mjs") || file.ends_with(".cjs") {
+        "javascript"
+    } else {
+        "typescript"
+    }
+}
+
+/// Whether a single TS source line contains an import/export binding site
+/// rather than a declaration or an unrelated use of the word. Import/export
+/// declarations may follow another statement on the same line, and CommonJS
+/// `export = value` is a binding site too.
+fn is_binding_line(line: &str) -> bool {
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for keyword in ["import", "export"] {
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find(keyword) {
+            let start = search_from + rel;
+            let end = start + keyword.len();
+            search_from = end;
+            let next = line[end..].chars().next();
+            if next.is_some_and(is_ident_char) {
+                continue;
+            }
+            // The keyword must begin a statement: line start or after a
+            // statement separator (not inside a comment/string/member).
+            let prev_non_ws = line[..start].chars().rev().find(|c| !c.is_whitespace());
+            if !matches!(prev_non_ws, None | Some(';') | Some('}') | Some('{')) {
+                continue;
+            }
+            let after = line[end..].trim_start();
+            if keyword == "import" {
+                if after.is_empty() {
+                    return true;
+                }
+                if after.starts_with('(') || after.starts_with('.') || after.starts_with('=') {
+                    continue;
+                }
+                let first = after.chars().next().unwrap();
+                if matches!(first, '{' | '*' | '\'' | '"') || is_ident_char(first) {
+                    return true;
+                }
+                continue;
+            }
+            // export
+            if after.is_empty()
+                || after.starts_with('=')
+                || after.starts_with('{')
+                || after.starts_with('*')
+            {
+                return true;
+            }
+            if let Some(rest) = after.strip_prefix("default") {
+                if !rest.chars().next().is_some_and(is_ident_char) {
+                    return true;
+                }
+            }
+            if let Some(rest) = after.strip_prefix("type") {
+                if rest.chars().next().is_some_and(|c| c.is_whitespace() || c == '{') {
+                    let rest = rest.trim_start();
+                    if rest.starts_with('{') || rest.starts_with('*') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 // trace:exempt reason=internal-detail
 impl TsLspResolver {
     /// Build a resolver over arbitrary reader/writer transports and run the
     /// initialize handshake. `child` is optional (killed on drop).
+    /// `tsserver_path` becomes `initializationOptions.tsserver.path`; `None`
+    /// (unit tests over a mock server) sends no `initializationOptions`.
     fn with_io(
         workspace: &Path,
         version: String,
         reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
         child: Option<Child>,
+        tsserver_path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -203,6 +482,7 @@ impl TsLspResolver {
             next_id: 1,
             workspace: workspace.to_path_buf(),
             ts_version: version,
+            tsserver_path,
             opened: HashSet::new(),
             stderr_join: None,
             cold_retries: 5,
@@ -284,16 +564,17 @@ impl TsLspResolver {
 
     fn initialize(&mut self) -> Result<(), String> {
         let root_uri = format!("file://{}", self.workspace.display());
-        let resp = self.request(
-            "initialize",
-            json!({
-                "processId": null,
-                "rootUri": root_uri,
-                "rootPath": self.workspace.to_string_lossy(),
-                "workspaceFolders": [{"uri": root_uri, "name": "scc"}],
-                "capabilities": {"workspace": {"workspaceFolders": true}},
-            }),
-        )?;
+        let mut params = json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "rootPath": self.workspace.to_string_lossy(),
+            "workspaceFolders": [{"uri": root_uri, "name": "scc"}],
+            "capabilities": {"workspace": {"workspaceFolders": true}},
+        });
+        if let Some(path) = self.tsserver_path.as_ref() {
+            params["initializationOptions"] = json!({"tsserver": {"path": path.to_string_lossy()}});
+        }
+        let resp = self.request("initialize", params)?;
         if let Some(err) = resp.get("error") {
             return Err(format!("LSP initialize error: {err}"));
         }
@@ -316,7 +597,7 @@ impl TsLspResolver {
                 json!({
                     "textDocument": {
                         "uri": self.file_uri(file),
-                        "languageId": "typescript",
+                        "languageId": language_id(file),
                         "version": 1,
                         "text": content,
                     }
@@ -489,7 +770,8 @@ impl TsLspResolver {
                 if !self.is_binding_site(&target) {
                     break;
                 }
-                match self.query_def(file, target.line, target.char)? {
+                let target_uri = target.uri.clone();
+                match self.query_def_uri(&target_uri, target.line, target.char)? {
                     QueryOutcome::Target(t)
                         if t.uri != target.uri || t.line != target.line =>
                     {
@@ -513,17 +795,27 @@ impl TsLspResolver {
 
     /// Send one definition request and classify the response.
     fn query_def(&mut self, file: &str, qline: u32, qchar: usize) -> Result<QueryOutcome, String> {
+        let uri = self.file_uri(file);
+        self.query_def_uri(&uri, qline, qchar)
+    }
+
+    fn query_def_uri(
+        &mut self,
+        uri: &str,
+        qline: u32,
+        qchar: usize,
+    ) -> Result<QueryOutcome, String> {
         let resp = self.request(
             "textDocument/definition",
             json!({
-                "textDocument": {"uri": self.file_uri(file)},
+                "textDocument": {"uri": uri},
                 "position": {"line": qline, "character": qchar},
             }),
         )?;
         if resp.get("error").is_some() {
             return Ok(QueryOutcome::Error);
         }
-        Ok(parse_definition_target(&resp["result"], qline, &self.file_uri(file))
+        Ok(parse_definition_target(&resp["result"], qline, uri)
             .map(QueryOutcome::Target)
             .unwrap_or(QueryOutcome::Empty))
     }
@@ -536,17 +828,11 @@ impl TsLspResolver {
         };
         let text = std::fs::read_to_string(&abs).unwrap_or_default();
         let line = text.lines().nth(target.line as usize).unwrap_or_default();
-        line.contains("import") || line.contains("export")
+        is_binding_line(line)
     }
 
     fn repo_relative(&self, uri: &str) -> Option<String> {
-        let abs = uri_to_path(uri)?;
-        let ws = self.workspace.to_string_lossy();
-        let rel = abs.strip_prefix(ws.as_ref())?.trim_start_matches('/');
-        if rel.is_empty() {
-            return None;
-        }
-        Some(rel.to_string())
+        workspace_relative(&self.workspace, uri)
     }
 
     /// Upgrade all EXTRACTED `calls` edges whose source path is `file`.
@@ -733,12 +1019,13 @@ struct Target {
 
 /// Find the smallest symbol in `file` whose [start_line, end_line] contains
 /// `line` (LSP 0-based → store 1-based).
+// trace:exempt reason=internal-detail
 fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String> {
-    let want = line + 1;
+    let want = line.saturating_add(1);
     let syms = store.symbols_in_file(file).ok()?;
     syms.iter()
         .filter(|(_, _, _, _, start, end, _, _)| *start <= want && want <= *end)
-        .min_by_key(|(_, _, _, _, start, end, _, _)| end - start)
+        .min_by_key(|(_, _, _, _, start, end, _, _)| (*end).saturating_sub(*start))
         .map(|(_, name, _, _, _, _, _, _)| name.clone())
 }
 
@@ -770,6 +1057,115 @@ mod tests {
     fn callee_char_ignores_trailing_comment() {
         let src = "function f(a: any) {\n    return a.m(); // m documented in m.md\n}\n";
         assert_eq!(TsLspResolver::callee_char(src, 2, "a.m", 0), 13);
+    }
+
+    // ---------------------------------------------------------------
+    // TypeScript discovery tests (no tsserver required)
+    // ---------------------------------------------------------------
+
+    /// Guard for tests that mutate process-global env: holds an exclusive
+    /// lock AND scrubs `SCC_TSSERVER_PATH`/`PATH` influence, restoring both
+    /// afterwards. Discovery reads ambient state (env override, server
+    /// binary on PATH), so without this a neighbouring test or the
+    /// developer's PATH can flip the outcome.
+    struct EnvGuard {
+        prev_ts: Option<std::ffi::OsString>,
+        prev_path: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        // trace:exempt reason=unit-test
+        fn hold() -> (std::sync::MutexGuard<'static, ()>, Self) {
+            // Shared process-env lock across the indexer crate's test modules.
+            let guard = crate::test_support::env_lock();
+            let prev_ts = std::env::var_os("SCC_TSSERVER_PATH");
+            let prev_path = std::env::var_os("PATH");
+            std::env::remove_var("SCC_TSSERVER_PATH");
+            // Empty PATH: no server binary resolves, so the bundled-TS leg
+            // cannot fire either.
+            std::env::set_var("PATH", "/nonexistent-scc-test");
+            (guard, Self { prev_ts, prev_path })
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.prev_ts.take() {
+                Some(v) => std::env::set_var("SCC_TSSERVER_PATH", v),
+                None => std::env::remove_var("SCC_TSSERVER_PATH"),
+            }
+            match self.prev_path.take() {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn find_containing_symbol_handles_max_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seed_store(dir.path());
+        assert!(find_containing_symbol(&store, "src/main.ts", u32::MAX).is_none());
+    }
+
+    #[test]
+    fn finds_workspace_typescript_server() {
+        let (_lock, _env) = EnvGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lib = root.join("node_modules").join("typescript").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("tsserver.js"), "// stub\n").unwrap();
+        std::fs::write(
+            lib.parent().unwrap().join("package.json"),
+            r#"{"name":"typescript","version":"5.9.3"}"#,
+        )
+        .unwrap();
+        let found = find_typescript_server(root).expect("workspace TS must be found");
+        assert_eq!(found.0, lib.join("tsserver.js"));
+        assert_eq!(found.1, "workspace");
+        assert!(typescript_status(root).contains("TypeScript 5.9.3 (workspace)"));
+    }
+
+    #[test]
+    fn skips_ts7_lib_without_tsserver_js() {
+        let (_lock, _env) = EnvGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // TS 7 layout: package.json says 7.x but there is no tsserver.js.
+        let lib = root.join("node_modules").join("typescript").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.parent().unwrap().join("package.json"),
+            r#"{"name":"typescript","version":"7.0.2"}"#,
+        )
+        .unwrap();
+        assert!(find_typescript_server(root).is_none());
+        let status = typescript_status(root);
+        assert!(status.contains("TypeScript 7.0.2"), "status names the version: {status}");
+        assert!(status.contains("provides no tsserver.js"), "status names the cause: {status}");
+    }
+
+    #[test]
+    fn env_override_wins() {
+        let (_lock, _env) = EnvGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A bare directory holding tsserver.js is accepted as SCC_TSSERVER_PATH.
+        let custom = root.join("custom-ts").join("lib");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("tsserver.js"), "// stub\n").unwrap();
+        std::fs::write(
+            custom.parent().unwrap().join("package.json"),
+            r#"{"name":"typescript","version":"5.9.3"}"#,
+        )
+        .unwrap();
+        std::env::set_var("SCC_TSSERVER_PATH", custom.parent().unwrap());
+        let found = find_typescript_server(root).expect("env override must win");
+        let status = typescript_status(root);
+        assert_eq!(found.1, "SCC_TSSERVER_PATH");
+        assert!(status.contains("SCC_TSSERVER_PATH"));
     }
 
     // ---------------------------------------------------------------
@@ -848,6 +1244,7 @@ mod tests {
             Box::new(client_reader),
             Box::new(client_writer),
             None,
+            None,
         )
         .unwrap();
 
@@ -901,10 +1298,10 @@ mod tests {
         store
             .insert_symbol("src/main.ts", "main", "function", None, 3, 5, true, None)
             .unwrap();
-        let ext = entity_id(&repo, kinds::EXTERNAL_API, "-app/util");
+        let ext = entity_id(&repo, kinds::EXTERNAL_API, "@app/util");
         store
             .insert_entity(
-                &scc_core::Entity::new(ext.clone(), kinds::EXTERNAL_API, "-app/util"),
+                &scc_core::Entity::new(ext.clone(), kinds::EXTERNAL_API, "@app/util"),
                 &["src/main.ts".to_string()],
             )
             .unwrap();
@@ -1032,5 +1429,165 @@ mod tests {
         assert_eq!(ev.extractor.as_deref(), Some(LSP_EXTRACTOR));
         assert_eq!(ev.symbol.as_deref(), Some("helper"));
         assert_eq!(ev.start_line, Some(4));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-binding-site verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_binding_site_matches_only_import_export_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/a.ts"),
+            concat!(
+                "// export helper\n",
+                "const exported = 1;\n",
+                "export { helper } from \"./impl\";\n",
+                "exportData();\n",
+                "const x = 0; export { helper } from \"./impl\";\n",
+                "export = helper;\n",
+                "const y = 0; import(\"./x\");\n",
+            ),
+        )
+        .unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let resolver = TsLspResolver {
+            child: None,
+            writer: Box::new(std::io::sink()),
+            rx,
+            pending: HashMap::new(),
+            next_id: 1,
+            workspace: root.to_path_buf(),
+            ts_version: "test".to_string(),
+            tsserver_path: None,
+            opened: HashSet::new(),
+            stderr_join: None,
+            cold_retries: 0,
+        };
+        let uri = format!("file://{}/src/a.ts", root.display());
+        let target = |line: u32| Target {
+            uri: uri.clone(),
+            line,
+            char: 0,
+        };
+        assert!(!resolver.is_binding_site(&target(0)), "comment is not a binding site");
+        assert!(!resolver.is_binding_site(&target(1)), "identifier containing export is not a binding site");
+        assert!(resolver.is_binding_site(&target(2)), "re-export statement is a binding site");
+        assert!(!resolver.is_binding_site(&target(3)), "call containing export is not a binding site");
+        assert!(
+            resolver.is_binding_site(&target(4)),
+            "same-line re-export is a binding site"
+        );
+        assert!(
+            resolver.is_binding_site(&target(5)),
+            "CommonJS export assignment is a binding site"
+        );
+        assert!(
+            !resolver.is_binding_site(&target(6)),
+            "dynamic import call is not a binding site"
+        );
+        assert!(!is_binding_line("const x = 0; exportData();"));
+        assert!(!is_binding_line("foo(\"export helper\");"));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-language-id verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_language_id_matches_extension() {
+        assert_eq!(language_id("src/a.ts"), "typescript");
+        assert_eq!(language_id("src/a.mts"), "typescript");
+        assert_eq!(language_id("src/a.tsx"), "typescriptreact");
+        assert_eq!(language_id("src/a.js"), "javascript");
+        assert_eq!(language_id("src/a.mjs"), "javascript");
+        assert_eq!(language_id("src/a.jsx"), "javascriptreact");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    // trace:v1 id=test.scc.lsp-ts.issue65-barrel-hop verifies=REQ-SI-503JSBGP exercises=impl.crates-scc-indexer-src-lsp-ts.ts-lsp-resolver
+    fn issue65_barrel_hop_queries_target_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/main.ts"),
+            "import { helper } from \"./barrel\";\nfunction main() { helper(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/barrel.ts"), "export = helper;\n").unwrap();
+        std::fs::write(
+            root.join("src/impl.ts"),
+            "export function helper() {}\n",
+        )
+        .unwrap();
+        let store = seed_store(root);
+        let repo = store.repository().id;
+        let root_owned = root.to_path_buf();
+
+        let (client_reader, server_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server_reader, client_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_reader);
+            let mut writer = server_writer;
+            while let Ok(msg) = crate::lsp::read_frame(&mut reader) {
+                let method = msg.get("method").and_then(Value::as_str);
+                let id = msg.get("id");
+                if method == Some("initialize") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"capabilities": {"definitionProvider": true}},
+                    });
+                    let _ = writer.write_all(&crate::lsp::encode_frame(&resp));
+                } else if method == Some("textDocument/definition") {
+                    let uri = msg["params"]["textDocument"]["uri"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let target = if uri.ends_with("/src/barrel.ts") {
+                        format!("file://{}/lib/util/impl.ts", root_owned.display())
+                    } else {
+                        format!("file://{}/src/barrel.ts", root_owned.display())
+                    };
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "targetUri": target,
+                            "targetRange": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 1, "character": 0},
+                            },
+                            "targetSelectionRange": {
+                                "start": {"line": 0, "character": 16},
+                                "end": {"line": 0, "character": 22},
+                            },
+                        }]
+                    });
+                    let _ = writer.write_all(&crate::lsp::encode_frame(&resp));
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        let mut resolver = TsLspResolver::with_io(
+            root,
+            "9.9.9".to_string(),
+            Box::new(client_reader),
+            Box::new(client_writer),
+            None,
+            None,
+        )
+        .unwrap();
+        let result = resolver
+            .resolve_call_definitions(&store, "src/main.ts")
+            .unwrap();
+        assert_eq!(result.upgraded, 1, "barrel hop must query barrel.ts URI: {result:?}");
+        let target = scc_core::symbol_id(&repo, "lib/util/impl.ts", "helper");
+        let rels = store.all_relationships().unwrap();
+        assert!(
+            rels.iter().any(|r| r.predicate == scc_core::predicates::CALLS
+                && r.object == target
+                && r.provenance == Provenance::Resolved),
+            "expected RESOLVED edge to impl helper"
+        );
     }
 }

@@ -45,6 +45,7 @@ impl LanguageExtractor for GoExtractor {
         };
         let mut ctx = Ctx {
             module_name: facts::module_stem(&file.path),
+            path: file.path.clone(),
             ..Default::default()
         };
         // prepass: `var cmd = ...cobra.Command{Use: "x"}` bindings, used to
@@ -151,14 +152,27 @@ fn args_string_literals(args: Node, src: &[u8]) -> Vec<String> {
     out
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        let end = i + n.len();
+        if !hay.is_char_boundary(i) || !hay.is_char_boundary(end) {
+            continue;
+        }
+        if i > 0 && hay[..i].chars().next_back().is_some_and(&ident) {
+            continue;
+        }
+        if end < hay.len() && hay[end..].chars().next().is_some_and(&ident) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -467,6 +481,10 @@ struct Ctx {
     module_name: String,
     /// Per-caller call-site counter (source order) — CFG lexical evidence.
     call_seq: BTreeMap<Option<String>, u32>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
+    /// Store binding keys keyed by StoreRef fingerprint.
+    store_keys: std::collections::BTreeMap<String, String>,
     /// Struct-field and method-receiver type binds. Extract-time only.
     type_binds: Vec<TypeBind>,
     /// Function-alias binds (`f := helper`). Extract-time only.
@@ -574,6 +592,7 @@ impl Ctx {
             imports: self.imports,
             calls: self.calls,
             store_refs: self.store_refs,
+            store_keys: self.store_keys,
             entrypoints: self.entrypoints,
             cli_flags,
             facts,
@@ -1281,6 +1300,15 @@ impl GoExtractor {
             return;
         };
         let store = segs[start].clone();
+        let field_key = if start == 1 {
+            let owner = ctx
+                .caller()
+                .and_then(|c| c.split_once('.').map(|(t, _)| t.to_string()))
+                .unwrap_or_else(|| segs[0].clone());
+            format!("go:{}:field:{}:{}", ctx.path, owner, store)
+        } else {
+            String::new()
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(op) = classify_op(&op_name) else {
             return;
@@ -1297,28 +1325,35 @@ impl GoExtractor {
             }
         }
         // SQL sniffing for Exec/Query-family ops overrides op + target
+        let caller = ctx.caller();
         if matches!(op_name.as_str(), "Exec" | "Query" | "QueryRow") {
             if let Some(sql) = first_string_arg(node, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef {
-                    caller: ctx.caller(),
+                crate::model::push_store_ref(
+                    &mut ctx.store_refs,
+                    &mut ctx.store_keys,
+                    StoreRef { caller: caller.clone(),
                     technology: technology_for(&store),
                     store,
                     op: sniff_op,
                     target: sniff_target,
-                    line: node.start_position().row as u32 + 1,
-                });
+                    line: node.start_position().row as u32 + 1, },
+                    field_key,
+                );
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
+        crate::model::push_store_ref(
+            &mut ctx.store_refs,
+            &mut ctx.store_keys,
+            StoreRef { caller,
             technology: technology_for(&store),
             store,
             op,
             target,
-            line: node.start_position().row as u32 + 1,
-        });
+            line: node.start_position().row as u32 + 1, },
+            field_key,
+        );
     }
 
     /// Wave 9 framework facts. Framework verification rules:
@@ -1367,14 +1402,12 @@ impl GoExtractor {
         let nats_sub = has_nats && matches!(method.as_str(), "Subscribe" | "QueueSubscribe");
         if nats_sub || (has_rabbit && method == "Consume") {
             let store = if nats_sub { "nats" } else { "rabbitmq" };
-            ctx.store_refs.push(StoreRef {
-                caller: Some(owner.clone()),
-                store: store.to_string(),
-                technology: Some(store.to_string()),
-                op: StoreOp::Subscribe,
-                target: first_string_arg(node, src),
-                line: node.start_position().row as u32 + 1,
-            });
+            ctx.store_refs.push(StoreRef { caller: Some(owner.clone()),
+            store: store.to_string(),
+            technology: Some(store.to_string()),
+            op: StoreOp::Subscribe,
+            target: first_string_arg(node, src),
+            line: node.start_position().row as u32 + 1, });
             return;
         }
         // Wave 11: robfig/cron + gocron schedule registrations → Schedule.
@@ -2676,6 +2709,23 @@ mod tests {
         assert_eq!(refs[3].op, StoreOp::Write);
         assert_eq!(refs[3].target.as_deref(), Some("accounts"));
 
+        // fields on a receiver share one binding key across methods
+        let field_ef = extract(
+            "package app\n\ntype S struct{}\n\nfunc (s *S) A() { s.db.Exec(\"SELECT 1\") }\nfunc (s *S) B() { s.db.Exec(\"SELECT 2\") }\n",
+        );
+        assert_eq!(field_ef.store_refs.len(), 2, "{:?}", field_ef.store_refs);
+        let fk0 = field_ef
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&field_ef.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = field_ef
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&field_ef.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "receiver field binding must be stable across methods");
+        assert!(!fk0.is_empty());
         // `sql.Open` is a package call, never a store ref
         assert!(
             !refs.iter().any(|r| r.store == "sql"),
@@ -3450,5 +3500,33 @@ func indexed(fs []func(int), i int) {
             "index-then-call must not mint a type bind: {:?}",
             ef.type_binds
         );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.extract.go.issue65-sql-boundaries verifies=REQ-SCC-IR exercises=impl.scc.extract.go
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            "package app\n\nfunc run(db *sql.DB) {\n    db.Query(\"SELECT from_date FROM users\")\n    db.Exec(\"WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows\")\n}\n",
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
+        );
+        assert!(find_ci("fromé", "from").is_none(), "Unicode identifier after keyword");
+        assert!(find_ci("éfrom", "from").is_none(), "Unicode identifier before keyword");
     }
 }

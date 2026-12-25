@@ -8,11 +8,11 @@
 //! component-level steps (collapse consecutive same-actor hops).
 
 use crate::components::prov_rank;
-use crate::{RealityGraph, Result};
+use crate::{RealityGraph, Result, TrustedGraphView};
 use scc_core::kinds;
 use scc_core::{
-    entity_id, Flow, FlowKind, FlowStep, InvocationSurface, InvocationSurfaceKind, Provenance,
-    Relationship,
+    entity_id, Entity, Flow, FlowKind, FlowStep, InvocationSurface, InvocationSurfaceKind,
+    Provenance, Relationship,
 };
 use scc_store::Store;
 use serde_json::json;
@@ -44,8 +44,11 @@ const LIFECYCLE_ANNOTATIONS: [&str; 8] = [
 
 /// Last path segment of an entity id — the display-name fallback when the
 /// referenced entity does not exist in the graph (matches `name_of`).
+/// Strips the injective `~digest` suffix (#26) so the fallback shows the
+/// readable slug, never the digest.
 fn last_segment(id: &str) -> String {
-    id.rsplit('/').next().unwrap_or(id).to_string()
+    let seg = id.rsplit('/').next().unwrap_or(id);
+    seg.rsplit_once('~').map(|(s, _)| s).unwrap_or(seg).to_string()
 }
 
 /// Seed invocation surfaces from the Wave 9 semantic-fact layer
@@ -62,8 +65,81 @@ fn last_segment(id: &str) -> String {
 /// - cli surfaces: `cli_flags` attrs / `cli` entrypoint kind → Cli
 /// - scheduled jobs: @Scheduled annotation facts → Schedule
 /// - plugin registrations: REGISTERS to `plugin`-kind contracts → Plugin
+// trace:exempt reason=internal-detail
+trait InvocationSource {
+    fn all_rels(&self) -> Vec<&Relationship>;
+    fn entity(&self, id: &str) -> Option<&Entity>;
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity>;
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship>;
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship>;
+}
+
+impl InvocationSource for RealityGraph {
+    fn all_rels(&self) -> Vec<&Relationship> {
+        RealityGraph::all_rels(self)
+    }
+    fn entity(&self, id: &str) -> Option<&Entity> {
+        RealityGraph::entity(self, id)
+    }
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity> {
+        RealityGraph::entities_of_kind(self, kind)
+    }
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        RealityGraph::out_pred(self, id, predicate)
+    }
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        RealityGraph::in_pred(self, id, predicate)
+    }
+}
+
+impl InvocationSource for TrustedGraphView<'_> {
+    fn all_rels(&self) -> Vec<&Relationship> {
+        TrustedGraphView::all_rels(self)
+    }
+    fn entity(&self, id: &str) -> Option<&Entity> {
+        TrustedGraphView::entity(self, id).filter(|e| !self.is_stale_entity_or_path(e))
+    }
+    fn entities_of_kind(&self, kind: &str) -> Vec<&Entity> {
+        TrustedGraphView::entities_of_kind(self, kind)
+            .into_iter()
+            .filter(|e| !self.is_stale_entity_or_path(e))
+            .collect()
+    }
+    fn out_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        TrustedGraphView::out_pred(self, id, predicate)
+    }
+    fn in_pred(&self, id: &str, predicate: &str) -> Vec<&Relationship> {
+        TrustedGraphView::in_pred(self, id, predicate)
+    }
+}
+
+/// Discovery of invocation surfaces from semantic facts:
+/// - public exports: `symbol EXPORTS export(...)` → PublicApi
+/// - exported module symbols + methods of exported classes → PublicApi
+/// - queue consumers: `symbol SUBSCRIBES topic` relationships → Queue
+/// - framework callbacks: `owner HANDLES_CALLBACK callback` → FrameworkCallback
+/// - lifecycle callbacks: JUnit @Before*/@After* annotation facts → Lifecycle
+/// - event handlers: `symbol CONSUMES|PUBLISHES topic` relationships → Event
+/// - process entrypoints (`main-guard`/`bin` entrypoint attrs) → Process
+/// - http surfaces: ROUTE entities (handler symbol) → Http
+/// - cli surfaces: `cli_flags` attrs / `cli` entrypoint kind → Cli
+/// - scheduled jobs: @Scheduled annotation facts → Schedule
+/// - plugin registrations: REGISTERS to `plugin`-kind contracts → Plugin
 // trace:v1 id=impl.scc.flows.surfaces work=WORK-SCC-005 satisfies=REQ-SCC-IR
 pub fn invocation_surfaces(graph: &RealityGraph) -> Vec<InvocationSurface> {
+    invocation_surfaces_from(graph)
+}
+
+/// Invocation surfaces built from the trusted view: stale relationship or
+/// entity evidence, provenance rejected by policy, and stale symbol paths
+/// cannot seed entrypoints.
+// trace:exempt reason=internal-detail
+pub fn invocation_surfaces_trusted(view: &TrustedGraphView<'_>) -> Vec<InvocationSurface> {
+    invocation_surfaces_from(view)
+}
+
+// trace:exempt reason=internal-detail
+fn invocation_surfaces_from<S: InvocationSource>(graph: &S) -> Vec<InvocationSurface> {
     let mut out: Vec<InvocationSurface> = Vec::new();
     // dedup key: (kind, symbol id) — keep the first occurrence after a
     // deterministic sort so multi-trigger symbols pick a stable trigger
@@ -421,7 +497,7 @@ const CLASS_KINDS: [&str; 13] = [
 
 /// Names of exported classes (deterministic: sorted by id over symbol
 /// entities). Methods of these classes are public-api surfaces.
-fn exported_class_names(graph: &RealityGraph) -> BTreeSet<String> {
+fn exported_class_names<S: InvocationSource>(graph: &S) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for e in graph.entities_of_kind(kinds::SYMBOL) {
         let name = e.name.as_str();
@@ -849,6 +925,26 @@ pub fn compile_flows(
             &mut step_evidence,
         );
 
+        let mut record_side_effects = |sym: &str, op_name: &str| {
+            // retry policy on the symbol
+            if let Some(e) = graph.entities.get(sym) {
+                if let Some(rp) = e.attributes.get("retry_policy").and_then(|v| v.as_str()) {
+                    step_retries.insert(op_name.to_string(), rp.to_string());
+                }
+            }
+            // store/topic access by the symbol
+            if let Some(accesses) = store_access.get(sym) {
+                for (pred, obj, sprov) in accesses {
+                    if let Some(target) = graph.entities.get(obj) {
+                        store_steps.push((target.name.clone(), pred.clone(), *sprov));
+                    }
+                }
+            }
+        };
+        // The entrypoint is step 0 of every path and is pushed above, but its
+        // own retry policy and store/topic accesses must still be recorded.
+        record_side_effects(&ep.symbol_id, &entry_op);
+
         for path in &paths {
             for (i, sym) in path.iter().enumerate() {
                 if i == 0 {
@@ -883,20 +979,7 @@ pub fn compile_flows(
                     &mut seen_steps,
                     &mut step_evidence,
                 );
-                // retry policy on the callee
-                if let Some(e) = graph.entities.get(sym) {
-                    if let Some(rp) = e.attributes.get("retry_policy").and_then(|v| v.as_str()) {
-                        step_retries.insert(op.clone(), rp.to_string());
-                    }
-                }
-                // store/topic access by callee
-                if let Some(accesses) = store_access.get(sym) {
-                    for (pred, obj, sprov) in accesses {
-                        if let Some(target) = graph.entities.get(obj) {
-                            store_steps.push((target.name.clone(), pred.clone(), *sprov));
-                        }
-                    }
-                }
+                record_side_effects(sym, &op);
             }
         }
 
@@ -1575,5 +1658,60 @@ mod tests {
         assert!(chains.iter().all(|n| {
             pub_names.iter().position(|p| p == *n).unwrap() < first_leaf
         }));
+    }
+
+    #[test]
+    fn entrypoint_store_access_and_retry_are_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        let main_id = scc_core::symbol_id(&repo, "app.py", "main");
+        let mut main = scc_core::Entity::new(main_id.clone(), kinds::SYMBOL, "main");
+        main.attr("file", serde_json::json!("app.py"));
+        main.attr("entrypoints", serde_json::json!(["main-guard"]));
+        main.attr("retry_policy", serde_json::json!("exponential"));
+        store.insert_entity(&main, &["app.py".to_string()]).unwrap();
+        let db_id = entity_id(&repo, kinds::DATA_STORE, "db");
+        store
+            .insert_entity(
+                &scc_core::Entity::new(db_id.clone(), kinds::DATA_STORE, "db"),
+                &["app.py".to_string()],
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "writes-db",
+                    main_id,
+                    scc_core::predicates::WRITES,
+                    db_id,
+                    Provenance::Extracted,
+                ),
+                "app.py",
+            )
+            .unwrap();
+        let g = RealityGraph::load(&store).unwrap();
+        let (seqs, dataflows, _arch) = compile_flows(&g, &store, &[]).unwrap();
+        let seq = seqs
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap_or_else(|| panic!("missing sequence flow: {seqs:?}"));
+        assert_eq!(
+            seq.steps[0].retry_policy.as_deref(),
+            Some("exponential"),
+            "entrypoint retry policy must be recorded: {:?}",
+            seq.steps
+        );
+        assert!(
+            dataflows.iter().any(|f| {
+                f.name == "main-data"
+                    && f.steps
+                        .iter()
+                        .any(|s| s.actor == "store:db" && s.operation == "write")
+            }),
+            "entrypoint WRITES must feed the dataflow: {dataflows:?}"
+        );
     }
 }

@@ -85,6 +85,57 @@ class HermesPluginTest(unittest.TestCase):
             self.assertEqual(t["schema"]["name"], name)
             self.assertIn("description", t["schema"])
 
+    # trace:exempt reason=internal-detail  # plugin contract test; behavior traced at impl.scc.hermes.tools
+    def test_handlers_build_safe_argv(self):
+        from unittest import mock
+
+        import scc.tools as tools
+
+        calls = []
+
+        class Result:
+            returncode = 0
+            stdout = "{}"
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return Result()
+
+        with mock.patch.object(tools.subprocess, "run", fake_run):
+            tools.task_context(
+                {
+                    "goal": "-goal",
+                    "files": ["a b.py", "c.py"],
+                    "symbols": ["s one", "s2"],
+                    "token_budget": 123,
+                }
+            )
+            tools.component_context({"component": "-id"})
+            tools.impact_context(
+                {"files": ["-file.py"], "symbols": ["s1", "s2"], "diff": "HEAD"}
+            )
+
+        task_argv = calls[0][1:]
+        self.assertIn("a b.py", task_argv, "paths with spaces must stay one argument")
+        self.assertNotIn("a b.py c.py", task_argv)
+        self.assertEqual(task_argv.count("--files"), 2)
+        self.assertEqual(task_argv.count("--symbols"), 2)
+        self.assertIn("-goal", task_argv)
+        self.assertLess(
+            task_argv.index("--json"),
+            task_argv.index("--"),
+            "--json must precede the positional separator",
+        )
+        self.assertEqual(task_argv[-1], "-goal", "goal must follow --")
+
+        component_argv = calls[1][1:]
+        self.assertEqual(component_argv[-2:], ["--", "-id"])
+
+        impact_argv = calls[2][1:]
+        self.assertEqual(impact_argv[-2:], ["--", "-file.py"])
+        self.assertLess(impact_argv.index("--json"), impact_argv.index("--"))
+
     def test_handlers_against_real_repo(self):
         if self.repo is None:
             self.skipTest("scc binary not available")

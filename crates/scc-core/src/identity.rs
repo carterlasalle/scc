@@ -25,30 +25,35 @@ pub fn sanitize_remote_url(url: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // scp-like syntax: git@host:org/repo(.git)
-    if let Some(at) = s.find('@') {
-        if !s[..at].contains("://") {
-            if let Some(colon) = s[at..].find(':') {
-                let host = s[at + 1..at + colon].to_ascii_lowercase();
-                let mut path = s[at + colon + 1..].to_string();
-                if let Some(stripped) = path.strip_suffix(".git") {
-                    path = stripped.to_string();
+    // scp-like syntax: [userinfo@]host:org/repo(.git); userinfo may contain
+    // both `:` and `@`, so try `@` candidates from the right and split at
+    // the first `:` after a valid host.
+    if !s.contains("://") {
+        let mut end = s.len();
+        while let Some(rel) = s[..end].rfind('@') {
+            let after = &s[rel + 1..];
+            if let Some(colon) = after.find(':') {
+                let host = &after[..colon];
+                if !host.is_empty() && !host.contains([':', '@', '/']) {
+                    let mut path = after[colon + 1..].to_string();
+                    if let Some(stripped) = path.strip_suffix(".git") {
+                        path = stripped.to_string();
+                    }
+                    let key = format!("{host}/{path}").to_ascii_lowercase();
+                    return if key.len() > 1 { Some(key) } else { None };
                 }
-                let key = format!("{host}/{path}").to_ascii_lowercase();
-                return if key.len() > 1 { Some(key) } else { None };
             }
+            end = rel;
         }
     }
     // scheme://[userinfo@]host/path
     if let Some(scheme_end) = s.find("://") {
         s = s[scheme_end + 3..].to_string();
-        if let Some(at) = s.find('@') {
+        let slash = s.find('/').unwrap_or(s.len());
+        if let Some(at) = s[..slash].rfind('@') {
             // userinfo ends at the LAST @ before the first / (passwords may
-            // contain @ only percent-encoded, so the last @ is the split).
-            let slash = s.find('/').unwrap_or(s.len());
-            if at < slash {
-                s = s[at + 1..].to_string();
-            }
+            // contain @, so the last @ is the split).
+            s = s[at + 1..].to_string();
         }
         // drop port (:443/…) — identity, not dialing
         if let Some(slash) = s.find('/') {
@@ -94,6 +99,104 @@ pub fn stable_repo_id(
     sanitize_key(basename)
 }
 
+/// Return the corrected repository id when `stored` is the id that the
+/// pre-fix sanitizer (which split userinfo on the first `@`) produced from
+/// `remote_url`. Used only to migrate stores written before the fix.
+// trace:v1 id=impl.scc.core.identity.legacy-repo-id-correction work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn legacy_repo_id_correction(
+    stored: &str,
+    explicit: Option<&str>,
+    remote_url: Option<&str>,
+    basename: &str,
+) -> Option<String> {
+    if explicit.map(str::trim).filter(|e| !e.is_empty()).is_some() {
+        return None;
+    }
+    let url = remote_url.filter(|u| !u.trim().is_empty())?;
+    let legacy_key = legacy_sanitize_remote_url(url)?;
+    let legacy_id = sanitize_key(&legacy_key);
+    let new_id = stable_repo_id(None, Some(url), basename);
+    (stored == legacy_id && stored != new_id).then_some(new_id)
+}
+
+/// Remove userinfo (`user:pass@`) from a remote URL while preserving its
+/// scheme/host/path spelling for provenance and display.
+// trace:v1 id=impl.scc.core.identity.strip-remote-credentials work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+pub fn strip_remote_credentials(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let (scheme, rest) = trimmed.split_at(scheme_end + 3);
+        let slash = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..slash].rfind('@') {
+            return format!("{scheme}{}", &rest[at + 1..]);
+        }
+        return trimmed.to_string();
+    }
+    let mut end = trimmed.len();
+    while let Some(rel) = trimmed[..end].rfind('@') {
+        let after = &trimmed[rel + 1..];
+        if let Some(colon) = after.find(':') {
+            let host = &after[..colon];
+            if !host.is_empty() && !host.contains([':', '@', '/']) {
+                return after.to_string();
+            }
+        }
+        end = rel;
+    }
+    trimmed.to_string()
+}
+
+/// Pre-fix remote sanitizer, retained only for upgrade detection.
+// trace:exempt reason=internal-detail
+fn legacy_sanitize_remote_url(url: &str) -> Option<String> {
+    let mut s = url.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(at) = s.find('@') {
+        if !s[..at].contains("://") {
+            if let Some(colon) = s[at..].find(':') {
+                let host = s[at + 1..at + colon].to_ascii_lowercase();
+                let mut path = s[at + colon + 1..].to_string();
+                if let Some(stripped) = path.strip_suffix(".git") {
+                    path = stripped.to_string();
+                }
+                let key = format!("{host}/{path}").to_ascii_lowercase();
+                return if key.len() > 1 { Some(key) } else { None };
+            }
+        }
+    }
+    if let Some(scheme_end) = s.find("://") {
+        s = s[scheme_end + 3..].to_string();
+        if let Some(at) = s.find('@') {
+            let slash = s.find('/').unwrap_or(s.len());
+            if at < slash {
+                s = s[at + 1..].to_string();
+            }
+        }
+        if let Some(slash) = s.find('/') {
+            let (hostport, path) = s.split_at(slash);
+            let host = hostport.split(':').next().unwrap_or(hostport);
+            let mut p = path.trim_start_matches('/').to_string();
+            if let Some(stripped) = p.strip_suffix(".git") {
+                p = stripped.to_string();
+            }
+            let key = format!("{}/{p}", host.to_ascii_lowercase()).to_ascii_lowercase();
+            return if key.len() > 1 { Some(key) } else { None };
+        }
+        return None;
+    }
+    let mut p = s;
+    if let Some(stripped) = p.strip_suffix(".git") {
+        p = stripped.to_string();
+    }
+    let p = p.to_ascii_lowercase();
+    if p.is_empty() { None } else { Some(p) }
+}
+
 /// Ensure `<state_dir>/repo-id` pins the stable id for fresh checkouts.
 ///
 /// Writes the file only when an explicit or remote-derived id exists; a
@@ -134,6 +237,47 @@ mod tests {
         assert_eq!(got, "github.com/acme/billing");
         assert!(!got.contains("s3cret"), "secret leaked into identity");
         assert!(!got.contains("user"), "userinfo leaked into identity");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.core.identity.security-strips-password-containing-at work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.core.identity.sanitize-remote-url
+    fn security_strips_password_containing_at() {
+        let got = sanitize_remote_url("https://u:p@ss@github.com/org/repo.git").unwrap();
+        assert_eq!(got, "github.com/org/repo");
+        assert!(!got.contains("p@ss"), "password suffix leaked into identity");
+        assert_eq!(
+            sanitize_remote_url("u:p@host:org/repo.git").unwrap(),
+            "host/org/repo",
+            "scp-like userinfo with colon must be stripped"
+        );
+        assert_eq!(
+            sanitize_remote_url("u:p@ss@host:org/repo").unwrap(),
+            "host/org/repo"
+        );
+        assert_eq!(
+            strip_remote_credentials("https://u:p@ss@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(strip_remote_credentials("u:p@host:org/repo"), "host:org/repo");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.core.identity.legacy-repo-id-correction work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP exercises=impl.scc.core.identity.legacy-repo-id-correction
+    fn legacy_repo_id_correction_detects_old_leak() {
+        let url = "https://u:p@ss@github.com/org/repo.git";
+        assert_eq!(
+            legacy_repo_id_correction("ss-github.com/org/repo", None, Some(url), "repo")
+                .as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            legacy_repo_id_correction("github.com/org/repo", None, Some(url), "repo"),
+            None
+        );
+        assert_eq!(
+            legacy_repo_id_correction("ss-github.com/org/repo", Some("keep"), Some(url), "repo"),
+            None
+        );
     }
 
     #[test]

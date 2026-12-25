@@ -7,6 +7,7 @@
 //! lexical/graph ranker.
 
 use scc_store::Store;
+use url::{Host, Url};
 
 #[derive(Debug, Clone)]
 pub struct EmbedConfig {
@@ -20,18 +21,35 @@ impl EmbedConfig {
     /// True when the endpoint is NOT loopback — repository-derived content
     /// (entity names, goal text) would leave the machine. Loopback providers
     /// (default ollama at 127.0.0.1) are local and need no remote-model
-    /// permission.
+    /// permission. Malformed URLs, non-http(s) schemes, userinfo, wildcard
+    /// bind addresses, and non-loopback hosts all classify as remote so the
+    /// policy fails closed.
+    // trace:v1 id=impl.scc-indexer-embed.remote-policy work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     pub fn is_remote(&self) -> bool {
-        let host = self
+        let Ok(parsed) = Url::parse(&self.base_url) else {
+            return true;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return true;
+        }
+        let raw_authority = self
             .base_url
             .split("://")
             .nth(1)
-            .and_then(|rest| rest.split(['/', ':']).next())
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
             .unwrap_or("");
-        !matches!(
-            host.trim_matches(['[', ']']),
-            "" | "127.0.0.1" | "::1" | "localhost" | "0.0.0.0"
-        )
+        if raw_authority.contains('@')
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return true;
+        }
+        match parsed.host() {
+            Some(Host::Domain(domain)) => !domain.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(ip)) => !ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => !ip.is_loopback(),
+            None => true,
+        }
     }
 }
 
@@ -69,13 +87,25 @@ impl EmbedConfig {
     }
 }
 
+/// Build a POST request with no automatic redirect following: a 3xx must
+/// never re-send repository text or the Bearer token to another host.
+// trace:v1 id=impl.scc-indexer-embed.no-redirect work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
+fn post_no_redirect(url: &str) -> ureq::Request {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .post(url)
+}
+
 /// Embed one or more texts via POST {base}/embeddings (OpenAI shape).
+// trace:v1 id=impl.scc-indexer-embed.embed-texts work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn embed_texts(cfg: &EmbedConfig, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
     let url = format!("{}/embeddings", cfg.base_url);
-    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(60));
+    let mut req = post_no_redirect(&url);
     if let Some(key) = &cfg.api_key {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
@@ -108,6 +138,7 @@ pub fn embed_texts(cfg: &EmbedConfig, texts: &[&str]) -> Result<Vec<Vec<f32>>, S
 /// Rerank documents against a query via POST {base}/rerank (Cohere/Jina
 /// shape). Returns relevance scores aligned with `documents`. Any failure
 /// returns Err — callers treat that as "no reranking".
+// trace:v1 id=impl.scc-indexer-embed.rerank work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
 pub fn rerank(
     cfg: &EmbedConfig,
     query: &str,
@@ -118,7 +149,7 @@ pub fn rerank(
         .as_ref()
         .ok_or_else(|| "no rerank model configured".to_string())?;
     let url = format!("{}/rerank", cfg.base_url);
-    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(60));
+    let mut req = post_no_redirect(&url);
     if let Some(key) = &cfg.api_key {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
@@ -176,22 +207,48 @@ pub const EMBED_KINDS: &[&str] = &[
     scc_core::kinds::TEST,
 ];
 
-/// Compute and store embeddings for every embeddable entity. Returns the
-/// number of vectors stored.
+/// Entity text sent to the embeddings model: name + docstring +
+/// structured responsibility claims (array slots with `{text}`) that pass
+/// the configured inferred-confidence floor.
+// trace:exempt reason=internal-detail
+fn embed_text_for_entity(e: &scc_core::Entity, min_inferred_confidence: f64) -> String {
+    let mut text = e.name.clone();
+    if let Some(doc) = e.attributes.get("docstring").and_then(|v| v.as_str()) {
+        text.push(' ');
+        text.push_str(doc);
+    }
+    let resp =
+        scc_core::responsibility_text_with_inferred_floor(e, min_inferred_confidence);
+    if !resp.is_empty() {
+        text.push(' ');
+        text.push_str(&resp);
+    }
+    text
+}
+
+/// Compute and store embeddings for every embeddable entity using the
+/// default trust policy. Returns the number of vectors stored.
 pub fn embed_repository(store: &Store, cfg: &EmbedConfig) -> Result<usize, String> {
+    embed_repository_with_trust(store, cfg, false)
+}
+
+/// [`embed_repository`] with the configured low-confidence inference toggle
+/// applied to structured responsibility claims.
+// trace:v1 id=impl.scc.index.embed-repository work=WORK-SCC-001 satisfies=REQ-SCC-CTX
+pub fn embed_repository_with_trust(
+    store: &Store,
+    cfg: &EmbedConfig,
+    include_low_confidence_inference: bool,
+) -> Result<usize, String> {
+    let floor = if include_low_confidence_inference {
+        0.0
+    } else {
+        0.85
+    };
     let mut texts: Vec<(String, String)> = Vec::new(); // (entity_id, text)
     for kind in EMBED_KINDS {
         for e in store.entities_by_kind(kind).map_err(|e| e.to_string())? {
-            let mut text = e.name.clone();
-            if let Some(doc) = e.attributes.get("docstring").and_then(|v| v.as_str()) {
-                text.push(' ');
-                text.push_str(doc);
-            }
-            if let Some(resp) = e.attributes.get("responsibility").and_then(|v| v.as_str()) {
-                text.push(' ');
-                text.push_str(resp);
-            }
-            texts.push((e.id.clone(), text));
+            texts.push((e.id.clone(), embed_text_for_entity(&e, floor)));
         }
     }
     // batch in chunks of 32
@@ -353,6 +410,26 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc.index.embed-responsibility verifies=REQ-SCC-CTX exercises=impl.scc.index.embed-repository
+    fn embedding_text_keeps_structured_responsibility_claims() {
+        let mut e = scc_core::Entity::new("comp:orders", "component", "orders");
+        e.attr(
+            "responsibility",
+            serde_json::json!([
+                {"text": "persist orders", "provenance": "DECLARED", "confidence": 1.0},
+                {"text": "publish receipts", "provenance": "RESOLVED", "confidence": 0.9},
+                {"text": "untrusted guess", "provenance": "INFERRED", "confidence": 0.5}
+            ]),
+        );
+        let text = embed_text_for_entity(&e, 0.85);
+        assert!(text.contains("persist orders"), "{text}");
+        assert!(text.contains("publish receipts"), "{text}");
+        assert!(!text.contains("untrusted guess"), "rejected claim leaked: {text}");
+        let permissive = embed_text_for_entity(&e, 0.0);
+        assert!(permissive.contains("untrusted guess"), "{permissive}");
+    }
+
+    #[test]
     fn unreachable_provider_errors_gracefully() {
         let cfg = EmbedConfig {
             base_url: "http://127.0.0.1:1".into(), // nothing listens
@@ -365,7 +442,36 @@ mod tests {
     }
 
     #[test]
+    // trace:v1 id=test.scc-indexer-embed.no-redirects verifies=REQ-SI-503JSBGP exercises=impl.scc-indexer-embed.no-redirect
+    fn embed_texts_does_not_follow_redirects() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirector.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirector.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let cfg = test_cfg(&format!("http://{redirect_addr}"));
+        assert!(embed_texts(&cfg, &["x"]).is_err(), "3xx must not produce embeddings");
+        handle.join().unwrap();
+        assert!(
+            target.accept().is_err(),
+            "redirect target must not receive a follow-up request"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.index.embed.config-resolution work=WORK-SI-MMMJA4G6 verifies=REQ-SI-503JSBGP
     fn config_resolution() {
+        let _env = crate::test_support::env_lock();
         use crate::config::InferenceConfig;
         let c = InferenceConfig {
             enabled: true,
@@ -389,9 +495,8 @@ mod tests {
         let cfg2 = EmbedConfig::from_config(&c2);
         assert_eq!(cfg2.base_url, "https://gateway.example/v1");
         assert_eq!(cfg2.api_key, None, "key read from env at construction");
-        std::env::set_var("SCC_API_KEY", "k");
+        let _key = crate::test_support::EnvVarGuard::set("SCC_API_KEY", "k");
         let cfg3 = EmbedConfig::from_config(&c2);
         assert_eq!(cfg3.api_key.as_deref(), Some("k"));
-        std::env::remove_var("SCC_API_KEY");
     }
 }

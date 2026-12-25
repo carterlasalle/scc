@@ -66,9 +66,13 @@ const CONTRACT_VERBS: &[&str] = &[
     predicates::PARTICIPATES_IN,
 ];
 
-/// Callee names containing any of these tokens are logging noise and are
+/// Callee names containing any of these words are logging noise and are
 /// stripped from the skeleton.
-const LOGGING_TOKENS: &[&str] = &["log", "debug", "info", "warn", "print"];
+const LOGGING_TOKENS: &[&str] = &[
+    "log", "debug", "info", "warn", "warning", "print", "println", "eprintln", "printf",
+];
+/// Logging receiver names paired with a logging verb (e.g. `logger.info`).
+const LOGGING_RECEIVERS: &[&str] = &["logger", "logging", "console", "log"];
 
 /// Map a control-block kind to its skeleton verb.
 // trace:exempt reason=internal-detail
@@ -122,11 +126,36 @@ fn first_sentence(doc: &str) -> String {
     doc[..end].trim().to_string()
 }
 
-/// Whether a callee name is logging noise.
+/// Whether a callee name is logging noise. Match whole identifier words
+/// (camel/snake aware) rather than substrings so `login`, `logout`,
+/// `catalog`, `blueprint`, and `get_info` survive.
 // trace:exempt reason=internal-detail
 fn is_logging(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    LOGGING_TOKENS.iter().any(|t| lower.contains(t))
+    let words = scc_core::subtokens(name);
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if LOGGING_TOKENS.contains(&first.as_str()) {
+        return true;
+    }
+    let last = words.last().map(String::as_str).unwrap_or("");
+    if words.len() >= 2 && LOGGING_TOKENS.contains(&last) {
+        let receivers = &words[..words.len() - 1];
+        if receivers
+            .iter()
+            .any(|w| LOGGING_RECEIVERS.contains(&w.as_str()))
+            || receivers
+                .windows(2)
+                .any(|w| w[0] == "system" && w[1] == "out")
+        {
+            return true;
+        }
+    }
+    LOGGING_RECEIVERS.contains(&first.as_str())
+        && words
+            .iter()
+            .skip(1)
+            .any(|w| LOGGING_TOKENS.contains(&w.as_str()))
 }
 
 /// `true` when the symbol carries any CFG evidence attribute.
@@ -190,7 +219,11 @@ fn symbol_body(
                 if is_logging(&name) {
                     continue;
                 }
-                let is_ctor = target.map(|t| t.kind == "class").unwrap_or(false);
+                let is_ctor = target
+                    .map(|t| {
+                        t.attributes.get("kind").and_then(|v| v.as_str()) == Some("class")
+                    })
+                    .unwrap_or(false);
                 let v = if is_ctor { "CONSTRUCT" } else { "CALL" };
                 raw.push((line, rank, name.clone(), format!("{v} {name}")));
             } else {
@@ -795,7 +828,74 @@ mod tests {
     }
 
     #[test]
-// trace:exempt reason=internal-detail
+    // trace:v1 id=test.scc.structural.logging-lookalikes verifies=REQ-SCC-IR exercises=impl.scc.structural_source
+    fn non_logging_lookalikes_and_class_construction_survive() {
+        let (_d, store, mut graph) = fixture();
+        let repo = "repo";
+        let mk = |n: &str| symbol_id(repo, "app.py", n);
+        let add_call = |graph: &mut RealityGraph, target: String| {
+            let r = Relationship::new(
+                format!("rel:call:{}", target),
+                mk("handler"),
+                predicates::CALLS,
+                target.clone(),
+                Provenance::Extracted,
+            )
+            .with_evidence(vec!["evidence:10".to_string()]);
+            graph
+                .out
+                .entry(mk("handler"))
+                .or_default()
+                .push(r.clone());
+            graph.inn.entry(target).or_default().push(r);
+        };
+        for name in ["login", "logout", "catalog", "blueprint", "get_info"] {
+            let id = mk(name);
+            let mut e = Entity::new(&id, kinds::SYMBOL, name);
+            e.attr("file", serde_json::json!("app.py"));
+            e.attr("signature", serde_json::json!(format!("def {name}():")));
+            e.attr("start_line", serde_json::json!(20));
+            e.attr("end_line", serde_json::json!(21));
+            graph.entities.insert(id.clone(), e);
+            add_call(&mut graph, id);
+        }
+        let cls_id = mk("OrderService");
+        let mut cls = Entity::new(&cls_id, kinds::SYMBOL, "OrderService");
+        cls.attr("kind", serde_json::json!("class"));
+        cls.attr("file", serde_json::json!("app.py"));
+        graph.entities.insert(cls_id.clone(), cls);
+        add_call(&mut graph, cls_id);
+        for name in ["logger.warning", "System.out.println"] {
+            let id = mk(name);
+            let mut e = Entity::new(&id, kinds::SYMBOL, name);
+            e.attr("file", serde_json::json!("app.py"));
+            e.attr("signature", serde_json::json!(format!("def {name}():", name = name)));
+            e.attr("start_line", serde_json::json!(22));
+            e.attr("end_line", serde_json::json!(23));
+            graph.entities.insert(id.clone(), e);
+            add_call(&mut graph, id);
+        }
+
+        let c = compiler(&store, &graph);
+        let units = structural_source(&c, &["app.py".to_string()], 10);
+        let content = &units[0].content;
+        for name in ["login", "logout", "catalog", "blueprint", "get_info"] {
+            assert!(
+                content.contains(&format!("CALL {name}")),
+                "non-logging callee {name} must survive: {content}"
+            );
+        }
+        assert!(
+            content.contains("CONSTRUCT OrderService"),
+            "class target must render as CONSTRUCT: {content}"
+        );
+        assert!(!content.contains("debug_log"), "{content}");
+        assert!(!content.contains("logger.warning"), "{content}");
+        assert!(!content.contains("System.out.println"), "{content}");
+    }
+
+    #[test]
+    // trace:exempt reason=internal-detail
     fn fallback_produces_signatures_for_file_without_cfg_evidence() {
         let (_d, store, graph) = fixture();
         let c = compiler(&store, &graph);

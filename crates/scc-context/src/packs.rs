@@ -373,7 +373,8 @@ fn component_short(view: &TrustedGraphView, id: &str) -> String {
     const MAX_COMPONENT_DISPLAY: usize = 120;
     if name.len() > MAX_COMPONENT_DISPLAY {
         let roots = name.matches('+').count() + 1;
-        format!("{}… (+{} dirs)", &name[..100], roots.saturating_sub(1).max(1))
+        let cut = name.floor_char_boundary(100);
+        format!("{}… (+{} dirs)", &name[..cut], roots.saturating_sub(1).max(1))
     } else {
         name.to_string()
     }
@@ -647,9 +648,11 @@ pub fn task_with_rankers(
     let symbols = symbols_buf.as_slice();
 
     // ---- candidate generation ----
-    let candidates = crate::rank::collect_lexical_candidates_full(
+    let candidate_report = crate::rank::collect_lexical_candidates_full_report(
         ctx.store, &ctx.view, goal, symbols, 24, scorer, reranker,
     );
+    let candidates = candidate_report.candidates;
+    let rank_exclusions = candidate_report.exclusions;
     let entity_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
 
     // symbol -> file -> component
@@ -1212,10 +1215,17 @@ pub fn task_with_rankers(
         .collect::<Vec<_>>();
     let mut all_warnings = warnings;
     all_warnings.extend(stale_note);
+    for e in &rank_exclusions {
+        all_warnings.push(format!(
+            "ranking exclusion: {} ({}) reason={} source={}",
+            e.name, e.id, e.reason, e.source
+        ));
+    }
 
     pack.entity_ids = ids;
     pack.evidence_summary = ev_summary;
     pack.analysis_quality = analysis_quality;
+    pack.rank_exclusions = rank_exclusions;
     match ctx.settings.pack_allocator {
         crate::PackAllocator::AdaptivePriority => {
             finish(&mut pack, sections, budget, all_warnings);
@@ -1361,22 +1371,83 @@ fn compression_policy(goal: &str) -> serde_json::Value {
 // component_context
 // ---------------------------------------------------------------------------
 
-// trace:exempt reason=internal-detail
+/// Resolve a component by any of its member paths: the `a+b` cluster name
+/// changes when a member is added, so callers address a component by a
+/// stable path instead — a member dir (`src/flask`), or a file inside a
+/// member dir (`src/flask/app.py`). Longest implementation-dir match wins
+/// (so `src/flask/sansio/x.py` prefers the `src/flask/sansio` member over
+/// the `src/flask` parent); ties keep store order (sorted by name).
+/// Returns the component and whether the match was exact. Deterministic.
+// trace:v1 id=impl.scc.packs.component-member-path-resolve work=WORK-SI-MMMJA4G6 satisfies=REQ-SCC-CTX
+fn resolve_component_by_member_path<'a>(
+    comps: &'a [scc_core::Entity],
+    query: &str,
+) -> Option<(&'a scc_core::Entity, bool)> {
+    let q = query.trim().trim_start_matches("./").trim_end_matches('/');
+    if q.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&'a scc_core::Entity, usize, bool)> = None;
+    for c in comps {
+        let paths: Vec<String> = c
+            .attributes
+            .get("implementation")
+            .and_then(|i| i.get("paths"))
+            .and_then(|p| p.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in &paths {
+            let p = p.trim_end_matches('/');
+            let (len, exact) = if q == p {
+                (p.len(), true)
+            } else if q.starts_with(&format!("{p}/")) || p.starts_with(&format!("{q}/")) {
+                (p.len(), false)
+            } else {
+                continue;
+            };
+            let take = match &best {
+                None => true,
+                Some((_, blen, bexact)) => (exact && !bexact) || (exact == *bexact && (len > *blen)),
+            };
+            // Deterministic tie-break: longest dir wins; equal length
+            // keeps the earlier component in store order (sorted by name).
+            if take {
+                best = Some((c, len, exact));
+            }
+        }
+    }
+    best.map(|(c, _, exact)| (c, exact))
+}
+
+// trace:v1 id=impl.scc.packs.component-member-path work=WORK-SI-MMMJA4G6 satisfies=REQ-SCC-CTX
 pub fn component(ctx: &ContextCompiler, id_or_name: &str, budget: usize, full: bool) -> ContextPack {
     let mut pack = ContextPack::new("component", &ctx.revision());
-    let comp = ctx
-        .store
-        .components()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.id == id_or_name || c.name == id_or_name);
+    let comps = ctx.store.components().unwrap_or_default();
+    let comp = comps
+        .iter()
+        .find(|c| c.id == id_or_name || c.name == id_or_name)
+        .cloned()
+        .or_else(|| resolve_component_by_member_path(&comps, id_or_name).map(|(c, _)| c).cloned());
     let Some(comp) = comp else {
         pack.content = format!("# COMPONENT NOT FOUND\nNo component matches '{id_or_name}'.\n");
         pack.warnings
             .push(format!("unknown component: {id_or_name}"));
         return pack;
     };
-    pack.entity_ids.push(comp.id.clone());
+    // A member-path query (not the exact component name) is worth one
+    // honest line: the generated `a+b` name changes when a member is
+    // added, so the caller should see what it actually resolved to.
+    if comp.name != id_or_name && comp.id != id_or_name {
+        pack.warnings.push(format!(
+            "resolved member path '{id_or_name}' to component '{}'",
+            comp.name
+        ));
+    }
+     pack.entity_ids.push(comp.id.clone());
 
     let mut sections: Vec<Section> = Vec::new();
 
@@ -1441,7 +1512,12 @@ pub fn component(ctx: &ContextCompiler, id_or_name: &str, budget: usize, full: b
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(|s| entity_name(&ctx.view, s)))
+                .filter_map(|x| {
+                    let target = x
+                        .as_str()
+                        .or_else(|| x.get("target").and_then(|t| t.as_str()))?;
+                    Some(entity_name(&ctx.view, target))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1592,7 +1668,9 @@ fn render_flow(ctx: &ContextCompiler, fid: &str, compact: bool) -> String {
         for s in &f.steps {
             ev_ids.extend(s.evidence.clone());
         }
-        let ev_tags = ctx.evidence_summary(&ev_ids);
+        ev_ids.sort();
+        ev_ids.dedup();
+        let ev_tags = ctx.evidence_ids_summary(&ev_ids);
         if ev_tags.is_empty() {
             body.push_str("(none)");
         } else {
@@ -1652,7 +1730,7 @@ pub fn impact(
     diff_base: Option<&str>,
     budget: usize,
     full: bool,
-) -> ContextPack {
+) -> Result<ContextPack, String> {
     let mut pack = ContextPack::new("impact", &ctx.revision());
     let mut files = files.to_vec();
     let symbols = symbols.to_vec();
@@ -1660,7 +1738,7 @@ pub fn impact(
         if files.is_empty() && symbols.is_empty() {
             match scc_graph::impact::diff_files(ctx.store, Some(base)) {
                 Ok(d) => files = d,
-                Err(e) => pack.warnings.push(format!("git diff failed: {e}")),
+                Err(e) => return Err(e.to_string()),
             }
         }
     }
@@ -1670,7 +1748,7 @@ pub fn impact(
         Err(e) => {
             pack.content = format!("# IMPACT ERROR\n{e}\n");
             pack.warnings.push(e.to_string());
-            return pack;
+            return Ok(pack);
         }
     };
 
@@ -1860,7 +1938,7 @@ pub fn impact(
     } else {
         finish(&mut pack, sections, budget, ctx_warnings(ctx));
     }
-    pack
+    Ok(pack)
 }
 
 // ---------------------------------------------------------------------------
@@ -1901,19 +1979,35 @@ pub fn verify(ctx: &ContextCompiler, budget: usize, full: bool) -> ContextPack {
     }
     sections.push(Section::new("FRESHNESS", fresh, 10));
     // scan inventory (counts recorded at index time; never paths)
+    // `failed` is the count of index-time extraction failures (paths live
+    // in store meta `index_failures`, shown by `scc status`); failed files
+    // scanned but extracted nothing, so scan `indexed` excludes them and
+    // `discovered == indexed + failed + ignored + unsupported + oversized
+    // + unreadable` holds.
     if let Some(raw) = ctx.store.meta_get("scan_stats").ok().flatten() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            // Straight from store meta: scc-context must not depend on
+            // scc-indexer for one counter.
+            let failed: u64 = ctx
+                .store
+                .meta_get("index_failures")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                .map(|v| v.len() as u64)
+                .unwrap_or(0);
             sections.push(Section::new(
                 "FILES",
                 format!(
-                    "discovered={} indexed={} ignored={} unsupported={} oversized={} unreadable={}\n",
+                    "discovered={} indexed={} ignored={} unsupported={} oversized={} unreadable={} failed={}\n",
                     n("discovered"),
                     n("indexed"),
                     n("ignored"),
                     n("unsupported"),
                     n("oversized"),
-                    n("unreadable")
+                    n("unreadable"),
+                    failed
                 ),
                 10,
             ));
@@ -2255,12 +2349,13 @@ fn collect_tests_to_run(
     if !affected_files.is_empty() {
         for (id, _name, file, _kind, _sym) in ctx.store.tests().unwrap_or_default() {
             let imports = ctx.store.imports_in_file(&file).unwrap_or_default();
-            let hits_affected = imports.iter().any(|(module, _names, _line, _typ)| {
-                let target = resolve_module_ref(&file, module);
-                affected_files.iter().any(|f| {
-                    *f == target
-                        || f.starts_with(&format!("{target}."))
-                        || *f == format!("{target}/__init__.py")
+            let hits_affected = imports.iter().any(|(module, names, _line, typ)| {
+                import_targets(&file, module, names, typ).iter().any(|target| {
+                    affected_files.iter().any(|f| {
+                        f == target
+                            || f.starts_with(&format!("{target}."))
+                            || *f == format!("{target}/__init__.py")
+                    })
                 })
             });
             if hits_affected {
@@ -2282,23 +2377,121 @@ fn collect_tests_to_run(
         }
     }
     if !state_ids.is_empty() {
-        for (id, _name, _file, _kind, _sym) in ctx.store.tests().unwrap_or_default() {
-            let reads = ctx
-                .view
-                .out_pred(&id, scc_core::predicates::READS)
-                .iter()
-                .any(|r| state_ids.contains(&r.object));
-            let writes = ctx
-                .view
-                .out_pred(&id, scc_core::predicates::WRITES)
-                .iter()
-                .any(|r| state_ids.contains(&r.object));
-            if reads || writes {
+        let mut state_subjects: BTreeSet<String> = BTreeSet::new();
+        for sid in &state_ids {
+            for pred in [
+                scc_core::predicates::READS,
+                scc_core::predicates::WRITES,
+            ] {
+                for r in ctx.view.in_pred(sid, pred) {
+                    state_subjects.insert(r.subject.clone());
+                }
+            }
+        }
+        let mut symbols_by_file: HashMap<String, Vec<&scc_core::Entity>> = HashMap::new();
+        for e in ctx.view.entities() {
+            if e.kind != kinds::SYMBOL {
+                continue;
+            }
+            if let Some(file) = e.attributes.get("file").and_then(|v| v.as_str()) {
+                symbols_by_file
+                    .entry(file.to_string())
+                    .or_default()
+                    .push(e);
+            }
+        }
+        for (id, name, file, _kind, symbol) in ctx.store.tests().unwrap_or_default() {
+            // Store refs are emitted on the accessing symbol (or the file
+            // when no enclosing symbol is known), never on the TEST entity.
+            // Resolve the actual symbol ids owning the edge: test methods may
+            // be qualified (`Class.test_x`) and enclosing callers are matched
+            // by source span.
+            let file_symbols = symbols_by_file
+                .get(&file)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let subjects = test_state_subject_ids(
+                ctx,
+                &id,
+                &name,
+                &file,
+                symbol.as_deref(),
+                file_symbols,
+            );
+            if subjects.iter().any(|s| state_subjects.contains(s)) {
                 tests.entry(id).or_default().insert("state");
             }
         }
     }
     tests
+}
+
+// trace:exempt reason=internal-detail
+fn test_entity_line(ctx: &crate::ContextCompiler, test_id: &str) -> Option<u32> {
+    let e = ctx.store.get_entity(test_id).ok().flatten()?;
+    let evmap = ctx.evidence_map();
+    e.evidence
+        .iter()
+        .filter_map(|id| evmap.get(id).and_then(|ev| ev.start_line))
+        .min()
+}
+
+// trace:exempt reason=internal-detail
+fn symbol_matches_test(candidate: &str, sym: &str, test_name: &str) -> bool {
+    fn one(candidate: &str, needle: &str) -> bool {
+        !needle.is_empty()
+            && (candidate == needle
+                || candidate.ends_with(&format!(".{needle}"))
+                || candidate.ends_with(&format!("::{needle}"))
+                || candidate.rsplit(['.', ':']).next() == Some(needle))
+    }
+    one(candidate, sym) || one(candidate, test_name)
+}
+
+// trace:exempt reason=internal-detail
+fn symbol_encloses_line(e: &scc_core::Entity, line: u32) -> bool {
+    let start = e
+        .attributes
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let end = e
+        .attributes
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    start > 0 && end >= start && line >= start && line <= end
+}
+
+// trace:exempt reason=internal-detail
+fn test_state_subject_ids(
+    ctx: &crate::ContextCompiler,
+    test_id: &str,
+    test_name: &str,
+    file: &str,
+    symbol: Option<&str>,
+    file_symbols: &[&scc_core::Entity],
+) -> BTreeSet<String> {
+    let repo = ctx.store.repo_id.as_str();
+    let mut ids = BTreeSet::new();
+    if let Some(sym) = symbol {
+        ids.insert(scc_core::symbol_id(repo, file, sym));
+    }
+    let test_line = test_entity_line(ctx, test_id);
+    for e in file_symbols {
+        let matches_name =
+            symbol.is_some_and(|sym| symbol_matches_test(&e.name, sym, test_name));
+        let encloses = test_line.is_some_and(|line| symbol_encloses_line(e, line));
+        if matches_name || encloses {
+            ids.insert(e.id.clone());
+        }
+    }
+    // File-level store refs cannot distinguish tests in a multi-test file;
+    // only a test row with no symbol may claim them.
+    if symbol.is_none() {
+        ids.insert(scc_core::entity_id(repo, kinds::FILE, file));
+    }
+    ids
 }
 
 // trace:exempt reason=internal-detail
@@ -2335,29 +2528,74 @@ fn format_test_to_run(
     }
 }
 
+/// Candidate repo path prefixes targeted by one stored import row. Member
+/// imports may bind a submodule sibling (`from . import models` ->
+/// `pkg/models`), which the base module target alone misses.
+// trace:exempt reason=internal-detail
+fn import_targets(
+    from_file: &str,
+    module: &str,
+    names: &[(String, String)],
+    typ: &str,
+) -> Vec<String> {
+    let mut out = vec![resolve_module_ref(from_file, module)];
+    if typ == "member" {
+        let dots_only = !module.is_empty() && module.bytes().all(|b| b == b'.');
+        for (_, imported) in names {
+            if imported.is_empty() || imported == "*" {
+                continue;
+            }
+            let combined = if dots_only {
+                format!("{module}{imported}")
+            } else if module.is_empty() {
+                imported.clone()
+            } else {
+                format!("{module}.{imported}")
+            };
+            let target = resolve_module_ref(from_file, &combined);
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+    }
+    out
+}
+
 /// Resolve a module specifier (relative or dotted) to a repo-relative path
 /// prefix, mirroring the indexer's import normalization.
 fn resolve_module_ref(from_file: &str, module: &str) -> String {
-    if !module.starts_with('.') {
-        return module.replace('.', "/");
-    }
     let dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let joined = if dir.is_empty() {
-        module.to_string()
-    } else {
-        format!("{dir}/{module}")
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in joined.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                parts.pop();
+    if module.starts_with("./") || module.starts_with("../") {
+        let joined = if dir.is_empty() {
+            module.to_string()
+        } else {
+            format!("{dir}/{module}")
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in joined.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
             }
-            s => parts.push(s),
         }
+        return parts.join("/");
     }
-    parts.join("/")
+    if module.starts_with('.') {
+        // Python relative import (`.models`, `..pkg.mod`): leading dots
+        // select the package depth; the remainder is dotted.
+        let dots = module.bytes().take_while(|&b| b == b'.').count();
+        let tail = module[dots..].replace('.', "/");
+        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+        for _ in 1..dots {
+            parts.pop();
+        }
+        parts.extend(tail.split('/').filter(|s| !s.is_empty()));
+        return parts.join("/");
+    }
+    module.replace('.', "/")
 }
 
 fn flow_kind_str(k: scc_core::FlowKind) -> &'static str {
@@ -2415,6 +2653,30 @@ mod tests {
         assert!(!body.contains("OUTSIDE_SECRET"), "{body}");
         assert!(!body.contains("/etc/passwd"), "{body}");
         assert!(!body.contains("secret.py"), "{body}");
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn component_short_truncates_on_char_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let long = "日本語".repeat(60);
+        let id = "component:long";
+        store
+            .insert_entity(&Entity::new(id, kinds::COMPONENT, long.as_str()), &[])
+            .unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let short = component_short(&ctx.view, id);
+        assert!(short.contains("… (+1 dirs)"), "{short}");
+        assert!(short.starts_with("日本語"), "{short}");
     }
 
     #[test]
@@ -2594,13 +2856,23 @@ mod tests {
         store
             .insert_entity(&te, &["tests/test_state.py".into()])
             .unwrap();
+        let test_sym = scc_core::symbol_id(
+            store.repo_id.as_str(),
+            "tests/test_state.py",
+            "test_orders_state",
+        );
+        let mut ts = Entity::new(&test_sym, kinds::SYMBOL, "test_orders_state");
+        ts.attr("file", serde_json::json!("tests/test_state.py"));
+        store
+            .insert_entity(&ts, &["tests/test_state.py".into()])
+            .unwrap();
         store
             .insert_test(
                 &tid,
                 "test_orders_state",
                 "tests/test_state.py",
                 "unit",
-                None,
+                Some("test_orders_state"),
             )
             .unwrap();
         store
@@ -2619,7 +2891,7 @@ mod tests {
             .insert_relationship(
                 &Relationship::new(
                     "rel:rd",
-                    tid.clone(),
+                    test_sym.clone(),
                     scc_core::predicates::READS,
                     st.clone(),
                     Provenance::Extracted,
@@ -2667,13 +2939,23 @@ mod tests {
         store
             .insert_entity(&te, &["tests/test_store.py".into()])
             .unwrap();
+        let test_sym = scc_core::symbol_id(
+            store.repo_id.as_str(),
+            "tests/test_store.py",
+            "test_orders_store",
+        );
+        let mut ts = Entity::new(&test_sym, kinds::SYMBOL, "test_orders_store");
+        ts.attr("file", serde_json::json!("tests/test_store.py"));
+        store
+            .insert_entity(&ts, &["tests/test_store.py".into()])
+            .unwrap();
         store
             .insert_test(
                 &tid,
                 "test_orders_store",
                 "tests/test_store.py",
                 "unit",
-                None,
+                Some("test_orders_store"),
             )
             .unwrap();
         store
@@ -2692,7 +2974,7 @@ mod tests {
             .insert_relationship(
                 &Relationship::new(
                     "rel:rd-store",
-                    tid.clone(),
+                    test_sym.clone(),
                     scc_core::predicates::READS,
                     st.clone(),
                     Provenance::Extracted,
@@ -2809,7 +3091,7 @@ mod tests {
             crate::ContextSettings::default(),
             Vec::new(),
         );
-        let pack = impact(&ctx, &["src/a.py".into()], &[], None, 50_000, false);
+        let pack = impact(&ctx, &["src/a.py".into()], &[], None, 50_000, false).unwrap();
         assert!(
             pack.content.contains("FORGOTTEN PARTNERS"),
             "missing section: {}",
@@ -2823,6 +3105,44 @@ mod tests {
             pack.content
         );
         assert!(pack.content.contains("historical; not EXTRACTED impact"));
+    }
+
+    #[test]
+    // trace:exempt reason=unit-test
+    fn impact_pack_bad_diff_base_fails_instead_of_low_risk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        fn git(root: &std::path::Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "SCC Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("src/a.py"), "a = 1\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "one"]);
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let err = impact(&ctx, &[], &[], Some("nope"), 50_000, false)
+            .expect_err("unknown ref must not produce a LOW-risk pack");
+        assert!(err.contains("unknown revision 'nope'"), "{err}");
     }
 
     #[test]
@@ -2962,6 +3282,88 @@ mod tests {
         let err = crate::structural_source::resolve_handle_to_path(&root, &stale).unwrap_err();
         assert!(err.contains("stale"), "{err}");
     }
+    fn component_entity(store: &Store, name: &str, paths: &[&str]) -> Entity {
+        let mut e = Entity::new(
+            scc_core::entity_id(store.repo_id.as_str(), kinds::COMPONENT, name),
+            kinds::COMPONENT,
+            name,
+        );
+        let owned: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        e.attr(
+            "implementation",
+            serde_json::json!({"paths": owned, "symbols": []}),
+        );
+        e
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.component-member-path verifies=REQ-SCC-CTX exercises=impl.scc.packs.component-member-path-resolve
+    fn component_context_resolves_member_paths() {
+        // #24: the generated `a+b` name changes when a member is added, so
+        // a component must be addressable by any member path — not only by
+        // the exact joined string.
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        store
+            .replace_components(&[
+                component_entity(
+                    &store,
+                    "src/flask+src/flask/sansio+tests",
+                    &["src/flask", "src/flask/sansio", "tests"],
+                ),
+                component_entity(&store, "root", &["root"]),
+            ])
+            .unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        // exact name still resolves without a resolution warning
+        let exact = component(&ctx, "src/flask+src/flask/sansio+tests", 50_000, false);
+        assert!(
+            !exact.content.contains("COMPONENT NOT FOUND"),
+            "exact name resolves: {}",
+            exact.content
+        );
+        assert!(
+            !exact.warnings.iter().any(|w| w.contains("resolved member path")),
+            "exact name needs no resolution note: {:?}",
+            exact.warnings
+        );
+        // member dir, nested member dir, and file inside a member all
+        // resolve to the glued component with an honest warning
+        for q in ["src/flask", "src/flask/sansio", "tests", "src/flask/app.py"] {
+            let pack = component(&ctx, q, 50_000, false);
+            assert!(
+                !pack.content.contains("COMPONENT NOT FOUND"),
+                "member path '{q}' resolves: {}",
+                pack.content
+            );
+            assert!(
+                pack.entity_ids.iter().any(|id| id.contains("src")),
+                "member path '{q}' lands on the glued component: {:?}",
+                pack.entity_ids
+            );
+            assert!(
+                pack.warnings.iter().any(|w| w.contains(q)),
+                "member path '{q}' is disclosed: {:?}",
+                pack.warnings
+            );
+        }
+        // unknown paths still miss honestly
+        let miss = component(&ctx, "src/unknown", 50_000, false);
+        assert!(
+            miss.content.contains("COMPONENT NOT FOUND"),
+            "unknown member path still misses: {}",
+            miss.content
+        );
+    }
+
 
     #[test]
     // trace:v1 id=test.scc.context.render-hard-cap verifies=REQ-SCC-CTX exercises=impl.scc.packs
@@ -2983,6 +3385,384 @@ mod tests {
         assert!(outcome.hard_truncated, "hard path must engage");
         assert!(!outcome.dropped_sections.is_empty(), "drops must be recorded");
         assert!(!outcome.exceeded_soft_budget, "fit must hold");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.component-owns-structured verifies=REQ-SCC-CTX exercises=impl.scc.packs
+    fn component_owns_renders_structured_claim_targets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let target_id = scc_core::entity_id(
+            store.repo_id.as_str(),
+            kinds::DATA_STORE,
+            "orders_db",
+        );
+        store
+            .insert_entity(
+                &Entity::new(&target_id, kinds::DATA_STORE, "orders_db"),
+                &["src/orders.py".into()],
+            )
+            .unwrap();
+        let mut comp = Entity::new(
+            scc_core::entity_id(store.repo_id.as_str(), kinds::COMPONENT, "orders"),
+            kinds::COMPONENT,
+            "orders",
+        );
+        comp.attr(
+            "owns",
+            serde_json::json!([{
+                "target": target_id,
+                "provenance": "EXTRACTED",
+                "confidence": 1.0,
+                "evidence": []
+            }]),
+        );
+        comp.attr(
+            "implementation",
+            serde_json::json!({"paths": ["src/orders.py"], "symbols": []}),
+        );
+        store.replace_components(&[comp]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let pack = component(&ctx, "orders", 50_000, false);
+        assert!(
+            pack.content.contains("orders_db"),
+            "structured owns claim must render target: {}",
+            pack.content
+        );
+        assert!(
+            !pack.content.contains("# OWNS\n(none)"),
+            "structured owns claim rendered as empty: {}",
+            pack.content
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.flow-evidence-ids verifies=REQ-SCC-CTX exercises=impl.scc.packs
+    fn flow_evidence_summary_counts_step_evidence_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        store
+            .insert_evidence(&scc_core::Evidence::source(
+                "evidence:flow-step",
+                "src/app.py",
+            ))
+            .unwrap();
+        let flow_entity = scc_core::Flow {
+            id: "flow:demo".into(),
+            kind: scc_core::FlowKind::Sequence,
+            name: "demo".into(),
+            trigger: Some("GET /demo".into()),
+            steps: vec![scc_core::FlowStep {
+                id: "step:1".into(),
+                order: 1,
+                actor: "component:svc".into(),
+                operation: "handle".into(),
+                condition: None,
+                r#async: None,
+                timeout_ms: None,
+                retry_policy: None,
+                failure_outcome: None,
+                provenance: Some(Provenance::Extracted),
+                evidence: vec!["evidence:flow-step".into()],
+            }],
+            attributes: Default::default(),
+        };
+        store.replace_flows(&[flow_entity]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let pack = flow(&ctx, "flow:demo", 50_000, false);
+        assert!(
+            pack.content.contains("Evidence: 1 SOURCE"),
+            "{}",
+            pack.content
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.resolve-module-ref verifies=REQ-tests-to-run-reasons exercises=impl.scc.context.tests-to-run
+    fn resolve_module_ref_mirrors_relative_and_dotted_imports() {
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", ".models"),
+            "tests/models"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/sub/test_a.py", "..models"),
+            "tests/models"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", "./helpers"),
+            "tests/helpers"
+        );
+        assert_eq!(
+            resolve_module_ref("tests/test_a.py", "../src/a"),
+            "src/a"
+        );
+        assert_eq!(resolve_module_ref("tests/test_a.py", "src.a"), "src/a");
+        assert_eq!(
+            import_targets(
+                "tests/test_a.py",
+                ".",
+                &[("models".into(), "models".into())],
+                "member"
+            ),
+            vec!["tests".to_string(), "tests/models".to_string()]
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.tests-to-run-relative-imports verifies=REQ-tests-to-run-reasons exercises=impl.scc.context.tests-to-run
+    fn tests_to_run_resolves_package_relative_member_imports() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let sid = "s:model".to_string();
+        let tid = "t:relative".to_string();
+        let mut se = Entity::new(&sid, kinds::SYMBOL, "Order");
+        se.attr("file", serde_json::json!("tests/models.py"));
+        store.insert_entity(&se, &["tests/models.py".into()]).unwrap();
+        store
+            .insert_test(&tid, "test_orders", "tests/test_a.py", "unit", None)
+            .unwrap();
+        store
+            .insert_imports(
+                "tests/test_a.py",
+                &[(
+                    ".".into(),
+                    vec![("models".into(), "models".into())],
+                    1,
+                    "member".into(),
+                )],
+            )
+            .unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let affected: HashSet<&String> = [&sid].into_iter().collect();
+        let found = collect_tests_to_run(&ctx, &affected, &BTreeSet::new(), &BTreeSet::new());
+        let reasons = found
+            .get(&tid)
+            .expect("package-relative member import must list the test");
+        assert!(reasons.contains("import"));
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.tests-to-run-state-subjects verifies=REQ-tests-to-run-reasons exercises=impl.scc.context.tests-to-run
+    fn tests_to_run_resolves_qualified_and_enclosing_state_subjects() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        let repo = store.repo_id.clone();
+        let file = "tests/test_state.py";
+        let comp = "comp:orders";
+        let st = "state:orders_db";
+        store
+            .insert_entity(&Entity::new(comp, kinds::COMPONENT, "orders"), &[file.into()])
+            .unwrap();
+        store
+            .insert_entity(&Entity::new(st, kinds::STATE, "orders_db"), &[file.into()])
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:owns-state",
+                    comp,
+                    scc_core::predicates::OWNS,
+                    st,
+                    Provenance::Extracted,
+                ),
+                file,
+            )
+            .unwrap();
+
+        // Qualified test-method symbol: row symbol is unqualified.
+        let tid_qual = "t:qualified";
+        let mut te_qual = Entity::new(tid_qual, kinds::TEST, "test_qualified");
+        te_qual.attr("file", serde_json::json!(file));
+        store.insert_entity(&te_qual, &[file.into()]).unwrap();
+        let qual_sym = scc_core::symbol_id(&repo, file, "TestSuite.test_qualified");
+        let mut qs = Entity::new(&qual_sym, kinds::SYMBOL, "TestSuite.test_qualified");
+        qs.attr("file", serde_json::json!(file));
+        store.insert_entity(&qs, &[file.into()]).unwrap();
+        store
+            .insert_test(
+                tid_qual,
+                "test_qualified",
+                file,
+                "unit",
+                Some("test_qualified"),
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:read-qualified",
+                    qual_sym,
+                    scc_core::predicates::READS,
+                    st,
+                    Provenance::Extracted,
+                ),
+                file,
+            )
+            .unwrap();
+
+        // Enclosing-caller symbol matched by the test's source line.
+        let tid_enc = "t:enclosing";
+        let mut te_enc = Entity::new(tid_enc, kinds::TEST, "test_inner");
+        te_enc.attr("file", serde_json::json!(file));
+        let mut ev = scc_core::Evidence::source("ev:test-enclosing", file);
+        ev.start_line = Some(5);
+        store.insert_evidence(&ev).unwrap();
+        te_enc.evidence.push("ev:test-enclosing".into());
+        store.insert_entity(&te_enc, &[file.into()]).unwrap();
+        let enc_sym = scc_core::symbol_id(&repo, file, "Suite.test_wrapper");
+        let mut es = Entity::new(&enc_sym, kinds::SYMBOL, "Suite.test_wrapper");
+        es.attr("file", serde_json::json!(file));
+        es.attr("start_line", serde_json::json!(1u32));
+        es.attr("end_line", serde_json::json!(10u32));
+        store.insert_entity(&es, &[file.into()]).unwrap();
+        store
+            .insert_test(
+                tid_enc,
+                "test_inner",
+                file,
+                "unit",
+                Some("test_inner"),
+            )
+            .unwrap();
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:read-enclosing",
+                    enc_sym,
+                    scc_core::predicates::WRITES,
+                    st,
+                    Provenance::Extracted,
+                ),
+                file,
+            )
+            .unwrap();
+
+        // File-level edge: only a symbol-less test row may claim it.
+        let file_id = scc_core::entity_id(&repo, kinds::FILE, file);
+        store
+            .insert_relationship(
+                &Relationship::new(
+                    "rel:read-file",
+                    file_id,
+                    scc_core::predicates::READS,
+                    st,
+                    Provenance::Extracted,
+                ),
+                file,
+            )
+            .unwrap();
+        let tid_bare = "t:bare";
+        store
+            .insert_test(
+                tid_bare,
+                "test_with_symbol",
+                file,
+                "unit",
+                Some("test_different"),
+            )
+            .unwrap();
+        let tid_file = "t:file";
+        store
+            .insert_test(tid_file, "test_no_symbol", file, "unit", None)
+            .unwrap();
+
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            Vec::new(),
+        );
+        let comps: BTreeSet<String> = [comp.to_string()].into_iter().collect();
+        let found = collect_tests_to_run(&ctx, &HashSet::new(), &comps, &BTreeSet::new());
+        assert!(
+            found
+                .get(tid_qual)
+                .is_some_and(|r| r.contains("state")),
+            "qualified test-method READS must list the test: {found:?}"
+        );
+        assert!(
+            found
+                .get(tid_enc)
+                .is_some_and(|r| r.contains("state")),
+            "enclosing-caller WRITES must list the test: {found:?}"
+        );
+        assert!(
+            found
+                .get(tid_bare)
+                .is_none_or(|r| !r.contains("state")),
+            "file-level access must not mark unrelated symbol-bearing tests: {found:?}"
+        );
+        assert!(
+            found
+                .get(tid_file)
+                .is_some_and(|r| r.contains("state")),
+            "symbol-less test may claim file-level access: {found:?}"
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.context.rank-exclusions-pack verifies=REQ-SCC-CTX exercises=impl.scc.rank,impl.scc.packs
+    fn task_pack_explains_stale_rank_exclusions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&dir.path().join("scc.db"), &root).unwrap();
+        store
+            .insert_evidence(&scc_core::Evidence::source("ev:stale", "src/stale.py"))
+            .unwrap();
+        let mut e = Entity::new("s:stale", kinds::SYMBOL, "handleList");
+        e.attr("file", serde_json::json!("src/stale.py"));
+        e.evidence.push("ev:stale".into());
+        store.insert_entity(&e, &["src/stale.py".into()]).unwrap();
+        let graph = scc_graph::RealityGraph::load(&store).unwrap();
+        let ctx = crate::ContextCompiler::new(
+            &store,
+            &graph,
+            crate::ContextSettings::default(),
+            vec!["src/stale.py".into()],
+        );
+        let pack = task(&ctx, "handleList", &[], &[], 100_000);
+        assert!(
+            pack.rank_exclusions
+                .iter()
+                .any(|e| e.id == "s:stale" && e.reason == "stale"),
+            "structured exclusion missing: {:?}",
+            pack.rank_exclusions
+        );
+        assert!(
+            pack.content.contains("ranking exclusion")
+                && pack.content.contains("s:stale")
+                && pack.content.contains("reason=stale"),
+            "task pack explanation missing: {}",
+            pack.content
+        );
     }
 
     #[test]

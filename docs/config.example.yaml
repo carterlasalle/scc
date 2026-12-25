@@ -33,13 +33,21 @@ inference:
 runtime:
   opentelemetry:
     enabled: false
+plugins:
+  # Deny-by-default: only listed plugin ids run. Empty enables nothing.
+  enabled: []
+  # Per-plugin config and explicit grants (narrow or revoke manifest permissions).
+  # config:
+  #   acme.example: {}
+  # grants:
+  #   acme.example: [repo.read, graph.contribute]
 integrations:
   serena: true
   beads: false          # import .beads/issues.jsonl; active beads enrich packs
   hindsight: false      # import lessons; they enrich packs below the IR line
   gitnexus: false
   narsil: false
-  context7_command: ""  # e.g. 'npx -y @upstash/context7-mcp' — external docs
+  context7_command: ""  # e.g. 'npx -y @upstash/context7-mcp' — external docs (argv-split, no shell)
 security:
   # NOTE: values are never ingested (references only), so there is no
   # redact-secrets knob by design; see docs/SECURITY.md.

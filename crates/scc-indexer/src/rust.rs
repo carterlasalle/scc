@@ -53,6 +53,7 @@ impl LanguageExtractor for RustExtractor {
         };
         let mut ctx = Ctx {
             module_name: facts::module_stem(&file.path),
+            path: file.path.clone(),
             ..Default::default()
         };
         self.walk(tree.root_node(), &mut ctx, src);
@@ -97,14 +98,27 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Case-insensitive byte search; returns index into the original string.
+/// Case-insensitive keyword search with identifier boundaries; returns index
+/// into the original string. `from` does not match `from_date` and `update`
+/// does not match `updated_rows`.
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     'outer: for i in 0..=(h.len() - n.len()) {
+        let end = i + n.len();
+        if !hay.is_char_boundary(i) || !hay.is_char_boundary(end) {
+            continue;
+        }
+        if i > 0 && hay[..i].chars().next_back().is_some_and(&ident) {
+            continue;
+        }
+        if end < hay.len() && hay[end..].chars().next().is_some_and(&ident) {
+            continue;
+        }
         for j in 0..n.len() {
             if !h[i + j].eq_ignore_ascii_case(&n[j]) {
                 continue 'outer;
@@ -511,6 +525,10 @@ struct Ctx {
     fn_binds: Vec<crate::model::FnBind>,
     /// `impl Trait for T` → (T, [Trait, ...]) for CHA.
     class_bases: Vec<(String, Vec<String>)>,
+    /// Repo-relative source path for stable field-binding keys.
+    path: String,
+    /// Store binding keys keyed by StoreRef fingerprint.
+    store_keys: std::collections::BTreeMap<String, String>,
 }
 
 // trace:exempt reason=internal-detail
@@ -599,6 +617,7 @@ impl Ctx {
             routes: Vec::new(),
             tests: self.tests,
             store_refs: self.store_refs,
+            store_keys: self.store_keys,
             retries: self.retries,
             entrypoints: self.entrypoints,
             cli_flags,
@@ -721,8 +740,9 @@ impl RustExtractor {
                 "line_comment" | "block_comment" => {
                     match strip_doc_marker(node_text(Some(*c), src)) {
                         Some(s) => doc_lines.push(s),
-                        // a plain comment breaks the doc run
-                        None => break,
+                        // plain comments (e.g. trace markers) do not break
+                        // the attribute/doc run
+                        None => continue,
                     }
                 }
                 "attribute_item" => attrs.push(*c),
@@ -1138,11 +1158,13 @@ impl RustExtractor {
             }
             "use_wildcard" => {
                 let t = clean(node_text(Some(node), src)); // `a::b::*` or `*`
-                let module = t.strip_suffix("::*").unwrap_or(&t).to_string();
-                let module = if prefix.is_empty() {
-                    module
+                let path = t.strip_suffix("::*").unwrap_or(&t);
+                let module = if path.is_empty() || path == "*" {
+                    prefix.to_string()
+                } else if prefix.is_empty() {
+                    path.to_string()
                 } else {
-                    join(prefix, &module)
+                    join(prefix, path)
                 };
                 if !module.is_empty() {
                     ctx.imports.push(Import {
@@ -1398,13 +1420,23 @@ impl RustExtractor {
             return;
         }
         // `self.conn.execute(...)`: unwrap the instance prefix.
-        if segs[0] == "self" && segs.len() >= 3 {
+        let is_field = segs[0] == "self" && segs.len() >= 3;
+        if is_field {
             segs.remove(0);
         }
         let store = segs[0].clone();
         if !STORE_RECEIVERS.contains(&store.as_str()) {
             return;
         }
+        let field_key = if is_field {
+            let owner = ctx
+                .caller()
+                .and_then(|c| c.split_once('.').map(|(t, _)| t.to_string()))
+                .unwrap_or_else(|| "self".to_string());
+            format!("rust:{}:field:{}:{}", ctx.path, owner, store)
+        } else {
+            String::new()
+        };
         let op_name = segs.last().unwrap().clone();
         let Some(op) = classify_op(&op_name) else {
             return;
@@ -1422,28 +1454,35 @@ impl RustExtractor {
             }
         }
         // SQL sniffing for execute-family ops overrides op + target
+        let caller = ctx.caller();
         if matches!(op_name.as_str(), "execute" | "executemany" | "executescript") {
             if let Some(sql) = first_string_arg(call, src) {
                 let (sniff_op, sniff_target) = sql_op_table(&sql);
-                ctx.store_refs.push(StoreRef {
-                    caller: ctx.caller(),
+                crate::model::push_store_ref(
+                    &mut ctx.store_refs,
+                    &mut ctx.store_keys,
+                    StoreRef { caller: caller.clone(),
                     technology: technology_for(&store),
                     store,
                     op: sniff_op,
                     target: sniff_target,
-                    line: call.start_position().row as u32 + 1,
-                });
+                    line: call.start_position().row as u32 + 1, },
+                    field_key,
+                );
                 return;
             }
         }
-        ctx.store_refs.push(StoreRef {
-            caller: ctx.caller(),
+        crate::model::push_store_ref(
+            &mut ctx.store_refs,
+            &mut ctx.store_keys,
+            StoreRef { caller,
             technology: technology_for(&store),
             store,
             op,
             target,
-            line: call.start_position().row as u32 + 1,
-        });
+            line: call.start_position().row as u32 + 1, },
+            field_key,
+        );
     }
 
     /// axum route/middleware registrations:
@@ -2540,6 +2579,27 @@ impl Svc {
         // unknown receivers are not flagged
         assert!(!refs.iter().any(|r| r.store == "client"));
         assert!(!refs.iter().any(|r| r.store == "svc"));
+
+        let fields = extract(
+            r#"struct S { conn: Conn }
+impl S {
+    fn a(&self) { self.conn.execute("SELECT 1"); }
+    fn b(&self) { self.conn.execute("SELECT 2"); }
+}
+"#,
+        );
+        assert_eq!(fields.store_refs.len(), 2, "{:?}", fields.store_refs);
+        let fk0 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[0]))
+            .cloned()
+            .unwrap();
+        let fk1 = fields
+            .store_keys
+            .get(&crate::model::store_ref_fingerprint(&fields.store_refs[1]))
+            .cloned()
+            .unwrap();
+        assert_eq!(fk0, fk1, "self.conn shares key across methods");
     }
 
     #[test]
@@ -3492,5 +3552,68 @@ fn mixed(v: Order, w: Invoice) {
             .find(|(c, _)| c == "C")
             .unwrap_or_else(|| panic!("C bases: {:?}", ef.class_bases));
         assert_eq!(row.1, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.extract.rust.issue65-comment-attrs verifies=REQ-SCC-IR exercises=impl.scc.extract.rust
+    fn issue65_plain_comment_does_not_break_attributes() {
+        // Build the trace-like comment at runtime so TraceLayer's line scanner
+        // does not index the fixture text as a real marker.
+        let fixture = format!(
+            "#[test]\n// {} id=test.demo\nfn marked() {{}}\n\n#[derive(Debug)]\n// note between attribute and item\nstruct Thing;\n",
+            "trace:v1"
+        );
+        let ef = extract(&fixture);
+        assert_eq!(ef.tests.len(), 1, "tests: {:?}", ef.tests);
+        assert_eq!(ef.tests[0].name, "marked");
+        assert!(
+            ef.facts.iter().any(|f| matches!(
+                f,
+                SemanticFact::Annotation { name, target }
+                    if name == "Debug" && target == "Thing"
+            )),
+            "derive annotation missing after plain comment: {:?}",
+            ef.facts
+        );
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.extract.rust.issue65-braced-wildcard verifies=REQ-SCC-IR exercises=impl.scc.extract.rust
+    fn issue65_braced_wildcard_use_module() {
+        let ef = extract("use a::b::{*};\n");
+        assert_eq!(ef.imports.len(), 1, "imports: {:?}", ef.imports);
+        assert_eq!(ef.imports[0].module, "a::b");
+    }
+
+    #[test]
+    // trace:v1 id=test.scc.extract.rust.issue65-sql-boundaries verifies=REQ-SCC-IR exercises=impl.scc.extract.rust
+    fn issue65_sql_keyword_word_boundaries() {
+        let ef = extract(
+            r#"fn q(conn: &str) {
+    conn.execute("SELECT from_date FROM users");
+    conn.execute("WITH updated_rows AS (SELECT id FROM events) SELECT * FROM updated_rows");
+}
+"#,
+        );
+        let refs: Vec<_> = ef
+            .store_refs
+            .iter()
+            .filter(|r| r.technology.as_deref() == Some("sql"))
+            .collect();
+        assert_eq!(refs.len(), 2, "refs: {:?}", ef.store_refs);
+        assert_eq!(refs[0].op, StoreOp::Query);
+        assert_eq!(
+            refs[0].target.as_deref(),
+            Some("users"),
+            "from_date must not yield a phantom table"
+        );
+        assert_eq!(refs[1].op, StoreOp::Query, "updated_rows CTE is not an UPDATE");
+        assert_eq!(
+            refs[1].target.as_deref(),
+            Some("events"),
+            "CTE extraction must skip updated_rows"
+        );
+        assert!(find_ci("fromé", "from").is_none(), "Unicode identifier after keyword");
+        assert!(find_ci("éfrom", "from").is_none(), "Unicode identifier before keyword");
     }
 }

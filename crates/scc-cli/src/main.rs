@@ -77,7 +77,7 @@ enum Commands {
     /// Index the repository (cold on first run, incremental afterwards)
     Index {
         /// Only refresh these paths (watch/post-edit)
-        #[arg(long, num_args = 1.., value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         paths: Vec<String>,
         #[arg(long)]
         quiet: bool,
@@ -136,7 +136,6 @@ enum Commands {
         #[arg(long)]
         diff: Option<String>,
         /// Affected files
-        #[arg(value_delimiter = ' ')]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -186,7 +185,9 @@ enum Commands {
 
     /// Multi-repo system: semantic stitches across member checkouts
     System {
-        /// Member checkout roots (each already indexed)
+        /// Member checkout roots (each already indexed in-repo:
+        /// `<member>/.scc/scc.db`; a per-process `SCC_STATE_DIR` is not
+        /// consulted per member)
         #[arg(long, required = true)]
         member: Vec<PathBuf>,
         #[arg(long)]
@@ -233,6 +234,9 @@ enum Commands {
         /// Write to FILE instead of stdout
         #[arg(long)]
         out: Option<String>,
+        /// Include per-symbol flow subgraphs (default: off — component graph only)
+        #[arg(long)]
+        flows: bool,
     },
 
     /// Local web viewer over the live index (loopback only)
@@ -327,7 +331,7 @@ enum Commands {
     /// Run the MCP server on stdio
     Mcp,
 
-    /// Structured JSON-RPC over stdio (SDK subprocess mode; never CLI text)
+    /// Structured operation RPC over stdio (SDK subprocess mode; never CLI text)
     Rpc {
         /// Force stdio mode (today the only mode)
         #[arg(long)]
@@ -712,7 +716,7 @@ enum ContextSub {
     /// the requested files, or of the files matched to a task goal
     Structural {
         /// Repository-relative file paths to render structurally
-        #[arg(long, value_delimiter = ' ', required_unless_present = "task")]
+        #[arg(long, num_args = 1.., required_unless_present = "task")]
         files: Vec<String>,
         /// Task goal: resolve to the matching files via the PPR->Surface
         /// pipeline (build_surface Task mode)
@@ -726,7 +730,7 @@ enum ContextSub {
     /// Task context pack for a goal
     Task {
         goal: String,
-        #[arg(long, value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -782,7 +786,7 @@ enum ContextSub {
     /// Subagent-scoped task pack (tight budget + scope boundaries)
     Subagent {
         goal: String,
-        #[arg(long, value_delimiter = ' ')]
+        #[arg(long, num_args = 1..)]
         files: Vec<String>,
         #[arg(long)]
         symbols: Vec<String>,
@@ -875,8 +879,11 @@ enum SetupSub {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Default SIGPIPE behavior: dying silently on `scc ... | head` is the
     // standard Unix contract; ignoring it makes println! panic on EPIPE.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     let cli = Cli::parse();
     let root = match cli.root.clone() {
@@ -976,8 +983,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::cmd_traverse(&root, kind.as_deref(), name.as_deref(), &from, &steps, limit)
         }
         Commands::Components => commands::cmd_list_components(&root),
-        Commands::Diagram { format, out } => {
-            commands::cmd_diagram(&root, &format, out.as_deref())
+        Commands::Diagram { format, out, flows } => {
+            commands::cmd_diagram(&root, &format, out.as_deref(), flows)
         }
         Commands::View { port, no_open } => commands::cmd_view(&root, port, no_open),
         Commands::Snap { out, max_chars, png, color } => {

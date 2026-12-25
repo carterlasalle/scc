@@ -357,37 +357,121 @@ pub fn sandbox_violations(m: &AdapterManifest) -> Vec<String> {
     out
 }
 
-/// Sandboxed subprocess spawn (SCC-225 enforcement): start `sh -c command`
-/// with a minimal environment — the parent's PATH, HOME, TMPDIR, LANG,
-/// LC_ALL, and `SCC_*` variables only, in deterministic order. Nothing else
-/// is inherited: API keys and other secrets sitting in the parent
-/// environment never reach the child. `cwd` (the repo root) becomes the
-/// child's working directory.
+/// SCC-prefixed variables explicitly approved for adapter subprocesses.
+/// Everything else `SCC_*` is withheld, even names/values a secret heuristic
+/// would not recognize (`SCC_CREDENTIALS`, `SCC_GITHUB_PAT`, `SCC_CONTEXT7_KEY`).
+const SANDBOX_APPROVED_SCC_ENV: &[&str] = &[];
+
+/// Sandboxed subprocess spawn (SCC-225 enforcement): split `command` into
+/// argv without a shell and start it with a minimal environment — the
+/// parent's PATH, HOME, TMPDIR, LANG, LC_ALL, and only explicitly approved
+/// non-secret `SCC_*` variables (currently none), in deterministic order.
+/// Shell operators (`;`, `|`, `$()`, backticks, redirection) stay literal
+/// argv text, never interpreted. Nothing else is inherited: API keys and
+/// unrecognized credentials sitting in the parent environment never reach
+/// the child. `cwd` (the repo root) becomes the child's working directory.
 ///
 /// HOME is kept because npx (the Context7 MCP launcher) caches packages
 /// under ~/.npm; without it every spawn would re-fetch from the network.
 // trace:v1 id=impl.scc.indexer.adapters.sandboxed-command work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
 pub fn sandboxed_command(command: &str, cwd: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(command).current_dir(cwd).env_clear();
+    let mut argv = split_command(command);
+    let program = if argv.is_empty() {
+        String::new()
+    } else {
+        argv.remove(0)
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(argv).current_dir(cwd).env_clear();
     for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
     }
-    // SCC_*: scc-controlled knobs (SCC_CONTEXT7_*, SCC_STATE_DIR, ...) are
-    // safe to propagate; sorted so the child environment is deterministic.
-    let mut scc_keys: Vec<String> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("SCC_"))
-        .map(|(k, _)| k)
+    // SCC_*: allowlist only; heuristic secret classification is not a
+    // boundary (unknown credential names must still be withheld).
+    let mut scc_vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| SANDBOX_APPROVED_SCC_ENV.contains(&k.as_str()))
         .collect();
-    scc_keys.sort();
-    for key in scc_keys {
-        if let Ok(v) = std::env::var(&key) {
-            cmd.env(key, v);
-        }
+    scc_vars.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, value) in scc_vars {
+        cmd.env(key, value);
     }
     cmd
+}
+
+/// Split a configured command line into argv without shell expansion.
+/// Supports single/double quotes; backslashes escape only whitespace/quotes
+/// outside quotes or `"` inside double quotes, preserving Windows path
+/// separators. Operators and expansions stay literal argv tokens.
+fn split_command(command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_progress = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_progress {
+                    args.push(std::mem::take(&mut cur));
+                    in_progress = false;
+                }
+            }
+            '\'' => {
+                in_progress = true;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        break;
+                    }
+                    cur.push(ch);
+                }
+            }
+            '"' => {
+                in_progress = true;
+                let mut escaped = false;
+                for ch in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                        if ch == '"' {
+                            cur.push('"');
+                        } else {
+                            // Preserve Windows separators: only \" is an escape.
+                            cur.push('\\');
+                            cur.push(ch);
+                        }
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        cur.push(ch);
+                    }
+                }
+                if escaped {
+                    cur.push('\\');
+                }
+            }
+            '\\' => {
+                in_progress = true;
+                match chars.next() {
+                    Some(ch) if ch.is_whitespace() || ch == '\'' || ch == '"' => cur.push(ch),
+                    Some(ch) => {
+                        cur.push('\\');
+                        cur.push(ch);
+                    }
+                    None => cur.push('\\'),
+                }
+            }
+            _ => {
+                in_progress = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_progress {
+        args.push(cur);
+    }
+    args
 }
 
 /// Aggregate result of one import run.
@@ -398,6 +482,32 @@ pub struct ImportReport {
     pub calls: usize,
     pub imports: usize,
     pub errors: usize,
+}
+
+/// Run an adapter's evidence writes and its Evidence epoch bump in one
+/// IMMEDIATE transaction: a mid-import failure rolls the writes back instead
+/// of leaving committed rows with a stale epoch, and concurrent imports are
+/// serialized.
+pub(crate) fn atomic_import<T>(
+    store: &Store,
+    label: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    store
+        .batch_begin()
+        .map_err(|e| format!("{label}: begin: {e}"))?;
+    match f() {
+        Ok(v) => {
+            store
+                .batch_end()
+                .map_err(|e| format!("{label}: commit: {e}"))?;
+            Ok(v)
+        }
+        Err(e) => {
+            store.batch_abort();
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -414,13 +524,56 @@ fn roles_of(v: &Value) -> u64 {
     v.get("symbol_roles").and_then(Value::as_u64).unwrap_or(0)
 }
 
-// trace:v1 id=impl.scc.indexer.adapters.range-of work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
-fn range_of(v: &Value) -> Option<(u64, u64)> {
-    let a = v.get("range")?.as_array()?;
-    if a.len() < 2 {
-        return None;
+/// SCIP source range in line/character coordinates.
+///
+/// SCIP encodes `range` as `[startLine, startChar, endChar]` for a
+/// single-line range or `[startLine, startChar, endLine, endChar]` for a
+/// multi-line range. Positions are compared lexicographically through a
+/// monotonic `u128` key so span arithmetic can never underflow.
+// trace:exempt reason=internal-detail
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScipRange {
+    start_line: u64,
+    start_char: u64,
+    end_line: u64,
+    end_char: u64,
+}
+
+impl ScipRange {
+    fn start_key(self) -> u128 {
+        ((self.start_line as u128) << 64) | self.start_char as u128
     }
-    Some((a[0].as_u64()?, a[1].as_u64()?))
+
+    fn end_key(self) -> u128 {
+        ((self.end_line as u128) << 64) | self.end_char as u128
+    }
+
+    fn contains(self, other: ScipRange) -> bool {
+        self.start_key() <= other.start_key() && other.end_key() <= self.end_key()
+    }
+
+    fn span(self) -> u128 {
+        self.end_key().saturating_sub(self.start_key())
+    }
+}
+
+// trace:v1 id=impl.scc.indexer.adapters.range-of work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+fn range_of(v: &Value) -> Option<ScipRange> {
+    let a = v.get("range")?.as_array()?;
+    let start_line = a.first()?.as_u64()?;
+    let start_char = a.get(1)?.as_u64()?;
+    let (end_line, end_char) = match a.len() {
+        3 => (start_line, a[2].as_u64()?),
+        4 => (a[2].as_u64()?, a[3].as_u64()?),
+        _ => return None,
+    };
+    let range = ScipRange {
+        start_line,
+        start_char,
+        end_line,
+        end_char,
+    };
+    (range.start_key() <= range.end_key()).then_some(range)
 }
 
 /// SCIP definition flag: roles include DEFINITION (0x1), or any relationship
@@ -615,9 +768,9 @@ struct ScipDoc {
     file: String,
     file_id: String,
     /// (symbol, range, entity id) — definition occurrences in this document.
-    defs: Vec<(String, (u64, u64), String)>,
+    defs: Vec<(String, ScipRange, String)>,
     /// (symbol, range) — reference/read occurrences in this document.
-    refs: Vec<(String, (u64, u64))>,
+    refs: Vec<(String, ScipRange)>,
     /// Referenced symbols from non-definition `symbols` entries (imports).
     imports: Vec<String>,
 }
@@ -628,8 +781,14 @@ struct ScipDoc {
 pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("scip: cannot read {}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("scip: invalid JSON in {}: {e}", path.display()))?;
+    import_scip_text(store, &text, &path.to_string_lossy())
+}
+
+/// SCIP import from already-read text; `source` is persisted as provenance.
+// trace:v1 id=impl.scc.indexer.adapters.import-scip-text work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+pub fn import_scip_text(store: &Store, text: &str, source: &str) -> Result<ImportReport, String> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("scip: invalid JSON in {source}: {e}"))?;
     let root = root
         .as_object()
         .ok_or("scip: top-level JSON must be an object")?;
@@ -642,14 +801,16 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    atomic_import(store, "scip", || {
     let mut report = ImportReport::default();
+    let mut persisted = false;
     let mut created: HashSet<String> = HashSet::new();
     let mut defs: HashMap<String, ScipDef> = HashMap::new();
     let mut docs: Vec<ScipDoc> = Vec::new();
     let mut call_edges: HashSet<(String, String)> = HashSet::new();
     let mut import_edges: HashSet<(String, String)> = HashSet::new();
     let mut external_created: HashSet<String> = HashSet::new();
-    let source = path.to_string_lossy().to_string();
+    let source = source.to_string();
 
     let documents = root
         .get("documents")
@@ -683,6 +844,7 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
         store
             .insert_entity(&fe, std::slice::from_ref(&source))
             .map_err(|e| format!("scip: entity: {e}"))?;
+        persisted = true;
 
         let mut doc = ScipDoc {
             file: file.to_string(),
@@ -849,8 +1011,8 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
             let subject = doc
                 .defs
                 .iter()
-                .filter(|(_, (s, e), _)| *s <= range.0 && range.1 <= *e)
-                .min_by_key(|(_, (s, e), _)| e - s)
+                .filter(|(_, def_range, _)| def_range.contains(*range))
+                .min_by_key(|(_, def_range, _)| def_range.span())
                 .map(|(_, _, id)| id.clone())
                 .unwrap_or_else(|| doc.file_id.clone());
             if !call_edges.insert((subject.clone(), target.entity.clone())) {
@@ -876,7 +1038,13 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("scip: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -892,15 +1060,23 @@ pub fn import_scip(store: &Store, path: &Path) -> Result<ImportReport, String> {
 pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("ccg: cannot read {}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("ccg: invalid JSON in {}: {e}", path.display()))?;
+    import_ccg_text(store, &text, &path.to_string_lossy())
+}
+
+/// CCG import from already-read text; `source` is persisted as provenance.
+// trace:v1 id=impl.scc.indexer.adapters.import-ccg-text work=WORK-trace-layer-adapter-for-system-ir satisfies=REQ-SCC-IR
+pub fn import_ccg_text(store: &Store, text: &str, source: &str) -> Result<ImportReport, String> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|e| format!("ccg: invalid JSON in {source}: {e}"))?;
     let root = root
         .as_object()
         .ok_or("ccg: top-level JSON must be an object")?;
 
     let repo = &store.repo_id;
+    atomic_import(store, "ccg", || {
     let mut report = ImportReport::default();
-    let source = path.to_string_lossy().to_string();
+    let mut persisted = false;
+    let source = source.to_string();
     let layers = root
         .get("layers")
         .and_then(Value::as_object)
@@ -940,6 +1116,7 @@ pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
             store
                 .insert_entity(&e, std::slice::from_ref(&source))
                 .map_err(|e| format!("ccg: entity: {e}"))?;
+            persisted = true;
         }
     }
 
@@ -984,6 +1161,7 @@ pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
             store
                 .insert_symbol(file, name, kind, None, 0, 0, true, None)
                 .map_err(|e| format!("ccg: symbol row: {e}"))?;
+            persisted = true;
             by_id.entry(id.clone()).or_insert_with(|| id.clone());
             by_name.entry(name.to_string()).or_insert_with(|| id.clone());
             report.symbols += 1;
@@ -1047,7 +1225,13 @@ pub fn import_ccg(store: &Store, path: &Path) -> Result<ImportReport, String> {
         }
     }
 
+    if persisted || report.symbols > 0 || report.calls > 0 || report.imports > 0 {
+        store
+            .bump_epoch(scc_store::ModelEpochKind::Evidence)
+            .map_err(|e| format!("ccg: bump evidence epoch: {e}"))?;
+    }
     Ok(report)
+    })
 }
 
 #[cfg(test)]
@@ -1126,9 +1310,9 @@ mod tests {
           "language": "python",
           "relative_path": "a/util.py",
           "occurrences": [
-            {"range": [0, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 1},
-            {"range": [100, 130], "symbol": "scip-python python pkg a util#other", "symbol_roles": 1},
-            {"range": [105, 125], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 2}
+            {"range": [0, 0, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 1},
+            {"range": [10, 0, 30], "symbol": "scip-python python pkg a util#other", "symbol_roles": 1},
+            {"range": [10, 4, 12], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 2}
           ],
           "symbols": [
             {"symbol": "scip-python python pkg a util#helper", "documentation": ["Helper doc."],
@@ -1142,9 +1326,9 @@ mod tests {
           "language": "python",
           "relative_path": "b/main.py",
           "occurrences": [
-            {"range": [0, 30], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 1},
-            {"range": [5, 20], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 2},
-            {"range": [6, 19], "symbol": "scip-python python pkg a util#other", "symbol_roles": 4}
+            {"range": [0, 0, 60], "symbol": "scip-python python pkg b main#use_it", "symbol_roles": 1},
+            {"range": [0, 5, 15], "symbol": "scip-python python pkg a util#helper", "symbol_roles": 2},
+            {"range": [0, 20, 30], "symbol": "scip-python python pkg a util#other", "symbol_roles": 4}
           ],
           "symbols": [
             {"symbol": "scip-python python pkg b main#use_it",
@@ -1273,9 +1457,9 @@ mod tests {
               "documents": [
                 {"language": "python", "relative_path": "x.py",
                  "occurrences": [
-                   {"range": [0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 1},
-                   {"range": [40, 55], "symbol": "scip-python python pkg nowhere#thing", "symbol_roles": 2},
-                   {"range": [60, 70], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 2}
+                   {"range": [0, 0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 1},
+                   {"range": [40, 0, 15], "symbol": "scip-python python pkg nowhere#thing", "symbol_roles": 2},
+                   {"range": [60, 0, 10], "symbol": "scip-python python pkg x#local_fn", "symbol_roles": 2}
                  ],
                  "symbols": [{"symbol": "scip-python python pkg x#local_fn",
                               "relationships": [{"symbol": "scip-python python pkg x#local_fn", "is_definition": true, "symbol_roles": 1}]}],
@@ -1312,6 +1496,50 @@ mod tests {
             .unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].provenance, Provenance::Resolved);
+    }
+
+    #[test]
+    fn scip_ranges_use_line_and_column_without_underflow() {
+        let (store, dir) = store();
+        let p = write(
+            &dir,
+            "line_column.scip",
+            r#"{
+              "metadata": {"tool": {"name": "scip-python", "version": "1.2.3"}},
+              "documents": [
+                {"language": "python", "relative_path": "r.py",
+                 "occurrences": [
+                   {"range": [10, 2, 5], "symbol": "scip-python python pkg r#outer", "symbol_roles": 1},
+                   {"range": [20, 0, 5], "symbol": "scip-python python pkg r#callee", "symbol_roles": 1},
+                   {"range": [10, 2, 4], "symbol": "scip-python python pkg r#callee", "symbol_roles": 2}
+                 ],
+                 "symbols": [
+                   {"symbol": "scip-python python pkg r#outer", "relationships": [{"symbol": "scip-python python pkg r#outer", "is_definition": true, "symbol_roles": 1}]},
+                   {"symbol": "scip-python python pkg r#callee", "relationships": [{"symbol": "scip-python python pkg r#callee", "is_definition": true, "symbol_roles": 1}]}
+                 ]}
+              ]
+            }"#,
+        );
+
+        let rep = import_scip(&store, &p).unwrap();
+        assert_eq!(
+            rep,
+            ImportReport {
+                symbols: 2,
+                calls: 1,
+                imports: 0,
+                errors: 0
+            }
+        );
+        let outer = symbol_id("repo", "r.py", "outer");
+        let callee = symbol_id("repo", "r.py", "callee");
+        assert_eq!(
+            store
+                .relationships_between(&outer, predicates::CALLS, &callee)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1471,5 +1699,31 @@ mod tests {
         assert_eq!(rep.symbols, 2);
         // "d" unresolved -> external_api call edge
         assert_eq!(rep.calls, 1);
+    }
+
+    #[test]
+    fn split_command_preserves_windows_paths_and_quotes() {
+        assert_eq!(
+            super::split_command(
+                r#""C:\Program Files\node.exe" --config C:\Users\me\config.json"#
+            ),
+            vec![
+                r"C:\Program Files\node.exe".to_string(),
+                "--config".to_string(),
+                r"C:\Users\me\config.json".to_string()
+            ]
+        );
+        assert_eq!(
+            super::split_command(r#"python3 foo\ bar.py"#),
+            vec!["python3".to_string(), "foo bar.py".to_string()]
+        );
+        assert_eq!(
+            super::split_command(r#"\\server\share\tool.exe"#),
+            vec![r#"\\server\share\tool.exe"#.to_string()]
+        );
+        assert_eq!(
+            super::split_command("python3 \"a b\\c\""),
+            vec!["python3".to_string(), "a b\\c".to_string()]
+        );
     }
 }

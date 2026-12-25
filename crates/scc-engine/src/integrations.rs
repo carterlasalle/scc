@@ -159,15 +159,14 @@ pub fn doctor_report(
                     (false, None, false, format!("importer available (on-demand `scc import {}`)", d.id))
                 }
                 "gitnexus" => {
-                    let n = count_kind("symbol")
-                        + ev_by_extractor.get("gitnexus").copied().unwrap_or(0);
+                    let n = ev_by_extractor.get("gitnexus").copied().unwrap_or(0);
                     let cli = on_path("gitnexus");
                     (
                         config.integrations.gitnexus,
                         None,
                         n > 0 && config.integrations.gitnexus,
                         format!(
-                            "mode: file import; configured: {}; CLI detected: {}; symbol-ish evidence: {n}",
+                            "mode: file import; configured: {}; CLI detected: {}; gitnexus evidence: {n}",
                             config.integrations.gitnexus, cli
                         ),
                     )
@@ -205,25 +204,32 @@ pub fn doctor_report(
                 }
                 "context7" => {
                     let cfg = !config.integrations.context7_command.is_empty();
-                    let reach = if network {
-                        // Explicit opt-in only: never probed by default.
-                        Some(config.integrations.context7_command.contains("context7"))
+                    let mut detail: String = if cfg {
+                        "configured; handshake only under --network (never auto-downloads)".to_string()
+                    } else {
+                        "disabled (empty context7_command)".to_string()
+                    };
+                    let reach = if network && cfg {
+                        match scc_indexer::adapters::context7::probe(
+                            &config.integrations.context7_command,
+                            root,
+                        ) {
+                            Ok(()) => {
+                                detail = "configured; MCP handshake succeeded".into();
+                                Some(true)
+                            }
+                            Err(e) => {
+                                detail = format!("configured; probe failed: {e}");
+                                Some(false)
+                            }
+                        }
                     } else {
                         None
                     };
                     if cfg && reach == Some(false) {
                         warnings += 1;
                     }
-                    (
-                        cfg,
-                        reach,
-                        false,
-                        if cfg {
-                            "configured; handshake only under --network (never auto-downloads)".into()
-                        } else {
-                            "disabled (empty context7_command)".into()
-                        },
-                    )
+                    (cfg, reach, reach == Some(true), detail)
                 }
                 "lsp-pyright" => {
                     let bin = on_path("pyright") || on_path("basedpyright");
@@ -241,10 +247,22 @@ pub fn doctor_report(
                 }
                 "lsp-tsserver" => {
                     let bin = on_path("tsserver") || on_path("typescript-language-server");
-                    if !bin {
+                    // The binary alone is not enough: the server refuses
+                    // `initialize` without a usable TypeScript (workspace
+                    // install, `SCC_TSSERVER_PATH`, or server-bundled). Report
+                    // what `--resolve` needs; a present-but-unusable setup is
+                    // a warning, never a green check.
+                    let ts = scc_indexer::lsp_ts::typescript_status(root);
+                    let usable = scc_indexer::lsp_ts::find_typescript_server(root).is_some();
+                    if !bin || !usable {
                         warnings += 1;
                     }
-                    (true, if deep { Some(bin) } else { None }, bin, if bin { "binary on PATH (resolver available)".into() } else { "not installed".into() })
+                    let detail = if bin {
+                        format!("binary on PATH; {ts}")
+                    } else {
+                        format!("not installed; {ts}")
+                    };
+                    (true, if deep { Some(bin && usable) } else { None }, bin && usable, detail)
                 }
                 "runtime" => {
                     (false, None, false, "ingestion source available (`scc ingest`)".into())
@@ -281,17 +299,24 @@ pub fn doctor_report(
             });
         }
 
-        // Agent integrations: presence probes over install artifacts (local,
+        // Agent integrations: presence probes over installed artifacts (local,
         // offline). Hermes installs outside the repo, so absence is a note.
         let home = std::env::var_os("HOME").map(PathBuf::from);
+        let hermes_home = std::env::var_os("HERMES_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".hermes")));
         let agent_rows: Vec<DoctorAgent> = vec![
-            DoctorAgent { id: "omp".into(), present: root.join(".omp").is_dir() || root.join("plugins/omp/scc").is_dir(), detail: "repo .omp/ or plugin dir".into() },
-            DoctorAgent { id: "claude-code".into(), present: root.join("plugins/claude").is_dir(), detail: "repo plugin dir".into() },
+            DoctorAgent { id: "omp".into(), present: root.join(".omp/extensions/scc/index.ts").is_file(), detail: "project .omp extension".into() },
+            DoctorAgent { id: "claude-code".into(), present: root.join(".claude/hooks/scc").is_dir(), detail: "project .claude hooks".into() },
             DoctorAgent { id: "codex".into(), present: root.join("AGENTS.md").is_file(), detail: "AGENTS.md present".into() },
-            DoctorAgent { id: "opencode".into(), present: root.join("plugins/opencode").is_dir(), detail: "repo plugin dir".into() },
-            DoctorAgent { id: "hermes".into(), present: home.as_ref().map(|h| h.join(".hermes").is_dir()).unwrap_or(false) || root.join("plugins/hermes").is_dir(), detail: "home or repo plugin".into() },
-            DoctorAgent { id: "mcp-server".into(), present: root.join(".mcp.json").is_file() || root.join("opencode.json").is_file(), detail: "MCP config present".into() },
+            DoctorAgent { id: "opencode".into(), present: root.join(".opencode/opencode.json").is_file(), detail: "project .opencode config".into() },
+            DoctorAgent { id: "hermes".into(), present: hermes_home.as_ref().map(|h| h.join("plugins/scc").is_dir()).unwrap_or(false), detail: "~/.hermes/plugins/scc".into() },
+            DoctorAgent { id: "mcp-server".into(), present: root.join(".mcp.json").is_file() || root.join(".omp/mcp.json").is_file() || root.join(".opencode/opencode.json").is_file(), detail: "MCP config present".into() },
         ];
+        if dangling > 0 {
+            warnings += 1;
+        }
     Ok(DoctorReport {
         scc_version: scc_version.into(),
         revision: rev,
