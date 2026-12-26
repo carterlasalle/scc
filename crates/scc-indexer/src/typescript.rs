@@ -428,6 +428,7 @@ impl LanguageExtractor for TypeScriptExtractor {
                         caller: ctx.caller.clone(),
                         callee: callee.clone(),
                         line,
+                        column: Some(crate::callsite::typescript_token_column(&function)),
                         known_receiver: known_receiver(&function),
                         conditional,
                         lexical_order: *seq - 1,
@@ -2637,7 +2638,8 @@ fn collapse_ws(text: &str) -> String {
 
 /// Normalize a callee expression to single-line dotted text: whitespace is
 /// dropped around `.` (multi-line chains) and collapsed elsewhere.
-fn normalize_callee(text: &str) -> String {
+// trace:exempt reason=internal-detail
+pub(crate) fn normalize_callee(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut ws = false;
     let mut prev: Option<char> = None;
@@ -4390,6 +4392,21 @@ const up = "abc".toUpperCase();
         assert!(!save.returns_value);
         assert!(!persist.returns_value, "bare `await persist(...)` discards the result");
         assert!(!fanout.returns_value);
+    }
+
+    #[test]
+    fn call_columns_are_callee_token_byte_columns() {
+        let ef = extract(
+            "src/app.ts",
+            "export function f(a: A, b: B) {\n  const café = 1; a.m() + b.m();\n}\n",
+        );
+        let a = ef.calls.iter().find(|c| c.callee == "a.m").unwrap();
+        let b = ef.calls.iter().find(|c| c.callee == "b.m").unwrap();
+        assert_eq!(a.column, Some(21));
+        assert_eq!(b.column, Some(29));
+        let line = "  const café = 1; a.m() + b.m();";
+        assert_eq!(crate::callsite::utf16_column(line, 21), 20);
+        assert_eq!(crate::callsite::utf16_column(line, 29), 28);
     }
 
     #[test]

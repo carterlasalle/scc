@@ -11,6 +11,7 @@
 
 // trace:exempt reason=module-facade  # pub mod re-exports only; behavior traced per module
 pub mod adapters;
+mod callsite;
 pub mod bridges;
 pub mod cfamily;
 pub mod config;

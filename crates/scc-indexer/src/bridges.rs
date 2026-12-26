@@ -58,6 +58,7 @@ pub fn link_rpc_bridges(store: &Store) -> Result<usize, scc_store::StoreError> {
                 path: Some(path.to_string()),
                 symbol: Some(sym.name.clone()),
                 start_line: None,
+                start_column: None,
                 end_line: None,
                 revision: None,
                 content_hash: None,

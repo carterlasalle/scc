@@ -324,6 +324,7 @@ fn apply_plugin_upgrades(
             path: Some(file.to_string()),
             symbol: Some(obj.to_string()),
             start_line: Some(line as u32),
+            start_column: None,
             end_line: None,
             revision: None,
             content_hash: None,

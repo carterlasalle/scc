@@ -639,6 +639,7 @@ fn make_evidence(
         path: Some(path.to_string()),
         symbol: symbol.map(str::to_string),
         start_line: None,
+        start_column: None,
         end_line: None,
         revision: None,
         content_hash: None,

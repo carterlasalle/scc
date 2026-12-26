@@ -19,15 +19,17 @@
 //!   the reader thread forwards only responses and auto-replies to
 //!   server-initiated requests (capability registrations etc.).
 //! - The call-site position must sit on the callee name token (character 0 —
-//!   leading indentation — resolves to nothing), so the adapter locates the
-//!   callee text inside the source line.
+//!   leading indentation — resolves to nothing). The extractor records the
+//!   callee token's UTF-8 byte column on call-site evidence; the adapter
+//!   converts it to UTF-16 code units for LSP. Legacy evidence without a
+//!   column falls back to a parse-once tree-sitter index of the file.
 #![allow(clippy::too_many_arguments)]
 
-use crate::write::{evidence_id, rel_id};
+use crate::write::{call_evidence_id, rel_id};
 use scc_core::{resolution::confidence, Evidence, EvidenceType, Provenance, Relationship};
 use scc_store::Store;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,6 +67,13 @@ enum DefOutcome {
     Resolved(String, String),
     Empty,
     Error,
+}
+
+/// One resolved call site, grouped by its final RESOLVED edge id before the
+/// plan-wide commit.
+struct UpgradePlan {
+    new_rel: Relationship,
+    evidence: Vec<Evidence>,
 }
 
 /// JSON-RPC/LSP client driving one pyright language server process.
@@ -532,18 +541,8 @@ impl LspResolver {
         self.opened.insert(file.to_string());
     }
 
-    /// Locate the callee name token inside `line_text`; falls back to 0.
-    fn callee_char(line_text: &str, callee: &str) -> usize {
-        let needle = callee.rsplit('.').next().unwrap_or(callee);
-        if !needle.is_empty() {
-            if let Some(idx) = line_text.rfind(needle) {
-                return idx;
-            }
-        }
-        0
-    }
-
-    /// Query one call site and return the resolved target path + symbol name.
+    /// Query one call site (0-based `char` in UTF-16 code units) and return
+    /// the resolved target path + symbol name.
     /// `DefOutcome::Error` marks an LSP error response (counted as `errors`);
     /// `DefOutcome::Empty` marks null/degenerate/out-of-workspace results.
     fn definition_for(
@@ -551,19 +550,9 @@ impl LspResolver {
         store: &Store,
         file: &str,
         line: u32,
-        callee: &str,
+        char: usize,
     ) -> Result<DefOutcome, String> {
         self.open_file(store, file);
-        let line_text = std::fs::read_to_string(store.root.join(file))
-            .ok()
-            .map(|s| {
-                s.lines()
-                    .nth(line.saturating_sub(1) as usize)
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .unwrap_or_default();
-        let char = Self::callee_char(&line_text, callee);
 
         // Primary candidate: the LSP-spec 0-based position (evidence lines are
         // 1-based). The same-line character-0 fallback covers servers that
@@ -635,6 +624,18 @@ impl LspResolver {
             .filter(|r| r.predicate == scc_core::predicates::CALLS && r.provenance == Provenance::Extracted && rel_ids.contains(&r.id))
             .collect();
 
+        // Read the source once per file: recorded byte columns are converted
+        // to UTF-16 against the line; legacy evidence without a column uses a
+        // parse-once AST index (never a per-edge text search).
+        let source = std::fs::read_to_string(store.root.join(file)).unwrap_or_default();
+        let lines: Vec<&str> = source.lines().collect();
+        let mut legacy_sites: Option<Option<crate::callsite::CallSiteIndex>> = None;
+        // Per-(line, callee) occurrence among candidate edges: disambiguates
+        // legacy evidence when the same callee appears twice on one line.
+        let mut seen: HashMap<(u32, String), usize> = HashMap::new();
+        let mut plans: BTreeMap<String, UpgradePlan> = BTreeMap::new();
+        let mut old_ids: Vec<String> = Vec::new();
+
         for rel in &rels {
             let Some(ev_id) = rel.evidence.first() else {
                 out.unresolved += 1;
@@ -649,10 +650,58 @@ impl LspResolver {
                 continue;
             };
             let callee = ev.symbol.clone().unwrap_or_default();
+            let key = (line, callee.clone());
+            let occurrence = seen.get(&key).copied().unwrap_or(0);
+            seen.insert(key, occurrence + 1);
+            let byte_column = ev.start_column.or_else(|| {
+                let index = legacy_sites
+                    .get_or_insert_with(|| crate::callsite::CallSiteIndex::python(&source));
+                index
+                    .as_ref()
+                    .and_then(|i| i.byte_column(line, &callee, occurrence))
+            });
+            let line_text = lines
+                .get(line.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("");
+            let char = byte_column
+                .map(|c| crate::callsite::utf16_column(line_text, c))
+                .unwrap_or(0);
 
-            match self.definition_for(store, file, line, &callee)? {
+            match self.definition_for(store, file, line, char)? {
                 DefOutcome::Resolved(target_path, target_name) => {
-                    self.apply_upgrade(store, rel, file, &target_path, &target_name, &callee, line)?;
+                    let repo_id = store.repository().id;
+                    let new_object = scc_core::symbol_id(&repo_id, &target_path, &target_name);
+                    let new_id = rel_id(&["calls", &rel.subject, &new_object]);
+                    let new_ev = Evidence {
+                        id: call_evidence_id(file, &callee, line, byte_column),
+                        r#type: EvidenceType::Source,
+                        path: Some(file.to_string()),
+                        symbol: Some(callee.clone()),
+                        start_line: Some(line),
+                        start_column: byte_column,
+                        end_line: None,
+                        revision: None,
+                        content_hash: None,
+                        extractor: Some(LSP_EXTRACTOR.to_string()),
+                        extractor_version: Some(self.pyright_version.clone()),
+                    };
+                    let plan = plans.entry(new_id.clone()).or_insert_with(|| UpgradePlan {
+                        new_rel: Relationship::new(
+                            new_id,
+                            rel.subject.clone(),
+                            scc_core::predicates::CALLS,
+                            new_object,
+                            Provenance::Resolved,
+                        )
+                        .with_confidence(confidence::LSP_EXACT),
+                        evidence: Vec::new(),
+                    });
+                    if !plan.evidence.iter().any(|e| e.id == new_ev.id) {
+                        plan.new_rel.evidence.push(new_ev.id.clone());
+                        plan.evidence.push(new_ev);
+                    }
+                    old_ids.push(rel.id.clone());
                     out.upgraded += 1;
                 }
                 DefOutcome::Error => {
@@ -664,6 +713,7 @@ impl LspResolver {
                 }
             }
         }
+        self.apply_upgrade(store, file, &old_ids, &plans)?;
         Ok(out)
     }
 
@@ -671,45 +721,32 @@ impl LspResolver {
     fn apply_upgrade(
         &self,
         store: &Store,
-        rel: &Relationship,
         file: &str,
-        target_path: &str,
-        target_name: &str,
-        callee: &str,
-        line: u32,
+        old_ids: &[String],
+        plans: &BTreeMap<String, UpgradePlan>,
     ) -> Result<(), String> {
-        let repo_id = store.repository().id;
-        let new_object = scc_core::symbol_id(&repo_id, target_path, target_name);
-        let ev = Evidence {
-            id: evidence_id(file, "call", callee, line),
-            r#type: EvidenceType::Source,
-            path: Some(file.to_string()),
-            symbol: Some(callee.to_string()),
-            start_line: Some(line),
-            end_line: None,
-            revision: None,
-            content_hash: None,
-            extractor: Some(LSP_EXTRACTOR.to_string()),
-            extractor_version: Some(self.pyright_version.clone()),
-        };
-        store.insert_evidence(&ev).map_err(|e| e.to_string())?;
-        // Remove the EXTRACTED edge (its id encodes the old object), then
-        // insert the RESOLVED edge under the id scheme from crate::write.
-        store
-            .delete_relationship(&rel.id)
-            .map_err(|e| e.to_string())?;
-        let new_rel = Relationship::new(
-            rel_id(&["calls", &rel.subject, &new_object]),
-            rel.subject.clone(),
-            scc_core::predicates::CALLS,
-            new_object,
-            Provenance::Resolved,
-        )
-        .with_confidence(confidence::LSP_EXACT)
-        .with_evidence(vec![ev.id.clone()]);
-        store
-            .insert_relationship(&new_rel, file)
-            .map_err(|e| e.to_string())?;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        // Commit the whole plan so resolution order cannot clobber another
+        // call site's edge: an old EXTRACTED edge is removed only when no
+        // resolved call site targets it; when a target is shared, the
+        // RESOLVED edge replaces the old row in place with combined evidence.
+        for old_id in old_ids {
+            if !plans.contains_key(old_id) {
+                store
+                    .delete_relationship(old_id)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        for plan in plans.values() {
+            for ev in &plan.evidence {
+                store.insert_evidence(ev).map_err(|e| e.to_string())?;
+            }
+            store
+                .insert_relationship(&plan.new_rel, file)
+                .map_err(|e| e.to_string())?;
+        }
         // semantic truth changed — epoch-keyed context caches must miss
         store
             .bump_epoch(scc_store::ModelEpochKind::Semantic)
@@ -779,8 +816,15 @@ fn find_containing_symbol(store: &Store, file: &str, line: u32) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::evidence_id;
     use scc_core::entity_id;
     use scc_core::kinds;
+
+    #[cfg(unix)]
+    type MockAnswer =
+        std::sync::Arc<dyn Fn(u64, u64) -> Option<(String, u64)> + Send + Sync>;
+    #[cfg(unix)]
+    type QueryLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 
     // ---------------------------------------------------------------
     // wire protocol
@@ -943,6 +987,249 @@ mod tests {
         assert!(!rels.iter().any(|r| r.provenance == Provenance::Extracted));
     }
 
+    #[cfg(unix)]
+    fn mock_python_lsp(
+        root: &std::path::Path,
+        answer: MockAnswer,
+    ) -> (LspResolver, QueryLog) {
+        let (client_reader, server_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server_reader, client_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let root_owned = root.to_path_buf();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_reader);
+            let mut writer = server_writer;
+            while let Ok(msg) = read_frame(&mut reader) {
+                let method = msg.get("method").and_then(Value::as_str);
+                let id = msg.get("id");
+                if method == Some("initialize") {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"capabilities": {"definitionProvider": true}},
+                    });
+                    let _ = writer.write_all(&encode_frame(&resp));
+                } else if method == Some("textDocument/definition") {
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX);
+                    let ch = msg
+                        .pointer("/params/position/character")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX);
+                    seen_srv.lock().unwrap().push((line, ch));
+                    let result = match answer(line, ch) {
+                        Some((file, target_line)) => json!([{
+                            "uri": format!("file://{}/{file}", root_owned.display()),
+                            "range": {
+                                "start": {"line": target_line, "character": 0},
+                                "end": {"line": target_line, "character": 1},
+                            }
+                        }]),
+                        None => Value::Null,
+                    };
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let _ = writer.write_all(&encode_frame(&resp));
+                }
+                let _ = writer.flush();
+            }
+        });
+        let resolver = LspResolver::with_io(
+            root,
+            "9.9.9".to_string(),
+            Box::new(client_reader),
+            Box::new(client_writer),
+            None,
+        )
+        .unwrap();
+        (resolver, seen)
+    }
+
+    #[cfg(unix)]
+    fn seed_call_sites(root: &std::path::Path, record_columns: bool) -> (Store, String) {
+        std::fs::write(
+            root.join("a.py"),
+            "class A:\n    def m(self):\n        return \"a\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("b.py"),
+            "class B:\n    def m(self):\n        return \"b\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("f.py"),
+            "def f(a, b):\n    return a.m() + b.m()\ndef g(a):\n    return a.m()  # m is documented in m.md\ndef h(a):\n    café = 1; a.m()\n",
+        )
+        .unwrap();
+        let db = root.join(".scc-test");
+        std::fs::create_dir_all(&db).unwrap();
+        let store = Store::open(&db.join("scc.db"), root).unwrap();
+        let repo = store.repository().id;
+        store
+            .insert_symbol("a.py", "A.m", "method", None, 2, 3, true, None)
+            .unwrap();
+        store
+            .insert_symbol("b.py", "B.m", "method", None, 2, 3, true, None)
+            .unwrap();
+        store
+            .insert_symbol("f.py", "f", "function", None, 1, 2, true, None)
+            .unwrap();
+        store
+            .insert_symbol("f.py", "g", "function", None, 3, 4, true, None)
+            .unwrap();
+        store
+            .insert_symbol("f.py", "h", "function", None, 5, 6, true, None)
+            .unwrap();
+
+        let a_m = scc_core::symbol_id(&repo, "a.py", "A.m");
+        let b_m = scc_core::symbol_id(&repo, "b.py", "B.m");
+        let f = scc_core::symbol_id(&repo, "f.py", "f");
+        let g = scc_core::symbol_id(&repo, "f.py", "g");
+        let h = scc_core::symbol_id(&repo, "f.py", "h");
+        // (subject, old object, evidence id, callee, line, byte column)
+        let sites = [
+            (&f, &a_m, "ev-f-a", "a.m", 2u32, 13u32),
+            (&f, &b_m, "ev-f-b", "b.m", 2, 21),
+            (&g, &a_m, "ev-g-a", "a.m", 4, 13),
+            (&h, &a_m, "ev-h-a", "a.m", 6, 17),
+        ];
+        for (subject, object, ev_id, callee, line, column) in sites {
+            let ev = Evidence {
+                id: ev_id.to_string(),
+                r#type: EvidenceType::Source,
+                path: Some("f.py".to_string()),
+                symbol: Some(callee.to_string()),
+                start_line: Some(line),
+                start_column: record_columns.then_some(column),
+                end_line: None,
+                revision: None,
+                content_hash: None,
+                extractor: Some("scc-native".to_string()),
+                extractor_version: Some("0.0.0".to_string()),
+            };
+            store.insert_evidence(&ev).unwrap();
+            let rel = Relationship::new(
+                rel_id(&["calls", subject, object]),
+                subject.clone(),
+                scc_core::predicates::CALLS,
+                object.clone(),
+                Provenance::Extracted,
+            )
+            .with_confidence(0.9)
+            .with_evidence(vec![ev.id]);
+            store.insert_relationship(&rel, "f.py").unwrap();
+        }
+        (store, repo)
+    }
+
+    #[cfg(unix)]
+    fn python_site_answer(
+        line: u64,
+        ch: u64,
+    ) -> Option<(String, u64)> {
+        match (line, ch) {
+            (1, 13) | (3, 13) | (5, 16) => Some(("a.py".to_string(), 1)),
+            (1, 21) => Some(("b.py".to_string(), 1)),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_server_uses_recorded_columns_for_same_line_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (store, repo) = seed_call_sites(root, true);
+        let (mut resolver, seen) =
+            mock_python_lsp(root, std::sync::Arc::new(python_site_answer));
+        let result = resolver.resolve_call_definitions(&store, "f.py").unwrap();
+        assert_eq!(result.upgraded, 4, "{result:?}");
+        assert_eq!(result.unresolved, 0, "{result:?}");
+
+        let mut queries = seen.lock().unwrap().clone();
+        queries.sort();
+        // Line 6's recorded byte column 17 converts to UTF-16 unit 16 for
+        // `café = 1; a.m()`.
+        assert_eq!(queries, vec![(1, 13), (1, 21), (3, 13), (5, 16)], "{queries:?}");
+
+        let rels = store.all_relationships().unwrap();
+        let calls: Vec<_> = rels
+            .iter()
+            .filter(|r| r.predicate == scc_core::predicates::CALLS)
+            .collect();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls.iter().all(|r| r.provenance == Provenance::Resolved));
+        let a_m = scc_core::symbol_id(&repo, "a.py", "A.m");
+        let b_m = scc_core::symbol_id(&repo, "b.py", "B.m");
+        let f = scc_core::symbol_id(&repo, "f.py", "f");
+        assert!(calls.iter().any(|r| r.subject == f && r.object == a_m));
+        assert!(calls.iter().any(|r| r.subject == f && r.object == b_m));
+        let f_a = calls.iter().find(|r| r.subject == f && r.object == a_m).unwrap();
+        let ev = store.get_evidence(&f_a.evidence[0]).unwrap().unwrap();
+        assert_eq!(ev.start_column, Some(13));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_evidence_without_columns_uses_parse_once_ast_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (store, _repo) = seed_call_sites(root, false);
+        let (mut resolver, seen) =
+            mock_python_lsp(root, std::sync::Arc::new(python_site_answer));
+        let result = resolver.resolve_call_definitions(&store, "f.py").unwrap();
+        assert_eq!(result.upgraded, 4, "{result:?}");
+        assert_eq!(result.unresolved, 0, "{result:?}");
+        let mut queries = seen.lock().unwrap().clone();
+        queries.sort();
+        assert_eq!(queries, vec![(1, 13), (1, 21), (3, 13), (5, 16)], "{queries:?}");
+        assert!(store
+            .all_relationships()
+            .unwrap()
+            .iter()
+            .filter(|r| r.predicate == scc_core::predicates::CALLS)
+            .all(|r| r.provenance == Provenance::Resolved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_line_upgrade_does_not_clobber_another_target_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (store, repo) = seed_call_sites(root, true);
+        std::fs::write(
+            root.join("c.py"),
+            "class C:\n    def m(self):\n        return \"c\"\n",
+        )
+        .unwrap();
+        store
+            .insert_symbol("c.py", "C.m", "method", None, 2, 3, true, None)
+            .unwrap();
+        // Only resolve f's two calls: a.m -> B.m (the *other* old edge's
+        // object) and b.m -> C.m. Both targets must survive.
+        let answer = std::sync::Arc::new(|line: u64, ch: u64| match (line, ch) {
+            (1, 13) => Some(("b.py".to_string(), 1)),
+            (1, 21) => Some(("c.py".to_string(), 1)),
+            _ => None,
+        });
+        let (mut resolver, _seen) = mock_python_lsp(root, answer);
+        let result = resolver.resolve_call_definitions(&store, "f.py").unwrap();
+        assert_eq!(result.upgraded, 2, "{result:?}");
+        let f = scc_core::symbol_id(&repo, "f.py", "f");
+        let b_m = scc_core::symbol_id(&repo, "b.py", "B.m");
+        let c_m = scc_core::symbol_id(&repo, "c.py", "C.m");
+        let rels = store.all_relationships().unwrap();
+        let calls: Vec<_> = rels
+            .iter()
+            .filter(|r| r.predicate == scc_core::predicates::CALLS)
+            .collect();
+        assert!(calls.iter().any(|r| r.subject == f && r.object == b_m && r.provenance == Provenance::Resolved), "{calls:?}");
+        assert!(calls.iter().any(|r| r.subject == f && r.object == c_m && r.provenance == Provenance::Resolved), "{calls:?}");
+    }
+
 // trace:v1 id=impl.crates-scc-indexer-src-lsp.seed-store work=WORK-SI-MMMJA4G6 satisfies=REQ-SI-503JSBGP
     fn seed_store(root: &std::path::Path) -> Store {
         let db = root.join(".scc-test");
@@ -983,6 +1270,7 @@ mod tests {
             path: Some("b.py".to_string()),
             symbol: Some("helper".to_string()),
             start_line: Some(2),
+            start_column: None,
             end_line: None,
             revision: None,
             content_hash: None,

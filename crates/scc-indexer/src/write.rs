@@ -34,6 +34,25 @@ pub fn evidence_id(path: &str, kind: &str, symbol: &str, line: u32) -> String {
     format!("evidence:{}", &h.finalize().to_hex()[..12])
 }
 
+/// Evidence identity for one call site. When the extractor recorded the
+/// callee token column, include it so two same-callee calls on one line keep
+/// distinct evidence rows (issue #34). Without a column the legacy
+/// `(path, kind, symbol, line)` identity is preserved for old stores.
+// trace:exempt reason=internal-detail
+pub fn call_evidence_id(path: &str, callee: &str, line: u32, column: Option<u32>) -> String {
+    let Some(column) = column else {
+        return evidence_id(path, "call", callee, line);
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(path.as_bytes());
+    h.update(b"call");
+    h.update(callee.as_bytes());
+    h.update(line.to_string().as_bytes());
+    h.update(b":");
+    h.update(column.to_string().as_bytes());
+    format!("evidence:{}", &h.finalize().to_hex()[..12])
+}
+
 /// CLASS entity heritage for Rule 2c CHA. Never stamped on FILE entities.
 // trace:v1 id=impl.scc.write.class-bases work=WORK-phase-22-of-scc-x-ripwire-lessons-absorb-rule-2c-cha-method-on-type-or-ba satisfies=REQ-implement-phase-22-of-scc-x-ripwire-lessons-absorb-rule-2c-cha-meth implements=PLAN-phase-22-of-scc-x-ripwire-lessons-absorb-rule-2c-cha-method-on-type-or-ba
 fn class_bases_for_symbol<'a>(
@@ -814,7 +833,9 @@ impl<'a> Writer<'a> {
         for rc in resolved_calls {
             let Some(callee_id) = &rc.callee_id else { continue };
             let _ = symbol_by_name; // caller ids come from resolve
-            let ev = self.ev(path, "call", &rc.callee_name, rc.line);
+            let mut ev = self.ev(path, "call", &rc.callee_name, rc.line);
+            ev.id = call_evidence_id(path, &rc.callee_name, rc.line, rc.column);
+            ev.start_column = rc.column;
             self.store.insert_evidence(&ev)?;
             let rel = Relationship::new(
                 rel_id(&["calls", &rc.caller_id, callee_id]),

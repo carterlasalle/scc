@@ -608,6 +608,7 @@ mod tests {
     fn evidence(id: &str, path: &str, line: u32) -> Evidence {
         let mut e = Evidence::source(id, path);
         e.start_line = Some(line);
+        e.start_column = None;
         e.r#type = EvidenceType::Source;
         e
     }
