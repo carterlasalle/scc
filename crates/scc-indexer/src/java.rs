@@ -130,10 +130,10 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
         if !hay.is_char_boundary(i) || !hay.is_char_boundary(end) {
             continue;
         }
-        if i > 0 && hay[..i].chars().next_back().is_some_and(&ident) {
+        if i > 0 && hay[..i].chars().next_back().is_some_and(ident) {
             continue;
         }
-        if end < hay.len() && hay[end..].chars().next().is_some_and(&ident) {
+        if end < hay.len() && hay[end..].chars().next().is_some_and(ident) {
             continue;
         }
         for j in 0..n.len() {
